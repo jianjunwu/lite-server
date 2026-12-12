@@ -2064,8 +2064,8 @@ async fn handle_ws_stream(
             None => socket.recv().await,
         };
         match recv {
-            Some(Ok(Message::Text(text))) => FirstFrame::Json(text),
-            Some(Ok(Message::Binary(bin))) => FirstFrame::Raw(bytes::Bytes::from(bin)),
+            Some(Ok(Message::Text(text))) => FirstFrame::Json(text.to_string()),
+            Some(Ok(Message::Binary(bin))) => FirstFrame::Raw(bin),
             _ => {
                 // Invalid first frame (Close/Err frame) → 4xx.
                 prometheus::record_stream_rejected(
@@ -2325,9 +2325,7 @@ async fn handle_ws_stream(
                             return;
                         }
                         Ok(Some(Ok(Message::Text(t)))) => {
-                            if let Err(e) =
-                                aggregator.push(bytes::Bytes::from(t.into_bytes()), true, None)
-                            {
+                            if let Err(e) = aggregator.push(bytes::Bytes::from(t), true, None) {
                                 prometheus::record_stream_rejected(
                                     &model_name,
                                     &resolved_version,
@@ -2341,9 +2339,7 @@ async fn handle_ws_stream(
                             last_data_activity = std::time::Instant::now();
                         }
                         Ok(Some(Ok(Message::Binary(b)))) => {
-                            if let Err(e) =
-                                aggregator.push(bytes::Bytes::from(b), false, ct.as_deref())
-                            {
+                            if let Err(e) = aggregator.push(b, false, ct.as_deref()) {
                                 prometheus::record_stream_rejected(
                                     &model_name,
                                     &resolved_version,
@@ -2642,7 +2638,7 @@ async fn handle_ws_stream(
                     }
                     // Coupled: forward Binary as stream chunk (existing behavior).
                     Ok(Message::Binary(bin)) => {
-                        reader_handle.send_chunk(bytes::Bytes::from(bin)).await;
+                        reader_handle.send_chunk(bin).await;
                     }
                     // Decoupled cancel/close are aliases → cancel worker, signal gone.
                     Ok(Message::Text(t)) if decoupled && is_cancel_or_close_frame(&t) => {
@@ -2742,7 +2738,7 @@ async fn handle_ws_stream(
                     // from gone); tungstenite auto-answers inbound pings, and
                     // no pong-timeout reader is added explicitly.
                     let budget = ws_keepalive_interval.unwrap_or_default();
-                    match tokio::time::timeout(budget, ws_sink.send(Message::Ping(Vec::new()))).await {
+                    match tokio::time::timeout(budget, ws_sink.send(Message::Ping(bytes::Bytes::new()))).await {
                         Ok(Ok(())) => continue,
                         _ => {
                             reason = prometheus::StreamCloseReason::Cancel;
@@ -4054,11 +4050,11 @@ mod tests {
     async fn spawn_ws_server(state: Arc<AppState>) -> String {
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/stream",
+                "/v2/models/{model_name}/stream",
                 axum::routing::get(ws_stream_handler),
             )
             .route(
-                "/v2/models/:model_name/:version/stream",
+                "/v2/models/{model_name}/{version}/stream",
                 axum::routing::get(ws_stream_version_handler),
             )
             .with_state(state);
@@ -5062,7 +5058,7 @@ mod tests {
     async fn spawn_ws_decoupled_server(state: Arc<AppState>) -> String {
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/decoupled-stream",
+                "/v2/models/{model_name}/decoupled-stream",
                 axum::routing::get(ws_decoupled_handler),
             )
             .with_state(state);

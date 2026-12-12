@@ -149,7 +149,7 @@ codec-openai = { workspace = true }
 tokio = { workspace = true }
 
 # HTTP framework
-axum = { version = "0.7", features = ["ws", "multipart"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 hyper-util = { workspace = true }
 # Direct dep: hyper::body::Incoming in the custom TCP accept loop and the
 # http1-only connection builder for keepalive_timeout <= 0 (hyper-util's

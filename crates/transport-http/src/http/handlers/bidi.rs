@@ -1540,7 +1540,7 @@ mod tests {
         // Build a minimal Router and send the request.
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/bidi",
+                "/v2/models/{model_name}/bidi",
                 axum::routing::post(h2_bidi_handler),
             )
             .with_state(state);

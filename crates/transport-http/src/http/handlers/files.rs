@@ -616,24 +616,24 @@ mod upload_download_tests {
     fn test_router(state: Arc<AppState>) -> Router {
         Router::new()
             .route(
-                "/v2/repository/models/:model_name/versions/:version/upload",
+                "/v2/repository/models/{model_name}/versions/{version}/upload",
                 axum::routing::post(upload_model_handler),
             )
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .route(
-                "/v2/repository/models/:model_name/versions/:version/download",
+                "/v2/repository/models/{model_name}/versions/{version}/download",
                 axum::routing::get(download_model_handler),
             )
             .route(
-                "/v2/repository/models/:model_name/versions/:version/files",
+                "/v2/repository/models/{model_name}/versions/{version}/files",
                 axum::routing::get(list_files_handler),
             )
             // Delete-version endpoint, for delete↔upload serialization tests.
             .route(
-                "/v2/models/:model_name/versions/:version",
+                "/v2/models/{model_name}/versions/{version}",
                 axum::routing::delete(crate::http::handlers::admin::delete_version_handler),
             )
             .with_state(state)
@@ -1156,7 +1156,7 @@ mod upload_download_tests {
 
     /// The inference request-body cap (DefaultBodyLimit on the whole router,
     /// http/mod.rs) must NOT reject artifact uploads — `max_upload_bytes`
-    /// (default None = unlimited) is the ONLY gate. axum 0.7.9's Multipart
+    /// (default None = unlimited) is the ONLY gate. axum's Multipart
     /// DOES consume DefaultBodyLimit, so the
     /// upload routes carry their own `DefaultBodyLimit::disable()`. Mirror
     /// the production layering: global 1 KiB cap, upload a larger file.
@@ -2246,7 +2246,7 @@ mod upload_download_tests {
         let state = test_app_state(tmp.clone());
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .with_state(state);
@@ -2297,7 +2297,7 @@ mod upload_download_tests {
         let state = test_app_state(tmp.clone());
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .with_state(state);
@@ -2342,7 +2342,7 @@ mod upload_download_tests {
         let state = test_app_state(tmp.clone());
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .with_state(state);
@@ -2862,7 +2862,7 @@ mod upload_download_tests {
         let state = test_app_state(tmp.clone());
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .with_state(state);
@@ -2964,7 +2964,7 @@ mod upload_download_tests {
         let state = test_app_state(tmp.clone());
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/upload",
+                "/v2/repository/models/{model_name}/upload",
                 axum::routing::post(upload_model_package_handler),
             )
             .with_state(state);

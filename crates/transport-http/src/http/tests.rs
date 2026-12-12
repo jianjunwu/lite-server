@@ -336,7 +336,7 @@ async fn l1_completed_connection_tasks_stay_bounded() {
 /// form is a CORS "simple request", so the browser sends no preflight, and
 /// the browser's own socket makes the peer 127.0.0.1. The state-changing
 /// admin handlers take no body extractor at all — bare/versioned
-/// reload, unload and `DELETE /v2/models/:m` are all `State + Path + cx`
+/// reload, unload and `DELETE /v2/models/{m}` are all `State + Path + cx`
 /// (e.g. `http/handlers/admin.rs:490`, `:523`) — so no content-type and no
 /// custom header is required either, and the admin class never consults
 /// `Origin` / `Sec-Fetch-Site`.
@@ -357,7 +357,7 @@ async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
     // spawning a worker.
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
@@ -402,7 +402,7 @@ async fn admin_post_without_a_cross_site_origin_still_reaches_the_handler() {
     let ac = Arc::new(crate::access_control::AccessControl::default());
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
@@ -456,7 +456,7 @@ async fn admin_post_from_a_configured_trusted_origin_passes_the_guard() {
         .expect("valid trusted origin parses");
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(

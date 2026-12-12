@@ -17,7 +17,7 @@ codec-openai = { workspace = true }
 liteserver-proto = { workspace = true }
 
 # HTTP framework
-axum = { version = "0.7", features = ["ws", "multipart"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 axum-server = { version = "0.7", default-features = false }
 hyper = { workspace = true }
 hyper-util = { workspace = true }

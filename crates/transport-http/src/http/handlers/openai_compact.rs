@@ -18,7 +18,7 @@
 //! so it covers all `/v1` endpoints without leaking onto `/v2`, gRPC, custom
 //! routes, or admin. It is independent of per-model `policies.auth`; when both
 //! are configured they apply in addition to each other. The check lives in the
-//! handlers rather than in `route_layer`: axum 0.7.9 applies route layers only
+//! handlers rather than in `route_layer`: axum applies route layers only
 //! to paths registered on the router at call time, so a route layer around
 //! the codec-mounted routes would cover `/health` and `/v2` too.
 
@@ -527,7 +527,7 @@ mod audit_tests {
             .route("/v1/embeddings", axum::routing::post(embeddings_handler))
             .route("/v1/models", axum::routing::get(v1_models_handler))
             .route(
-                "/v1/models/:model",
+                "/v1/models/{model}",
                 axum::routing::get(v1_model_retrieve_handler),
             )
             .with_state(state)

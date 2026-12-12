@@ -98,15 +98,18 @@ where
     router
 }
 
-/// Convert a codec path template (`{param}` placeholders) to axum syntax
-/// (`:param`). Codecs stay transport-neutral, so axum's own `:` spelling is
-/// rejected here rather than silently accepted into the IR.
+/// Validate a codec path template and return the axum 0.8 route path.
+///
+/// Codecs stay transport-neutral: they spell parameters `{param}`, which is
+/// also axum 0.8's route syntax, so the template is passed through unchanged.
+/// The pre-0.8 axum `:param` spelling is rejected here rather than silently
+/// accepted into the IR (and matchit would treat it as a literal segment).
 fn axum_path(template: &str) -> String {
     assert!(
         !template.contains(':'),
         "codec route templates use {{param}} placeholders, not axum `:` syntax: {template}"
     );
-    template.replace('{', ":").replace('}', "")
+    template.to_owned()
 }
 
 /// Protocol route-mount seam: `create_routes` calls this before the

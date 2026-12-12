@@ -923,7 +923,7 @@ fn configure_conn_builder(
 
 /// Plaintext TCP accept loop. `axum::serve` exposes no hyper builder
 /// surface, so the keepalive_timeout idle reaper (timer + h1
-/// header_read_timeout) requires a custom loop. Mirrors axum 0.7.9's own
+/// header_read_timeout) requires a custom loop. Mirrors axum's own
 /// serve.rs per-connection pattern:
 /// - `ConnectInfo<SocketAddr>` is preserved by calling the make service with
 ///   the peer addr (`Connected<SocketAddr> for SocketAddr`); peer_ip_fallback

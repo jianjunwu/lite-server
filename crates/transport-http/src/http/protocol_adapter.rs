@@ -106,12 +106,12 @@ pub(crate) fn sse_error_event(
 pub(crate) fn render_ws_frame(_protocol: ClientProtocol, frame: ProtocolFrame) -> Option<Message> {
     match frame {
         ProtocolFrame::Start(_) => None,
-        ProtocolFrame::Chunk(bytes) => Some(Message::Binary(bytes.to_vec())),
-        ProtocolFrame::End => Some(Message::Text(json!({"done": true}).to_string())),
+        ProtocolFrame::Chunk(bytes) => Some(Message::Binary(bytes)),
+        ProtocolFrame::End => Some(Message::text(json!({"done": true}).to_string())),
         ProtocolFrame::Error(error) => match error.body {
-            ProtocolBody::Json(value) => Some(Message::Text(value.to_string())),
+            ProtocolBody::Json(value) => Some(Message::text(value.to_string())),
             ProtocolBody::Bytes { bytes, .. } => {
-                Some(Message::Text(String::from_utf8_lossy(&bytes).into_owned()))
+                Some(Message::text(String::from_utf8_lossy(&bytes).into_owned()))
             }
             ProtocolBody::Empty => None,
         },
@@ -136,7 +136,7 @@ pub(crate) fn ws_error_frame(
 /// Build the coded WS error frame (`{"error":{"code","message"}}`) used when
 /// the transport closes the connection with a close code.
 pub(crate) fn ws_coded_error_frame(code: &str, message: &str) -> Message {
-    Message::Text(json!({"error": {"code": code, "message": message}}).to_string())
+    Message::text(json!({"error": {"code": code, "message": message}}).to_string())
 }
 
 /// Render one codec stream frame as an LPM/BidiChunk response frame.
