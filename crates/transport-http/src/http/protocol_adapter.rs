@@ -11,7 +11,7 @@
 
 use axum::body::Body;
 use axum::extract::ws::Message;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -26,20 +26,44 @@ use bytes::Bytes;
 
 /// Render a neutral codec response as an HTTP response.
 pub(crate) fn render_protocol_response(response: ProtocolResponse) -> Response {
-    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
+    let status = StatusCode::from_u16(response.status).unwrap_or_else(|_| {
+        tracing::error!(
+            status = response.status,
+            "worker response carried an unrepresentable status; rendering 500"
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    });
     // The content type is authoritative in one place: a single `content-type`
     // header here means JSON and raw bodies cannot end up with duplicates.
-    let content_type: Option<&str> = response.media_type.as_deref().or(match &response.body {
+    // An invalid worker-authored media type is dropped rather than poisoning
+    // the response builder; the body's own media type is the fallback.
+    let body_media_type: Option<&str> = match &response.body {
         ProtocolBody::Bytes { media_type, .. } => media_type.as_deref(),
         ProtocolBody::Json(_) => Some("application/json"),
         ProtocolBody::Empty => None,
-    });
+    };
+    let content_type = validated_media_type(response.media_type.as_deref())
+        .or_else(|| validated_media_type(body_media_type));
     let builder = apply_headers(Response::builder().status(status), &response.headers);
     let builder = match content_type {
         Some(media_type) => builder.header(header::CONTENT_TYPE, media_type),
         None => builder,
     };
-    finish(builder, response.body, StatusCode::OK)
+    finish(builder, response.body)
+}
+
+/// Validate a media type into a header value. Worker-authored media types are
+/// untrusted: an invalid one is logged and dropped instead of arming the
+/// response builder's sticky error.
+fn validated_media_type(media_type: Option<&str>) -> Option<HeaderValue> {
+    let media_type = media_type?;
+    match HeaderValue::from_str(media_type) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(%error, media_type, "dropping invalid response media type");
+            None
+        }
+    }
 }
 
 /// Render one codec stream frame as an SSE event.
@@ -192,16 +216,32 @@ fn apply_headers(
         if crate::protocol::BLOCKED_RESPONSE_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
             continue;
         }
-        builder = builder.header(name, value);
+        // Worker header names/values are untrusted input. Validating here keeps
+        // one bad entry from turning a valid success into a builder error.
+        let header_name = match HeaderName::from_bytes(name.as_bytes()) {
+            Ok(name) => name,
+            Err(error) => {
+                tracing::warn!(%error, header = name, "dropping invalid response header name");
+                continue;
+            }
+        };
+        let header_value = match HeaderValue::from_str(value) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    header = %header_name,
+                    "dropping invalid response header value"
+                );
+                continue;
+            }
+        };
+        builder = builder.header(header_name, header_value);
     }
     builder
 }
 
-fn finish(
-    builder: axum::http::response::Builder,
-    body: ProtocolBody,
-    fallback_status: StatusCode,
-) -> Response {
+fn finish(builder: axum::http::response::Builder, body: ProtocolBody) -> Response {
     // Content type is resolved by the caller; never add it here.
     let (builder, body) = match body {
         ProtocolBody::Empty => (builder, Body::empty()),
@@ -211,9 +251,12 @@ fn finish(
             Body::from(serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())),
         ),
     };
-    builder
-        .body(body)
-        .unwrap_or_else(|_| (fallback_status, "internal error").into_response())
+    builder.body(body).unwrap_or_else(|error| {
+        // Residual builder failures are server-side: report 500 rather than
+        // masking them behind a 200 "internal error" body.
+        tracing::error!(%error, "failed to build worker response; rendering 500");
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+    })
 }
 
 #[cfg(test)]
@@ -366,6 +409,55 @@ mod tests {
             .collect();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0], "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn invalid_worker_headers_are_dropped_and_the_body_survives() {
+        let mut headers = ProtocolHeaders::default();
+        headers.insert("x-bad-value", "value\r\nx-injected: evil");
+        headers.insert("bad header name", "x");
+        headers.insert("x-good", "kept");
+        let response = ProtocolResponse {
+            status: 200,
+            headers,
+            media_type: None,
+            body: ProtocolBody::Json(serde_json::json!({"output": 1})),
+        };
+        let rendered = render_protocol_response(response);
+
+        assert_eq!(rendered.status(), StatusCode::OK);
+        assert!(rendered.headers().get("x-bad-value").is_none());
+        assert!(rendered.headers().get("bad header name").is_none());
+        assert_eq!(rendered.headers().get("x-good").unwrap(), "kept");
+        assert_eq!(body_bytes(rendered).await, br#"{"output":1}"#);
+    }
+
+    #[tokio::test]
+    async fn invalid_media_type_does_not_poison_a_valid_response() {
+        let mut response =
+            ProtocolResponse::new(200, ProtocolBody::Json(serde_json::json!({"output": 1})));
+        response.media_type = Some("application/json\r\nx-injected: evil".to_string());
+        let rendered = render_protocol_response(response);
+
+        assert_eq!(rendered.status(), StatusCode::OK);
+        // The invalid response media type is dropped in favor of the body's
+        // own valid default, and the body renders intact.
+        assert_eq!(
+            rendered.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(body_bytes(rendered).await, br#"{"output":1}"#);
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_status_maps_to_internal_server_error() {
+        // `http::StatusCode` accepts 100..=999, so go outside that window to
+        // represent a worker status that cannot be rendered.
+        let response =
+            ProtocolResponse::new(1000, ProtocolBody::Json(serde_json::json!({"error": true})));
+        let rendered = render_protocol_response(response);
+
+        assert_eq!(rendered.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
