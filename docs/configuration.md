@@ -531,13 +531,20 @@ startup_concurrency: null      # Max workers spawned+handshaken concurrently at 
                                # workers; same-device workers then load concurrently,
                                # so size it against GPU memory headroom.
 max_queue_size: 1000           # Max pending requests per worker
-request_timeout: 0.0           # Per-request hard timeout in seconds (0 = disabled).
-                               # WARNING: with 0, a request routed to a worker that
-                               # dies without its exit being classified as a crash
+request_timeout: 0.0           # Per-request execution budget in seconds (0 = disabled).
+                               # Independent of the request deadline: the server/client
+                               # deadline (server.timeout fallback, overridden by
+                               # x-lite-timeout / grpc-timeout) bounds the whole wait,
+                               # while this bounds the worker dispatch/execution stage.
+                               # Whichever expires first fails the request as 504 (gRPC
+                               # DeadlineExceeded); queue_timeout_action=reject is the
+                               # separate 503 path. With 0, a request routed to a worker
+                               # that dies without its exit being classified as a crash
                                # (e.g. mid rolling-recycle / ejection windows) has no
-                               # client-side bound — it waits until the server-side
-                               # recovery path answers or fails it. Set a non-zero
-                               # value if callers cannot tolerate unbounded waits.
+                               # dispatch bound — the server/client deadline still applies,
+                               # and the ZMQ response backstop (300 s) remains the final
+                               # bound. Set a non-zero value if callers cannot tolerate
+                               # waits until those backstops.
 # Overload queue control. Per request, set the
 # `x-lite-priority` header (integer, default 0). Client-supplied positive
 # values are clamped to 0 — negative values deprioritize the request behind
@@ -627,6 +634,13 @@ crash_restart_rate_limit_per_minute: 6  # Process-wide crash-restart budget per 
                                         # excess restarts defers to the slow interval (0 = unlimited)
 health_check_kill_slow_interval_secs: 300.0  # Minimum seconds between health kills after the
                                              # consecutive-kill cap; 0 = stop escalating permanently
+
+# A crashed or OOM-killed worker is restarted by default (crash_restart_*).
+# `health_check_kill_threshold` stays opt-in because a synchronous model
+# method blocks the worker's event loop, so a legitimately busy worker and a
+# hung one both stop answering probes. Enable it when synchronous work is
+# bounded (or the model is async): repeated probe failures then kill and
+# respawn a genuinely wedged worker instead of only ejecting it from routing.
 
 # Worker Lifecycle Hooks
 hooks:

@@ -14,11 +14,11 @@ mod version_routing_tests {
     use crate::registry::types::ModelType;
     use crate::registry::ModelRegistry;
     use crate::worker::WorkerManager;
-    use axum::body::Body;
     use axum::http::{HeaderName, HeaderValue, Request, StatusCode};
-    use axum::Router;
+    use axum::{body::Body, Router};
     use tower::ServiceExt;
 
+    mod worker_slot_health;
     fn test_state() -> Arc<AppState> {
         test_state_with(Config::default())
     }

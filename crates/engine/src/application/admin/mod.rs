@@ -32,7 +32,7 @@ pub use config::{
 };
 pub use control::{ActivateOutcome, CanaryWeightsError, LoadOutcome};
 pub use downloads::{run_pack, DownloadCleanup, DownloadSource, FileEntryInfo};
-pub use health::{HealthSummary, ModelHealth, Readiness, VersionHealth};
+pub use health::{HealthSummary, ModelHealth, Readiness, VersionHealth, WorkerSlotHealth};
 pub use lifecycle::{
     configured_versions, dir_size_bytes, remove_linked_artifacts, remove_model_artifacts,
     versions_to_delete_keep, DriftDiskEntry, DriftMissingEntry,

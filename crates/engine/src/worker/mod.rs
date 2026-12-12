@@ -174,7 +174,11 @@ impl WorkerManager {
         // configured path verbatim made the two spellings differ and the
         // suppression never fired.
         let repo_path = crate::config::resolve_repo_path(repo_path);
-        let (respawn_tx, respawn_rx) = mpsc::channel::<RespawnSignal>(8);
+        // Sized for a burst of simultaneous worker deaths: the crash handler
+        // uses try_send so a full queue drops restart signals, and a mass
+        // crash (OOM, node eviction) would otherwise strand slots until the
+        // next restart path noticed them.
+        let (respawn_tx, respawn_rx) = mpsc::channel::<RespawnSignal>(64);
         Self {
             registry,
             repo_path,

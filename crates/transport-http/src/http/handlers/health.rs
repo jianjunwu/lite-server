@@ -3,6 +3,7 @@ use crate::error::AppError;
 use crate::http::api_error::ApiError;
 use crate::http::state::AppState;
 use crate::metrics::prometheus;
+use crate::registry::types::WorkerStatus;
 use ::prometheus::Encoder as _;
 use axum::{
     extract::{Path, Query, State},
@@ -143,10 +144,33 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
                 .versions
                 .iter()
                 .map(|v| {
+                    let worker_slots: Vec<Value> = v
+                        .worker_slots
+                        .iter()
+                        .map(|slot| {
+                            json!({
+                                "worker_id": slot.worker_id,
+                                // Lowercase to match the version `status`
+                                // vocabulary; the worker enum's serde form is
+                                // PascalCase and is not the HTTP contract.
+                                "status": match &slot.status {
+                                    WorkerStatus::Starting => "starting",
+                                    WorkerStatus::Ready => "ready",
+                                    WorkerStatus::Busy => "busy",
+                                    WorkerStatus::Stopped => "stopped",
+                                    _ => "unknown",
+                                },
+                                "pid": slot.pid,
+                                "dead": slot.dead,
+                                "ejected": slot.ejected,
+                            })
+                        })
+                        .collect();
                     json!({
                         "version": v.version,
                         "status": v.status,
                         "workers": v.workers,
+                        "worker_slots": worker_slots,
                         "loaded_at": v.loaded_at,
                         // KServe ModelStatus: failure reason when status == failed.
                         "last_failure": v.last_failure,
