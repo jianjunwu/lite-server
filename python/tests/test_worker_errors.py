@@ -30,6 +30,7 @@ EXPECTED_IDS = {
     "unavailable",
     "not_implemented",
     "deadline_exceeded",
+    "cancelled",
     "model_error",
 }
 

@@ -307,6 +307,7 @@ mod tests {
             "unavailable" => BackendError::unavailable(detail),
             "not_implemented" => BackendError::not_implemented(detail),
             "deadline_exceeded" => BackendError::deadline_exceeded(detail),
+            "cancelled" => BackendError::cancelled(),
             "model_error" => BackendError::model_error(418, detail),
             other => panic!("unexpected rust_constructor {other:?}"),
         }
@@ -322,6 +323,7 @@ mod tests {
             "unavailable",
             "not_implemented",
             "deadline_exceeded",
+            "cancelled",
             "model_error",
         ]
         .into_iter()

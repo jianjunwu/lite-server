@@ -74,6 +74,15 @@
       "grpc_code": "internal"
     },
     {
+      "id": "cancelled",
+      "python_class": "RequestCancelled",
+      "rust_constructor": "cancelled",
+      "status": 504,
+      "error_type": "server_error",
+      "code": "cancelled",
+      "grpc_code": "internal"
+    },
+    {
       "id": "model_error",
       "python_class": "HTTPException",
       "rust_constructor": "model_error",
