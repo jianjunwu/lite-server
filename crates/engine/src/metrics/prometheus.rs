@@ -1371,6 +1371,11 @@ pub fn remove_version_metrics(model: &str, version: &str) {
         ["model", "version", "worker_id"]
     );
     purge!(
+        RECYCLE_STREAMS_EVICTED_TOTAL,
+        "liteserver_recycle_streams_evicted_total",
+        ["model", "version"]
+    );
+    purge!(
         WORKER_RESPAWNS_TOTAL,
         "liteserver_worker_respawns_total",
         ["model", "version", "reason"]
@@ -3580,6 +3585,10 @@ mod tests {
         record_worker_inference(model, version, 0, 3);
         record_stream_rejected(model, version, "4xx", 0.001, "concurrency_limit");
         inc_health_check(model, version, "ok");
+        // Crash-signal and recycle-eviction counters are per-version families
+        // too; the generic leftover sweep below proves both purge paths.
+        record_worker_crash_signal(model, version, 9);
+        record_recycle_streams_evicted(model, version, 1);
         // The reload-restore counter is a per-version family and must be
         // covered by the purge (seeded here so the leftover check below
         // proves it).
@@ -3592,6 +3601,20 @@ mod tests {
 
         remove_version_metrics(model, version);
 
+        assert!(
+            !gathered_has_series(
+                "liteserver_worker_crash_signals_total",
+                &[("model", model), ("version", version)]
+            ),
+            "crash-signal series for {model}/{version} must be purged on unload"
+        );
+        assert!(
+            !gathered_has_series(
+                "liteserver_recycle_streams_evicted_total",
+                &[("model", model), ("version", version)]
+            ),
+            "recycle-eviction series for {model}/{version} must be purged on unload"
+        );
         assert_eq!(
             MODEL_LOAD_TOTAL
                 .with_label_values(&[model, version, "load", "success"])

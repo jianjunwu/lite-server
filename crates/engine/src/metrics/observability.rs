@@ -346,6 +346,9 @@ pub(crate) fn purge_version(model: &str, version: &str) {
                     "liteserver_worker_crashes_total" => {
                         let _ = WORKER_CRASHES_TOTAL.remove_label_values(&values);
                     }
+                    "liteserver_worker_crash_signals_total" => {
+                        let _ = WORKER_CRASH_SIGNALS_TOTAL.remove_label_values(&values);
+                    }
                     "liteserver_tokens_input_total" => {
                         let _ = TOKENS_INPUT_TOTAL.remove_label_values(&values);
                     }
@@ -372,6 +375,10 @@ pub(crate) fn purge_version(model: &str, version: &str) {
         &["model", "version", "reason"],
     );
     remove("liteserver_worker_crashes_total", &["model", "version"]);
+    remove(
+        "liteserver_worker_crash_signals_total",
+        &["model", "version", "signal"],
+    );
     remove("liteserver_tokens_input_total", &["model", "version"]);
     remove("liteserver_tokens_output_total", &["model", "version"]);
     remove(
