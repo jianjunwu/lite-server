@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadModelPackage, __test__ } from '../api/download';
+import { ApiError } from '../api/client';
 
 interface WriteRec {
   position: number;
@@ -110,6 +111,23 @@ describe('downloadModelPackage', () => {
     // No Range header on a fresh download.
     const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
     expect('range' in reqHeaders).toBe(false);
+  });
+
+  it('should_open_the_save_picker_before_starting_a_fresh_download', async () => {
+    // The picker needs the click's transient user activation. A cold pack can
+    // stall for minutes before the first byte, so fetching first would let
+    // the activation expire and make showSaveFilePicker throw SecurityError.
+    const { order } = installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(order).toEqual(['pick', 'fetch']);
   });
 
   it('should_resume_from_stored_offset_with_if_range', async () => {
@@ -294,32 +312,21 @@ describe('downloadModelPackage', () => {
     expect(cancelSpy).toHaveBeenCalled();
   });
 
-  it('should_release_the_response_stream_when_the_picker_is_cancelled', async () => {
+  it('should_not_fetch_when_the_picker_is_cancelled', async () => {
+    // The picker runs before the request on the fresh path, so cancelling it
+    // must abandon the download rather than start a pack nobody will save.
     (window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = vi.fn(
       async () => {
         throw new DOMException('The user aborted a request', 'AbortError');
       },
     );
-    const cancelSpy = vi.fn();
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('01234'));
-          },
-          cancel: cancelSpy,
-        }),
-        { headers: { etag: '"e1"', 'content-length': '10' } },
-      ),
-    );
+    const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toBeInstanceOf(ApiError);
     await expect(handle.promise).rejects.toThrow('download cancelled');
-
-    const init = fetchMock.mock.calls[0][1] as RequestInit;
-    expect(init.signal?.aborted).toBe(true);
-    expect(cancelSpy).toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('should_rethrow_and_release_the_stream_when_createWritable_fails', async () => {

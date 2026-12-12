@@ -156,14 +156,15 @@ export function downloadModelPackage(
     let resumeFrom = 0;
     let resumePrefixHash: string | null = null;
 
-    // Resume is only safe when the picked file already holds exactly the
-    // stored prefix AND the stored representation is still identifiable by
-    // its ETag. Size alone cannot tell two same-size partials apart, so a
-    // fingerprint of the first bytes is compared too. A mismatch forgets
-    // the state and rewrites from zero.
-    if (stored && stored.offset > 0 && stored.etag) {
+    // The picker requires transient user activation, which expires after a
+    // few seconds. A cold pack can take minutes to send its first byte, so
+    // opening the picker only after the response arrives throws a
+    // SecurityError in Chromium/Edge. Choose the destination before issuing
+    // any request, on both the resume and fresh paths.
+    const pickFile = async (): Promise<FileSystemFileHandle> => {
+      let picked: FileSystemFileHandle;
       try {
-        handle = await window.showSaveFilePicker!({ suggestedName: fileName });
+        picked = await window.showSaveFilePicker!({ suggestedName: fileName });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw new ApiError(0, null, null, 'download cancelled');
@@ -171,6 +172,16 @@ export function downloadModelPackage(
         throw err;
       }
       if (controller.signal.aborted) throw new ApiError(0, null, null, 'download cancelled');
+      return picked;
+    };
+
+    // Resume is only safe when the picked file already holds exactly the
+    // stored prefix AND the stored representation is still identifiable by
+    // its ETag. Size alone cannot tell two same-size partials apart, so a
+    // fingerprint of the first bytes is compared too. A mismatch forgets
+    // the state and rewrites from zero.
+    if (stored && stored.offset > 0 && stored.etag) {
+      handle = await pickFile();
       let existing: File | null = null;
       try {
         existing = await handle.getFile();
@@ -206,6 +217,13 @@ export function downloadModelPackage(
         // resumable prefix and rewrite.
         localStorage.removeItem(key);
       }
+    }
+
+    if (!handle) {
+      // Fresh download, or stored state unusable from the outset (offset 0
+      // or missing ETag): pick before the request for the same activation
+      // reason as the resume path.
+      handle = await pickFile();
     }
 
     // A 416 answers a Range the representation no longer satisfies: drop the
@@ -255,21 +273,6 @@ export function downloadModelPackage(
     let prefixHash: string | null = resuming ? resumePrefixHash : null;
     let prefixBuffer: Uint8Array | null = resuming ? null : new Uint8Array(PREFIX_HASH_LIMIT);
     let prefixLength = 0;
-
-    if (!handle) {
-      try {
-        handle = await window.showSaveFilePicker!({ suggestedName: fileName });
-      } catch (err) {
-        // The response body is still streaming — abort and cancel it so the
-        // connection frees immediately instead of relaying the whole pack.
-        controller.abort();
-        await res.body?.cancel().catch(() => {});
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          throw new ApiError(0, null, null, 'download cancelled');
-        }
-        throw err;
-      }
-    }
 
     let writable: FileSystemWritableFileStream;
     try {
