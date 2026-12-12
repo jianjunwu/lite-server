@@ -1,6 +1,7 @@
 use super::{
-    drain_plan, first_event, force_quit_decision, reset_startup_gauges, DrainPlan, LiteServer,
-    StartupLoad, EARLY_STARTUP_ABORTS,
+    drain_plan, first_event, force_quit_decision, reset_startup_gauges,
+    save_registry_snapshot_bounded, DrainPlan, LiteServer, MaintenanceTasks, StartupLoad,
+    EARLY_STARTUP_ABORTS,
 };
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -66,6 +67,39 @@ async fn first_shutdown_event_is_graceful_and_the_second_forces_quit() {
     assert!(
         second.await.unwrap(),
         "a repeat event during teardown must force exit"
+    );
+}
+
+/// A stuck registry snapshot write must not hold shutdown open: the bounded
+/// helper abandons a future that exceeds the cap and reports `None` (the
+/// caller warns and proceeds). Paused time advances to the cap instantly.
+#[tokio::test(start_paused = true)]
+async fn registry_snapshot_save_times_out_and_does_not_block_shutdown() {
+    let never = std::future::pending::<Result<(), crate::error::AppError>>();
+    let outcome = save_registry_snapshot_bounded(never).await;
+    assert!(
+        outcome.is_none(),
+        "a save that never completes must be abandoned at the cap"
+    );
+}
+
+/// The bound must not disturb a healthy save: the snapshot lands in the repo
+/// within the cap and the helper reports success.
+#[tokio::test]
+async fn registry_snapshot_save_succeeds_within_the_cap() {
+    let dir = TempDir::new("snapshot");
+    let repo = std::path::PathBuf::from(dir.path());
+    let registry = crate::registry::ModelRegistry::new();
+
+    let outcome =
+        save_registry_snapshot_bounded(crate::registry::cache::save(&registry, &repo)).await;
+    assert!(
+        matches!(outcome, Some(Ok(()))),
+        "a healthy snapshot save must succeed through the bounded helper"
+    );
+    assert!(
+        repo.join(".lite-server-registry.json").is_file(),
+        "the snapshot must be on disk"
     );
 }
 
@@ -173,6 +207,57 @@ async fn initial_load_failure_runs_the_shared_teardown() {
         crate::metrics::prometheus::DRAINING.get(),
         1,
         "the startup failure must enter the shared teardown (draining is set there)"
+    );
+}
+
+/// The long-lived maintenance loops and the stop forwarder are spawned before
+/// serving starts, so an early `run` return must abort them explicitly — a
+/// host runtime would otherwise keep them alive past the failed startup. The
+/// guard must abort every handle it owns.
+#[tokio::test]
+async fn maintenance_guard_aborts_every_spawned_task() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let mut tasks = MaintenanceTasks::new();
+    for _ in 0..4 {
+        let ran = ran.clone();
+        tasks.spawn(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ran.store(true, Ordering::SeqCst);
+        }));
+    }
+
+    tasks.abort();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "an aborted maintenance loop must never run to completion"
+    );
+}
+
+/// Dropping the guard is the backstop for every early return: it must abort
+/// the same way the explicit method does.
+#[tokio::test]
+async fn maintenance_guard_drop_aborts_spawned_tasks() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let ran = Arc::new(AtomicBool::new(false));
+    {
+        let mut tasks = MaintenanceTasks::new();
+        let ran = ran.clone();
+        tasks.spawn(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ran.store(true, Ordering::SeqCst);
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "dropping the guard must abort the maintenance loops"
     );
 }
 

@@ -33,6 +33,61 @@ use tracing::{error, info, warn};
 static EARLY_STARTUP_ABORTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Owner for the maintenance loops and the stop forwarder spawned before the
+/// serving select. Collecting them gives every early startup return one abort
+/// point: `run` may execute on a host runtime, so a dropped process would
+/// otherwise leave the rate-limit sweep, sequence sweep, staging reaper and
+/// stop forwarder running after the failed startup.
+struct MaintenanceTasks {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MaintenanceTasks {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn spawn(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    /// Abort every owned task. Idempotent: aborting a finished handle is a
+    /// no-op, so the normal teardown and Drop may both call it.
+    fn abort(&self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for MaintenanceTasks {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Upper bound on the `cache_registry` snapshot write at shutdown. The
+/// snapshot is a small local JSON file written tmp-then-rename, so five
+/// seconds is far beyond any healthy write while still small next to the
+/// graceful drain window; it exists so an unresponsive filesystem cannot hold
+/// shutdown open forever.
+const REGISTRY_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Complete a registry snapshot save within [`REGISTRY_SNAPSHOT_TIMEOUT`].
+/// `None` means the save exceeded the cap and was abandoned; the caller warns
+/// and continues with shutdown. Returning the inner `Result` keeps write
+/// failures distinguishable from timeouts.
+async fn save_registry_snapshot_bounded<F>(save: F) -> Option<Result<(), AppError>>
+where
+    F: Future<Output = Result<(), AppError>>,
+{
+    tokio::time::timeout(REGISTRY_SNAPSHOT_TIMEOUT, save)
+        .await
+        .ok()
+}
+
 pub struct LiteServer {
     config: Config,
     registry: Arc<ModelRegistry>,
@@ -141,9 +196,14 @@ impl LiteServer {
     /// before the serving select loop: arm the force-quit watcher, flush
     /// buffered traces/metrics, and reap worker actors so the Python CLI
     /// runtime can drop cleanly. An early `?` return used to skip all of this.
-    async fn abort_failed_startup(&self, error: AppError) -> AppError {
+    async fn abort_failed_startup(
+        &self,
+        maintenance: &MaintenanceTasks,
+        error: AppError,
+    ) -> AppError {
         #[cfg(test)]
         EARLY_STARTUP_ABORTS.fetch_add(1, Ordering::SeqCst);
+        maintenance.abort();
         arm_force_quit_watcher();
         crate::telemetry::flush().await;
         self.worker_manager.shutdown().await;
@@ -204,6 +264,11 @@ impl LiteServer {
         // healthy from the first scrape.
         reset_startup_gauges();
 
+        // Owner for the maintenance loops and the stop forwarder. It is
+        // created before any early return so Drop always reaps what has been
+        // spawned; the explicit aborts below make the intent local.
+        let mut maintenance = MaintenanceTasks::new();
+
         // Register prometheus metrics
         if let Err(e) = prometheus::register_metrics() {
             error!("Failed to register metrics: {}", e);
@@ -213,10 +278,10 @@ impl LiteServer {
         // startup fast.
         if let Err(e) = prometheus::register_gie_metrics(&self.config.metrics.metric_namespace) {
             return Err(self
-                .abort_failed_startup(AppError::Config(format!(
-                    "invalid metrics.metric_namespace: {}",
-                    e
-                )))
+                .abort_failed_startup(
+                    &maintenance,
+                    AppError::Config(format!("invalid metrics.metric_namespace: {}", e)),
+                )
                 .await);
         }
 
@@ -225,9 +290,9 @@ impl LiteServer {
         let rate_limiter = std::sync::Arc::new(crate::rate_limit::RateLimiter::new(
             self.config.rate_limit.max_buckets,
         ));
-        // Handles kept for the shutdown abort list below — these
-        // maintenance loops must not outlive the drain window.
-        let rate_limit_sweep_handle = {
+        // Owned by the maintenance guard — these loops must not outlive the
+        // drain window or an early startup return.
+        maintenance.spawn({
             let limiter = rate_limiter.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -239,11 +304,11 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Reap expired / over-cap sequence→worker affinity entries every
         // 60s so unauthenticated sequence hints cannot grow the map unbounded.
-        let sequence_sweep_handle = {
+        maintenance.spawn({
             let seq_reg = self.inference_queue.sequence_registry().clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -258,13 +323,13 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Hourly reaper for abandoned upload/unpack staging dirs — the
         // startup sweep (below) runs once, but sessions abandoned mid-run
         // would otherwise linger until the next restart. Same 24h gate and
         // session.json liveness double-gate as the startup sweep.
-        let staging_reaper_handle = {
+        maintenance.spawn({
             let repo = std::path::PathBuf::from(&self.config.model_repository.path);
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -284,7 +349,7 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Start respawn listener for health-check-kill / rolling-recycle
         // worker restarts
@@ -330,10 +395,10 @@ impl LiteServer {
         let (stop_watch_tx, mut startup_stop_rx) = tokio::sync::watch::channel(());
         let mut loop_stop_rx = stop_watch_tx.subscribe();
         if let Some(rx) = shutdown_rx {
-            tokio::spawn(async move {
+            maintenance.spawn(tokio::spawn(async move {
                 let _ = rx.await;
                 let _ = stop_watch_tx.send(());
-            });
+            }));
         }
 
         // Build rotating TLS stores before binding anything — invalid
@@ -350,7 +415,7 @@ impl LiteServer {
                 self.config.server.keepalive_timeout <= 0.0,
             ) {
                 Ok(store) => Some(Arc::new(store)),
-                Err(e) => return Err(self.abort_failed_startup(e).await),
+                Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
             },
             None => None,
         };
@@ -359,7 +424,7 @@ impl LiteServer {
                 Some(s) => {
                     match crate::tls::TlsConfigStore::load(&s, crate::tls::TlsProtocol::Grpc) {
                         Ok(store) => Some(Arc::new(store)),
-                        Err(e) => return Err(self.abort_failed_startup(e).await),
+                        Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
                     }
                 }
                 None => None,
@@ -409,7 +474,7 @@ impl LiteServer {
             match listeners::PreboundListeners::bind(&self.config, &grpc_host, &metrics_host).await
             {
                 Ok(bound) => bound,
-                Err(e) => return Err(self.abort_failed_startup(e).await),
+                Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
             };
         let resolved_ports = bound.resolved_ports(&self.config);
 
@@ -417,7 +482,7 @@ impl LiteServer {
         // listener has bound, before any worker spawns. A write failure
         // takes the same cleanup path as a bind failure.
         if let Err(e) = super::bound_file::announce_if_requested(&bound) {
-            return Err(self.abort_failed_startup(e).await);
+            return Err(self.abort_failed_startup(&maintenance, e).await);
         }
 
         // Workers spawned by the initial load (and every later spawn) must
@@ -436,6 +501,7 @@ impl LiteServer {
                 info!("shutdown signal received during startup; exiting before serving");
                 // The signal that entered this branch is the first event; a
                 // repeat during teardown must force the process out.
+                maintenance.abort();
                 arm_force_quit_watcher();
                 crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
@@ -443,6 +509,7 @@ impl LiteServer {
             }
             _ = startup_stop_rx.changed() => {
                 info!("stop_server received during startup; exiting before serving");
+                maintenance.abort();
                 arm_force_quit_watcher();
                 crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
@@ -831,9 +898,9 @@ impl LiteServer {
         if let Some(h) = reload_handle {
             h.abort();
         }
-        rate_limit_sweep_handle.abort();
-        sequence_sweep_handle.abort();
-        staging_reaper_handle.abort();
+        // Also aborts the stop forwarder: past the select it has either
+        // already fired or will never be needed again.
+        maintenance.abort();
         if let Some(h) = cert_reloader_handle {
             h.abort();
         }
@@ -978,8 +1045,14 @@ impl LiteServer {
         // snapshot).
         if serving && self.config.server.cache_registry {
             let repo_path = crate::config::resolve_repo_path(&self.config.model_repository.path);
-            if let Err(e) = crate::registry::cache::save(&self.registry, &repo_path).await {
-                warn!("registry cache snapshot failed: {e}");
+            let save = crate::registry::cache::save(&self.registry, &repo_path);
+            match save_registry_snapshot_bounded(save).await {
+                Some(Err(e)) => warn!("registry cache snapshot failed: {e}"),
+                None => warn!(
+                    "registry cache snapshot timed out after {}s; continuing shutdown",
+                    REGISTRY_SNAPSHOT_TIMEOUT.as_secs()
+                ),
+                Some(Ok(())) => {}
             }
         }
 
