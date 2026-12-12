@@ -61,6 +61,8 @@ impl ModelConfig {
         )?;
         check_duration_secs("health_check_interval", self.health_check_interval)?;
         check_duration_secs("ejection_timeout", self.ejection_timeout)?;
+        check_duration_secs("ejection_max_timeout", self.ejection_max_timeout)?;
+        check_duration_secs("queue_timeout_secs", self.queue_timeout_secs)?;
         check_duration_secs("startup_timeout", self.startup_timeout)?;
         check_duration_secs("health_check_timeout", self.health_check_timeout)?;
         check_duration_secs("worker_kill_timeout", self.worker_kill_timeout)?;
@@ -90,6 +92,14 @@ impl ModelConfig {
                 self.recycle_max_percent
             );
         }
+        // Same documented 1-100 range as recycle_max_percent: 0 would floor
+        // to one ejected slot via .max(1), >100 claims every slot at once.
+        if !(1..=100).contains(&self.ejection_max_percent) {
+            config_bail!(
+                "config field `ejection_max_percent` must be within 1-100, got {}",
+                self.ejection_max_percent
+            );
+        }
         // devices: must resolve to a non-empty worker_id → device plan.
         // Invalid values (0 / negative / float, empty list or map, duplicate
         // or non-integer entries, non-"auto" strings, map form combined with
@@ -101,6 +111,11 @@ impl ModelConfig {
         // Legacy warmup migration sentinel (same gate as load_model_config).
         if let Some(w) = &self.policies.warmup {
             w.validate()?;
+            // Both budgets are converted with `Duration::from_secs_f32` on
+            // the load/warmup path; reject non-finite/negative/overflow
+            // values here instead of panicking later.
+            check_duration_secs("policies.warmup.timeout_secs", w.timeout_secs)?;
+            check_duration_secs("policies.warmup.total_timeout_secs", w.total_timeout_secs)?;
         }
         Ok(())
     }
