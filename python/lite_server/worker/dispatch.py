@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from lite_server import _json
-from lite_server.api import LitAPI
+from lite_server.api import LitAPI, metric_scope
 from lite_server.chat import ChatRequest, CompletionRequest, EmbeddingRequest
 from lite_server.context import (
     Headers,
@@ -269,16 +269,20 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
 
     The caller runs this as one task per request, so binding the request's
     correlation snapshot here covers the whole unary/batch/route path without
-    leaking into concurrent requests.
+    leaking into concurrent requests. A fresh metric scope is installed for
+    the same lifetime: one logical request (a batch stays one aggregate)
+    owns its ``report_metric`` / ``report_token_usage`` reports, so
+    concurrent requests cannot drain each other's usage.
     """
     uid = request.uid
     meta = _meta_from_proto(request.meta) if request.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
     )
     with request_context(meta):
-        await _handle_request_in_context(
-            lit_api, request, socket, log, uid, meta, active_streams,
-        )
+        with metric_scope():
+            await _handle_request_in_context(
+                lit_api, request, socket, log, uid, meta, active_streams,
+            )
 
 
 async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,

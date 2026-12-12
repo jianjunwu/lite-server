@@ -27,6 +27,7 @@ Design rules:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -35,7 +36,7 @@ from lite_server import _json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Awaitable, Callable
 
-from lite_server.api import LitAPI
+from lite_server.api import LitAPI, _metric_scope
 from lite_server.callbacks._base import (
     _BATCH_HOOKS,
     _DATA_HOOKS,
@@ -383,45 +384,69 @@ def extract_response_meta(headers: dict[str, str] | None) -> tuple[int, str, dic
     return sc, mt, clean if clean else None
 
 
-def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Metrics | None:
-    """Collect pre-registered custom metrics from the LitAPI instance.
+def _drain_device_metrics_locked(lit_api: LitAPI):
+    """Drain device-scoped readings; caller holds ``lit_api._metric_lock``."""
+    accel_readings = list(getattr(lit_api, "_accelerator_readings", {}).values())
+    if accel_readings:
+        lit_api._accelerator_readings = {}
+    kv_cache_utilization = getattr(lit_api, "_kv_cache_utilization", None)
+    if hasattr(lit_api, "_kv_cache_utilization"):
+        lit_api._kv_cache_utilization = None
+    return accel_readings, kv_cache_utilization
 
-    The swap (read + reset) is protected by ``_metric_lock`` so concurrent
-    ``report_metric`` calls from the executor thread cannot land in the
-    window between iteration-end and reset.
+
+def collect_metrics(lit_api: LitAPI, tokens_generated: int | None = None) -> Metrics | None:
+    """Collect custom metrics for the current request/stream.
+
+    When a metric scope is active (installed per request, stream, or
+    session), only that scope is drained: its metric values and exact token
+    usage belong to exactly one logical request, so concurrent requests
+    cannot account for each other. With no scope (continuous batching,
+    standalone calls) the per-worker instance buffer is drained instead.
+
+    The swap (read + reset) is protected by the scope's lock / ``_metric_lock``
+    so concurrent ``report_metric`` calls from the executor thread cannot land
+    in the window between iteration-end and reset.
 
     ``tokens_generated``: approximate per-stream chunk count — passed only
     on the streaming path (at Done/close), fed directly into Metrics as a
-    parameter, and ``not`` through the shared ``_metric_values`` channel
-    (that channel is per-worker and shared across concurrent streams, so
-    using it would misattribute across streams). Unary does not pass it
-    (defaults to None -> 0): there is no chunk concept, and exact counting
+    parameter, and ``not`` through the metric buffer (that buffer is now
+    request-scoped, but the chunk count is still tracked by the stream
+    consumer so a fallback path cannot misattribute it). Unary does not pass
+    it (defaults to None -> 0): there is no chunk concept, and exact counting
     depends on the tokenizer (future work).
 
-    Accelerator readings are drained in the same swap: latest-per-device,
-    so an idle model (no responses to piggyback on) simply keeps its buffer
-    until traffic resumes — it cannot grow without bound.
+    Accelerator readings are drained in the same call: latest-per-device, so
+    an idle model (no responses to piggyback on) simply keeps its buffer
+    until traffic resumes — it cannot grow without bound. KV-cache
+    utilization is device-scoped for the same reason.
 
-    Exact token usage and KV-cache utilization are drained in the same
-    swap. They are emitted with protobuf optional presence only when the
-    model actually reported them; absence is preserved (the core must not
-    fabricate zeros).
+    Exact token usage and KV-cache utilization are emitted with protobuf
+    optional presence only when the model actually reported them; absence is
+    preserved (the core must not fabricate zeros).
     """
-    with lit_api._metric_lock:
-        values = getattr(lit_api, "_metric_values", None) or []
-        lit_api._metric_values = []
-        accel_readings = list(getattr(lit_api, "_accelerator_readings", {}).values())
-        if accel_readings:
-            lit_api._accelerator_readings = {}
-        input_tokens = getattr(lit_api, "_reported_input_tokens", None)
-        output_tokens = getattr(lit_api, "_reported_output_tokens", None)
-        kv_cache_utilization = getattr(lit_api, "_kv_cache_utilization", None)
-        if hasattr(lit_api, "_reported_input_tokens"):
-            lit_api._reported_input_tokens = None
-        if hasattr(lit_api, "_reported_output_tokens"):
-            lit_api._reported_output_tokens = None
-        if hasattr(lit_api, "_kv_cache_utilization"):
-            lit_api._kv_cache_utilization = None
+    scope = _metric_scope.get()
+    if scope is not None:
+        with scope.lock:
+            values = scope.values
+            scope.values = []
+            input_tokens = scope.input_tokens
+            output_tokens = scope.output_tokens
+            scope.input_tokens = None
+            scope.output_tokens = None
+        with lit_api._metric_lock:
+            accel_readings, kv_cache_utilization = _drain_device_metrics_locked(lit_api)
+    else:
+        with lit_api._metric_lock:
+            values = getattr(lit_api, "_metric_values", None) or []
+            lit_api._metric_values = []
+            input_tokens = getattr(lit_api, "_reported_input_tokens", None)
+            output_tokens = getattr(lit_api, "_reported_output_tokens", None)
+            if hasattr(lit_api, "_reported_input_tokens"):
+                lit_api._reported_input_tokens = None
+            if hasattr(lit_api, "_reported_output_tokens"):
+                lit_api._reported_output_tokens = None
+            accel_readings, kv_cache_utilization = _drain_device_metrics_locked(lit_api)
     specs = lit_api._metric_specs
     gauges, counters, histograms = [], [], []
     for mid, val in values:
@@ -1041,13 +1066,20 @@ class Pipeline:
         unlike sync *stages* (which run inline on the loop), generator
         consumption may block arbitrarily long and must never freeze the
         event loop. The thread is created lazily on first use.
+
+        ``run_in_executor`` does not propagate the caller's contextvars, but
+        the generator's ``report_metric`` / ``report_token_usage`` calls must
+        land in this stream's metric scope. Copy the calling context and run
+        the callable inside it on the executor thread; the copied scope
+        reference is shared, so reports accumulate in the same buffer.
         """
         if self._gen_executor is None:
             self._gen_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="lite-gen"
             )
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(self._gen_executor, fn, *args)
+        context = contextvars.copy_context()
+        result = await loop.run_in_executor(self._gen_executor, context.run, fn, *args)
         # Sync callable may still return a coroutine (e.g. an object with
         # async __call__) — same runtime guard as _adapt.
         if inspect.iscoroutine(result):
@@ -1105,7 +1137,9 @@ class Pipeline:
             self._gen_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="lite-gen"
             )
-        self._gen_executor.submit(_quiet_close)
+        # Same context propagation as run_blocking: a generator's finally
+        # block may report metrics and must see this stream's scope.
+        self._gen_executor.submit(contextvars.copy_context().run, _quiet_close)
 
     def close(self) -> None:
         """Shut down the generator-consumption thread (worker teardown)."""

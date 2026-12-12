@@ -10,10 +10,11 @@ import functools
 import inspect
 import logging
 import time
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from lite_server import _json
-from lite_server.api import LitAPI
+from lite_server.api import LitAPI, _MetricScope, metric_scope
 from lite_server.context import (
     Headers,
     RequestContext,
@@ -44,6 +45,16 @@ from lite_server.worker.common import (
 def _serialize_route_chunk(item) -> bytes:
     """One streamed item → wire bytes: bytes verbatim, str utf-8, else JSON."""
     return serialize_body(item)
+
+
+def _scope_ctx(scope: "_MetricScope | None"):
+    """Bind *scope* when the session carries one; otherwise a no-op.
+
+    Sessions built by the open handler always have a scope. Doubles/tests
+    that construct a session directly may not, and must keep the previous
+    no-scope (instance fallback) behavior.
+    """
+    return metric_scope(scope) if scope is not None else nullcontext()
 
 
 def _schedule_stream_close(awaitable, log: logging.Logger, stream_id: str,
@@ -254,9 +265,10 @@ class _BidiSession:
     sending frames, re-running on_close, or re-firing on_stream_close.
     """
 
-    __slots__ = ("handler", "on_chunk", "on_close", "ctx", "closed", "chunk_count")
+    __slots__ = ("handler", "on_chunk", "on_close", "ctx", "closed", "chunk_count", "scope")
 
-    def __init__(self, handler, on_chunk, on_close, ctx: RequestContext):
+    def __init__(self, handler, on_chunk, on_close, ctx: RequestContext,
+                 scope: "_MetricScope | None" = None):
         self.handler = handler
         self.on_chunk = on_chunk
         self.on_close = on_close
@@ -265,6 +277,10 @@ class _BidiSession:
         # Per-stream output chunk count (on_chunk outputs + final chunk,
         # reported at close).
         self.chunk_count = 0
+        # Metric scope established at open. Later chunk/close actions run in
+        # separate receive-loop iterations, so they re-bind this scope to keep
+        # the session's reports on one buffer.
+        self.scope = scope
 
 
 class _DecoupledSession:
@@ -293,7 +309,8 @@ def _bind_sender_context(method):
     @functools.wraps(method)
     async def _wrapped(self, *args, **kwargs):
         with request_context(self._ctx.meta):
-            return await method(self, *args, **kwargs)
+            with _scope_ctx(getattr(self, "_metric_scope", None)):
+                return await method(self, *args, **kwargs)
     return _wrapped
 
 
@@ -309,7 +326,7 @@ class _ResponseSender:
     """
 
     def __init__(self, lit_api, pipe, stream_id, socket, log, ctx: RequestContext,
-                 active_streams: dict):
+                 active_streams: dict, scope: "_MetricScope | None" = None):
         self._lit_api = lit_api
         self._pipe = pipe
         self._stream_id = stream_id
@@ -317,6 +334,10 @@ class _ResponseSender:
         self._log = log
         self._ctx = ctx
         self._active_streams = active_streams
+        # The model may push from a child task or thread that did not inherit
+        # the open handler's context, so send()/close() re-bind the stream's
+        # metric scope explicitly.
+        self._metric_scope = scope
         self.closed = False
         # Grace cancel (rolling-recycle eviction): the model should wrap up
         # and close() itself within the window; hard cancel fires on expiry.
@@ -467,8 +488,9 @@ async def _finish_bidi_cancel(pipe, session: _BidiSession, stream_id: str,
     """Complete a deferred hard cancel: balance on_close, then the
     on_stream_close hook — the same semantics as the immediate bidi cancel
     (no terminal frame is sent)."""
-    await _close_bidi_quietly(session.on_close, session.ctx, stream_id, log)
-    await pipe.run_on_stream_close(session.ctx, "cancel")
+    with _scope_ctx(session.scope):
+        await _close_bidi_quietly(session.on_close, session.ctx, stream_id, log)
+        await pipe.run_on_stream_close(session.ctx, "cancel")
 
 
 async def _send_bidi_final_chunk(
@@ -605,7 +627,14 @@ async def _handle_stream_async(
         if action == "open":
             await _handle_stream_open_async(lit_api, stream_req, socket, active_streams, log)
         elif action == "chunk":
-            await _handle_stream_chunk_async(lit_api, stream_req, socket, active_streams, log)
+            # Chunks are separate receive-loop events: re-bind the session's
+            # metric scope so on_chunk / encode reports stay on its buffer.
+            entry = active_streams.get(stream_id)
+            scope = entry.scope if isinstance(entry, _BidiSession) else None
+            with _scope_ctx(scope):
+                await _handle_stream_chunk_async(
+                    lit_api, stream_req, socket, active_streams, log,
+                )
         elif action in ("close", "cancel"):
             # Grace cancel (rolling-recycle eviction): do NOT pop/fire — the
             # stream gets a window to wrap up and end itself with a normal Done.
@@ -653,25 +682,26 @@ async def _handle_stream_async(
             pipe = _get_pipeline(lit_api)
             if isinstance(entry, _BidiSession):
                 entry.closed = True  # terminal flag: in-flight chunk processing stops
-                on_close_output = await _close_bidi_quietly(
-                    entry.on_close, entry.ctx, stream_id, log
-                )
-                if action == "close":
-                    # Deliver on_close's return as a final chunk (symmetric with
-                    # on_open/on_chunk) before Done.  Encoding failures are
-                    # isolated — Done is still sent below; tokens_generated counts
-                    # only chunks actually emitted (encode failure → not counted).
-                    final_chunk = 0
-                    if on_close_output is not None and await _send_bidi_final_chunk(
-                        lit_api, entry.ctx, on_close_output, stream_id, socket, log
-                    ):
-                        final_chunk = 1
-                    # Per-stream chunk count = on_chunk outputs + final chunk.
-                    metrics = collect_metrics(lit_api, tokens_generated=entry.chunk_count + final_chunk)
-                    await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
-                    await pipe.run_on_stream_close(entry.ctx, "done")
-                else:  # cancel — on_close balanced, no terminal frame sent
-                    await pipe.run_on_stream_close(entry.ctx, "cancel")
+                with _scope_ctx(entry.scope):
+                    on_close_output = await _close_bidi_quietly(
+                        entry.on_close, entry.ctx, stream_id, log
+                    )
+                    if action == "close":
+                        # Deliver on_close's return as a final chunk (symmetric with
+                        # on_open/on_chunk) before Done.  Encoding failures are
+                        # isolated — Done is still sent below; tokens_generated counts
+                        # only chunks actually emitted (encode failure → not counted).
+                        final_chunk = 0
+                        if on_close_output is not None and await _send_bidi_final_chunk(
+                            lit_api, entry.ctx, on_close_output, stream_id, socket, log
+                        ):
+                            final_chunk = 1
+                        # Per-stream chunk count = on_chunk outputs + final chunk.
+                        metrics = collect_metrics(lit_api, tokens_generated=entry.chunk_count + final_chunk)
+                        await socket.send(_make_stream_done(stream_id, metrics).SerializeToString())
+                        await pipe.run_on_stream_close(entry.ctx, "done")
+                    else:  # cancel — on_close balanced, no terminal frame sent
+                        await pipe.run_on_stream_close(entry.ctx, "cancel")
             elif isinstance(entry, asyncio.Task):
                 # Uni-stream cancel: on_stream_close("cancel") is driven inside the
                 # task's _consume_stream CancelledError handler.
@@ -823,6 +853,28 @@ async def _handle_stream_open_async(
     active_streams: dict[str, Any],
     log: logging.Logger,
 ):
+    """Open a stream under a fresh per-stream metric scope.
+
+    The scope belongs to the logical stream/session, not to this action:
+    consumer tasks created here inherit it, bidi sessions store it, and the
+    decoupled sender re-binds it on every push. That keeps each stream's
+    ``report_metric`` / ``report_token_usage`` reports isolated from
+    concurrent streams and from the following request.
+    """
+    with metric_scope() as scope:
+        await _handle_stream_open_scoped(
+            lit_api, stream_req, socket, active_streams, log, scope,
+        )
+
+
+async def _handle_stream_open_scoped(
+    lit_api: LitAPI,
+    stream_req: StreamRequest,
+    socket,
+    active_streams: dict[str, Any],
+    log: logging.Logger,
+    scope: _MetricScope,
+):
     """Open a stream: bidi handler, stream_predict generator, or predict fallback."""
     stream_id = stream_req.stream_id
     open_req = stream_req.open
@@ -871,7 +923,9 @@ async def _handle_stream_open_async(
                 error_type="not_implemented").SerializeToString())
             return
         ctx = RequestContext(meta=meta, request={}, mode="decoupled")
-        sender = _ResponseSender(lit_api, pipe, stream_id, socket, log, ctx, active_streams)
+        sender = _ResponseSender(
+            lit_api, pipe, stream_id, socket, log, ctx, active_streams, scope=scope,
+        )
         # Register the session BEFORE any await (preprocess / predict_decoupled
         # both suspend): a cancel arriving while the model runs must find the
         # sender instead of being silently dropped — previously the session
@@ -1036,10 +1090,14 @@ async def _handle_stream_open_async(
             body, _ = unwrap_response(ctx.response)
             # Register only after the open fully succeeded — a failed open
             # must not leave a half-open session behind.
-            active_streams[stream_id] = _BidiSession(handler, on_chunk, on_close, ctx)
+            active_streams[stream_id] = _BidiSession(
+                handler, on_chunk, on_close, ctx, scope=scope,
+            )
             await socket.send(_make_stream_chunk(stream_id, serialize_body(body), is_final=False).SerializeToString())
             return
-        active_streams[stream_id] = _BidiSession(handler, on_chunk, on_close, ctx)
+        active_streams[stream_id] = _BidiSession(
+            handler, on_chunk, on_close, ctx, scope=scope,
+        )
         return
 
     # --- Fallback: predict() once, send as single chunk -------------------

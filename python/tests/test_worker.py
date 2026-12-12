@@ -4004,6 +4004,129 @@ class TestUnaryErrorMetricDrain:
 
 
 # ---------------------------------------------------------------------------
+# Request/stream metric scope isolation
+# ---------------------------------------------------------------------------
+
+class TestMetricScopeIsolation:
+    """Usage/custom-metric buffers are request-scoped, not a per-worker
+    channel: concurrent requests must never drain each other's reports."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_unary_requests_keep_token_usage_isolated(self):
+        """Two overlapping unary requests report distinct output tokens while
+        both are in flight; each response must carry only its own counts."""
+
+        class ConcurrentUsageModel(LitAPI):
+            def __init__(self):
+                super().__init__()
+                self._arrived = 0
+                self._both_reported = asyncio.Event()
+
+            async def predict(self, x):
+                n = int(x["n"])
+                self.report_token_usage(input_tokens=n * 10, output_tokens=n)
+                self._arrived += 1
+                if self._arrived == 2:
+                    self._both_reported.set()
+                # Hold both requests in flight after reporting. A shared
+                # per-worker buffer is drained by whichever response is
+                # finalized first, so the other one would see it empty.
+                await self._both_reported.wait()
+                return {"n": n}
+
+        model = ConcurrentUsageModel()
+        socket = AsyncMockSocket()
+        requests = [
+            Request(uid="iso-a",
+                    single=SingleRequest(data=json.dumps({"n": 3}).encode())),
+            Request(uid="iso-b",
+                    single=SingleRequest(data=json.dumps({"n": 7}).encode())),
+        ]
+        await asyncio.gather(
+            *(inference._handle_request_async(model, req, socket, log)
+              for req in requests)
+        )
+
+        responses = {}
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            responses[resp.uid] = resp.metrics
+
+        a = responses["iso-a"]
+        b = responses["iso-b"]
+        assert a.HasField("input_tokens") and a.input_tokens == 30
+        assert a.HasField("output_tokens") and a.output_tokens == 3
+        assert b.HasField("input_tokens") and b.input_tokens == 70
+        assert b.HasField("output_tokens") and b.output_tokens == 7
+
+    @pytest.mark.asyncio
+    async def test_cancelled_chat_stream_tokens_do_not_leak_into_next_request(self):
+        """A cancelled typed chat stream's buffered usage must die with that
+        stream, not be drained into the next request's response."""
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChunk,
+            ChatChunkChoice,
+            ChatDelta,
+        )
+
+        class ChatUsageModel(ChatAPI, LitAPI):
+            def __init__(self):
+                super().__init__()
+                self.reported = asyncio.Event()
+
+            async def chat_stream(self, request, ctx=None):
+                self.report_token_usage(output_tokens=5)
+                self.reported.set()
+                yield ChatChunk(
+                    id="backend", created=1, model="m",
+                    choices=[ChatChunkChoice(index=0, delta=ChatDelta(content="a"))],
+                )
+                await asyncio.sleep(60)
+
+            def predict(self, x):
+                self.report_token_usage(output_tokens=9)
+                return x
+
+        model = ChatUsageModel()
+        socket = AsyncMockSocket()
+        active: dict = {}
+        open_req = StreamRequest(
+            stream_id="leak-chat",
+            open=StreamOpen(data=b"{}", meta=ProtoRequestMeta(operation="chat")),
+        )
+        await inference._handle_stream_open_async(model, open_req, socket, active, log)
+        task = active["leak-chat"]
+        await asyncio.wait_for(model.reported.wait(), 5)
+
+        cancel_req = Request(stream=StreamRequest(
+            stream_id="leak-chat", cancel=StreamCancel(reason="client-gone"),
+        ))
+        await inference._handle_stream_async(model, cancel_req, socket, active, log)
+        assert task.done()
+        assert "leak-chat" not in active
+        assert model._reported_output_tokens is None
+
+        await inference._handle_request_async(
+            model,
+            Request(uid="after-cancel", single=SingleRequest(data=b"{}")),
+            socket,
+            log,
+        )
+        next_resp = None
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            if resp.uid == "after-cancel":
+                next_resp = resp
+        assert next_resp is not None
+        assert next_resp.HasField("metrics")
+        assert next_resp.metrics.HasField("output_tokens")
+        assert next_resp.metrics.output_tokens == 9
+
+
+# ---------------------------------------------------------------------------
 # Bidirectional streaming
 # ---------------------------------------------------------------------------
 
@@ -4400,6 +4523,9 @@ class TestBidiStreamingAsyncLoop:
         assert resp.stream.error.message == "on_chunk failed: chunk failed"
 
     def test_bidi_metrics_collected_on_close(self):
+        # Reports are stream-scoped, so report from a session hook (on_open),
+        # not before the stream exists (that would use the no-scope fallback
+        # buffer and legitimately not ride this stream's Done frame).
         class MetricHandler(BidiStreamHandler):
             def on_open(self, initial_data):
                 return None
@@ -4415,11 +4541,17 @@ class TestBidiStreamingAsyncLoop:
                 return x
 
             def bidi_stream(self):
-                return MetricHandler()
+                model = self
+
+                class ReportingHandler(MetricHandler):
+                    def on_open(self, initial_data):
+                        model.report_metric(model.cid, 1.0)
+                        return None
+
+                return ReportingHandler()
 
         model = MetricBidiModel()
-        cid = model.register_metric("c1", "counter")
-        model.report_metric(cid, 1.0)
+        model.cid = model.register_metric("c1", "counter")
 
         socket = AsyncMockSocket()
         socket.inject(Request(
