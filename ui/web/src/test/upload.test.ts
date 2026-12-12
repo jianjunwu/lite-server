@@ -16,7 +16,7 @@ import {
   uploadModelFilesResumable,
   __test__,
 } from '../api/upload';
-import { ApiError } from '../api/client';
+import { ApiError, isCancelledError } from '../api/client';
 
 interface RecordedReq {
   url: string;
@@ -309,6 +309,107 @@ describe('uploadModelChunked', () => {
     expect(server.requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
     const complete = server.requests.find((r) => r.url.includes('complete'));
     expect(complete?.url).toContain('force=true');
+  });
+});
+
+describe('uploadModelChunked cancellation', () => {
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  /** A request that only settles when its AbortSignal fires, emulating the
+   * browser rejecting an in-flight fetch with AbortError. */
+  function pendingUntilAbort(init?: RequestInit): Promise<Response> {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () =>
+        reject(new DOMException('The user aborted a request.', 'AbortError')),
+      );
+    });
+  }
+
+  async function expectCancelled(handle: ReturnType<typeof uploadModelChunked>) {
+    const err = await handle.promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toBe('upload cancelled');
+    expect(isCancelledError(err)).toBe(true);
+  }
+
+  it('should_report_upload_cancelled_when_aborted_during_session_init', async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      pendingUntilAbort(init),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_report_upload_cancelled_when_aborted_during_a_chunk_put', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('upload-sessions')) {
+        return Promise.resolve(jsonResponse({ session_id: 'sess-1', chunk_size: 8 }, 201));
+      }
+      if (init?.method === 'PUT') return pendingUntilAbort(init);
+      throw new Error(`unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'PUT')).toBe(true),
+    );
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_report_upload_cancelled_when_aborted_during_complete', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('upload-sessions')) {
+        return Promise.resolve(jsonResponse({ session_id: 'sess-1', chunk_size: 8 }, 201));
+      }
+      if (init?.method === 'PUT') {
+        return Promise.resolve(jsonResponse({ received: 0 }));
+      }
+      if (init?.method === 'POST' && url.includes('/complete')) {
+        return pendingUntilAbort(init);
+      }
+      throw new Error(`unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/complete'))).toBe(true),
+    );
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_keep_genuine_network_errors_distinct_from_cancellation', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      throw new TypeError('Failed to fetch');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const file = fileOf(['abcdefgh']);
+    const handle = uploadModelChunked('prod', 'm', '1', [file], { retryDelayMs: 0 });
+    const err = await handle.promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(0);
+    // The init request failed for real; the user did not cancel anything.
+    expect((err as ApiError).message).toBe('Failed to fetch');
+    expect(isCancelledError(err)).toBe(false);
   });
 });
 

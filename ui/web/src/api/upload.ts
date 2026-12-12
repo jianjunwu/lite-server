@@ -124,8 +124,24 @@ export function uploadModelChunked(
   };
 
   const aborted = () => signal.aborted;
+  const cancelled = () => new ApiError(0, null, null, 'upload cancelled');
   const throwIfAborted = () => {
-    if (aborted()) throw new ApiError(0, null, null, 'upload cancelled');
+    if (aborted()) throw cancelled();
+  };
+
+  // apiFetch maps a browser AbortError to a generic ApiError(0, "network
+  // error"), which isCancelledError cannot recognize. Every chunked-path
+  // request funnels through here so an abort that lands while a request is
+  // in flight surfaces the canonical cancellation instead of a failure.
+  const callApi = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    try {
+      const data = await apiFetch<T>(instanceId, path, init);
+      if (aborted()) throw cancelled();
+      return data;
+    } catch (err) {
+      if (aborted()) throw cancelled();
+      throw err;
+    }
   };
 
   const promise = (async (): Promise<UploadResult> => {
@@ -143,7 +159,7 @@ export function uploadModelChunked(
       stored.fingerprints.every((f, i) => f === fingerprints[i])
     ) {
       try {
-        const info = await apiFetch<SessionInfo>(instanceId, `${base}/${enc(stored.sessionId)}`, {
+        const info = await callApi<SessionInfo>(`${base}/${enc(stored.sessionId)}`, {
           signal,
         });
         sessionId = stored.sessionId;
@@ -155,8 +171,7 @@ export function uploadModelChunked(
       }
     }
     if (!sessionId) {
-      const created = await apiFetch<{ session_id: string; chunk_size: number }>(
-        instanceId,
+      const created = await callApi<{ session_id: string; chunk_size: number }>(
         base,
         {
           method: 'POST',
@@ -196,8 +211,7 @@ export function uploadModelChunked(
           let attempt = 0;
           for (;;) {
             try {
-              await apiFetch(
-                instanceId,
+              await callApi(
                 `${base}/${enc(sessionId!)}/files/${fi}/chunks/${ci}`,
                 { method: 'PUT', body: blob, signal },
               );
@@ -221,8 +235,7 @@ export function uploadModelChunked(
 
     // 3. Finalize server-side (concat + hash check + atomic commit).
     throwIfAborted();
-    const result = await apiFetch<UploadResult>(
-      instanceId,
+    const result = await callApi<UploadResult>(
       `${base}/${enc(sessionId)}/complete?load=${opts.load ?? true}${opts.force ? '&force=true' : ''}`,
       { method: 'POST', signal },
     );
