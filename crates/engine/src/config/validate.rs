@@ -380,6 +380,7 @@ impl Config {
                 );
             }
         }
+        self.validate_logging()?;
         self.validate_tls()?;
         // Serve-time-only checks belong in the pre-deployment gate too —
         // config-check / validate_server_config run only this function:
@@ -421,6 +422,31 @@ impl Config {
             config_bail!(
                 "config field `telemetry.protocol`: `http` is not implemented this period \
                  (reserved); use `grpc` (default) or set telemetry.enabled=false"
+            );
+        }
+        Ok(())
+    }
+
+    /// Logging rotation must name a supported strategy and, for every strategy
+    /// that retains rotated archives, keep at least one. `backup_count: 0`
+    /// makes daily/hourly cleanup delete each archive immediately and is
+    /// rejected by the size appender at construction, so it fails startup
+    /// instead of silently discarding logs. An unknown rotation used to fall
+    /// back to "none" with only an eprintln invisible to `config-check`.
+    fn validate_logging(&self) -> ConfigResult<()> {
+        let retaining = match self.logging.rotation.as_str() {
+            "none" => false,
+            "size" | "daily" | "hourly" => true,
+            other => config_bail!(
+                "config field `logging.rotation` must be \"none\", \"size\", \"daily\" or \
+                 \"hourly\", got \"{other}\""
+            ),
+        };
+        if retaining && self.logging.backup_count == 0 {
+            config_bail!(
+                "config field `logging.backup_count` must be >= 1 when `logging.rotation` is \
+                 \"{}\" (0 would delete every rotated log)",
+                self.logging.rotation
             );
         }
         Ok(())

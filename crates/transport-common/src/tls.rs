@@ -121,6 +121,24 @@ impl TlsConfigStore {
     /// [`Self::load`]; the previously loaded configuration stays active.
     pub fn reload(&self) -> Result<bool, AppError> {
         let pem = read_pem_files(&self.settings)?;
+        self.apply_pem(pem)
+    }
+
+    /// Async reload for the background driver. PEM reads go through
+    /// `tokio::fs` so a slow or stalled filesystem cannot block a runtime
+    /// worker (a current-thread runtime would otherwise stall every task).
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::load`]; the previously loaded configuration
+    /// stays active.
+    pub async fn reload_async(&self) -> Result<bool, AppError> {
+        let pem = read_pem_files_async(&self.settings).await?;
+        self.apply_pem(pem)
+    }
+
+    /// Rebuild and swap the config from already-read PEM bytes, only when the
+    /// content changed. On a parse/build error the previous store is untouched.
+    fn apply_pem(&self, pem: PemFiles) -> Result<bool, AppError> {
         let hash = pem.content_hash();
         if self.state.load().content_hash == hash {
             return Ok(false);
@@ -165,6 +183,25 @@ fn read_pem_files(settings: &TlsSettings) -> Result<PemFiles, AppError> {
         key: read(&settings.key_path)?,
         ca: match &settings.mtls_ca_path {
             Some(p) => Some(read(p)?),
+            None => None,
+        },
+    })
+}
+
+/// Async sibling of [`read_pem_files`] for the reload driver. `tokio::fs`
+/// dispatches the blocking read to the blocking pool, keeping the runtime
+/// worker free while a slow filesystem (or a hung network mount) is read.
+async fn read_pem_files_async(settings: &TlsSettings) -> Result<PemFiles, AppError> {
+    async fn read(path: &str) -> Result<Vec<u8>, AppError> {
+        tokio::fs::read(path)
+            .await
+            .map_err(|e| AppError::Config(format!("failed to read TLS file {}: {}", path, e)))
+    }
+    Ok(PemFiles {
+        cert: read(&settings.cert_path).await?,
+        key: read(&settings.key_path).await?,
+        ca: match &settings.mtls_ca_path {
+            Some(p) => Some(read(p).await?),
             None => None,
         },
     })
@@ -366,7 +403,7 @@ pub fn spawn_cert_reloader(
             tick.tick().await;
 
             for store in &stores {
-                match store.reload() {
+                match store.reload_async().await {
                     Ok(true) => tracing::info!("TLS certificate rotated ({})", store.describe()),
                     Ok(false) => {}
                     Err(e) => tracing::error!(
@@ -393,6 +430,122 @@ mod tests {
             key: key.serialize_pem().into_bytes(),
             ca: None,
         }
+    }
+
+    /// Unique temp dir removed on drop (including on panic).
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-tls-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn settings(cert: String, key: String) -> TlsSettings {
+        TlsSettings {
+            cert_path: cert,
+            key_path: key,
+            mtls_ca_path: None,
+            min_version: "1.2".to_string(),
+        }
+    }
+
+    /// The async reload driver must read files off the runtime worker and keep
+    /// the previous store when the new PEM does not parse.
+    #[tokio::test]
+    async fn reload_async_rotates_and_keeps_previous_on_parse_error() {
+        let dir = TempDir::new("reload");
+        let first = self_signed_pem();
+        let cert = dir.write("server.crt", &first.cert);
+        let key = dir.write("server.key", &first.key);
+        let store = TlsConfigStore::load(&settings(cert.clone(), key.clone()), TlsProtocol::Http)
+            .expect("initial load");
+
+        assert!(
+            !store.reload_async().await.expect("unchanged files reload"),
+            "an unchanged content hash must not rotate"
+        );
+
+        let second = self_signed_pem();
+        std::fs::write(&cert, &second.cert).unwrap();
+        std::fs::write(&key, &second.key).unwrap();
+        assert!(
+            store.reload_async().await.expect("changed files reload"),
+            "changed files must rotate"
+        );
+        let good_hash = store.state.load().content_hash;
+
+        std::fs::write(&key, b"not a private key").unwrap();
+        assert!(
+            store.reload_async().await.is_err(),
+            "an unparseable key must surface a reload error"
+        );
+        assert_eq!(
+            store.state.load().content_hash,
+            good_hash,
+            "a failed reload must keep the previous certificate"
+        );
+        // The old store is still usable for new handshakes.
+        let _ = store.acceptor();
+    }
+
+    /// The pure byte->store helper swaps only on a content change and leaves
+    /// the working store untouched when construction fails.
+    #[test]
+    fn apply_pem_swaps_only_on_change_and_keeps_previous_on_error() {
+        let dir = TempDir::new("apply");
+        let first = self_signed_pem();
+        let cert = dir.write("server.crt", &first.cert);
+        let key = dir.write("server.key", &first.key);
+        let store = TlsConfigStore::load(&settings(cert, key), TlsProtocol::Http).expect("load");
+
+        let second = self_signed_pem();
+        let same = PemFiles {
+            cert: second.cert.clone(),
+            key: second.key.clone(),
+            ca: None,
+        };
+        assert!(
+            store.apply_pem(second).expect("valid new pem rotates"),
+            "new content must rotate"
+        );
+        let rotated_hash = store.state.load().content_hash;
+        assert!(
+            !store.apply_pem(same).expect("identical pem"),
+            "identical content must not rotate"
+        );
+        assert!(store
+            .apply_pem(PemFiles {
+                cert: b"garbage".to_vec(),
+                key: b"garbage".to_vec(),
+                ca: None,
+            })
+            .is_err());
+        assert_eq!(
+            store.state.load().content_hash,
+            rotated_hash,
+            "a failed rebuild must keep the previous store"
+        );
     }
 
     /// h1_only must restrict the HTTP ALPN
