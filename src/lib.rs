@@ -67,8 +67,39 @@ pub use engine::worker;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::oneshot;
 use tracing::info;
+
+/// Process-lifetime owner of the logging writer guards.
+///
+/// `logging::init` installs the global tracing subscriber once and returns
+/// `WorkerGuard`s that own its non-blocking file-writer threads. A second
+/// in-process `serve()` reuses that subscriber (`logging::init` returns a noop
+/// guard), so letting the first serve's guard drop when `run_server` returns
+/// leaves the live subscriber writing to closed writers — every log line of
+/// the second run silently vanishes. Keep the first real guard for the process;
+/// a re-serve's noop guard must never replace it.
+static SERVE_LOG_GUARD: OnceLock<Mutex<Option<logging::LogGuard>>> = OnceLock::new();
+
+/// Store `guard` unless a guard is already held, returning whether this call
+/// installed it. The first serve stores the real writer guards; later calls
+/// see the slot occupied and leave them untouched.
+fn retain_log_guard(guard: logging::LogGuard) -> bool {
+    let slot = SERVE_LOG_GUARD.get_or_init(|| Mutex::new(None));
+    store_once(slot, guard)
+}
+
+/// Single-writer store used by [`retain_log_guard`]; generic so the
+/// first-call-wins policy is unit-testable without a live subscriber.
+fn store_once<T>(slot: &Mutex<Option<T>>, value: T) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(value);
+    true
+}
 
 /// CLI overrides grouped to keep `run_server`'s signature readable
 /// (clippy::too_many_arguments). Mirrors the `serve()` pyo3 kwargs.
@@ -215,18 +246,19 @@ pub fn run_server(
     let cfg = resolved.config();
 
     // Build the OTel layer (if enabled + feature) BEFORE logging::init so
-    // it is attached in the same subscriber. No runtime context needed — the 0.30
-    // BatchSpanProcessor runs on its own dedicated thread (opentelemetry-rust #2715
-    // decoupled). Returns None (zero overhead) when telemetry is off.
-    // The OTLP exporter is built with tonic connect_lazy, which spawns a
-    // background task on the current reactor: build the runtime first and call
-    // init inside its context (enter, not block_on).
+    // it is attached in the same subscriber. A re-serve reuses the subscriber
+    // installed by the first serve(): building a second OTel layer would be
+    // discarded by `logging::init` (its early return) while `telemetry::init`
+    // replaced the provider the installed layer is bound to. `telemetry::init`
+    // builds its exporters on a process-lifetime runtime, so the reused
+    // provider keeps exporting after the first serve's runtime is dropped.
     let rt = build_runtime(cfg.server.threads);
-    let otel_layer = {
-        let _rt_guard = rt.enter();
+    let otel_layer = if logging::installed() {
+        None
+    } else {
         telemetry::init(&cfg.telemetry)
     };
-    let (_log_guard, log_control) = logging::init(
+    let (log_guard, log_control) = logging::init(
         &cfg.logging.level,
         cfg.logging.format,
         cfg.logging.info_output.as_deref(),
@@ -237,6 +269,8 @@ pub fn run_server(
         cfg.logging.hostname_in_log_name,
         otel_layer,
     );
+    // Keep the first serve's writer threads alive across a re-serve.
+    let _ = retain_log_guard(log_guard);
     info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
     info!("HTTP port: {}", cfg.server.http_port);
     if cfg.metrics.enabled {
@@ -448,6 +482,35 @@ mod serve_slot_tests {
             "the newer serve must still be stoppable after a stale guard drops"
         );
         drop(newer);
+    }
+}
+
+#[cfg(test)]
+mod log_guard_tests {
+    use super::store_once;
+    use std::sync::Mutex;
+
+    /// A serve/stop/serve cycle reaches the storage helper twice. The first
+    /// call holds the real writer guards (they own the non-blocking file
+    /// sinks); the re-serve call must never replace them, or the installed
+    /// subscriber is left writing to a closed writer.
+    #[test]
+    #[serial_test::serial(serve_log_guard)]
+    fn a_second_retain_does_not_replace_the_first_guard() {
+        let slot = Mutex::new(None);
+        assert!(
+            store_once(&slot, 7_u32),
+            "the first serve must install its guard"
+        );
+        assert!(
+            !store_once(&slot, 8_u32),
+            "a re-serve must not replace the live guard"
+        );
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(7),
+            "the original guard must stay in the slot"
+        );
     }
 }
 

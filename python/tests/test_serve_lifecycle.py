@@ -14,6 +14,9 @@ fast and isolated.
 """
 
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 
@@ -64,6 +67,78 @@ class TestStopServer:
             assert not t.is_alive(), "serve() did not return after stop_server()"
             # Idempotent: a second call finds nothing running and does not raise.
             assert stop_server() is False
+
+
+class TestReserveLogging:
+    """A second in-process serve() must keep writing to the configured sink.
+
+    The first serve() installs the process-global tracing subscriber and owns
+    its non-blocking file writers through a guard. Dropping that guard when the
+    first serve() returns would leave the still-installed subscriber writing
+    to closed writers, silently losing every log line of the second serve().
+
+    Runs in a child process because the tracing subscriber (and its file sinks)
+    is fixed by the first serve() in a process: other tests in this file may
+    have already installed it without an info sink.
+    """
+
+    def test_file_logging_survives_serve_stop_serve(self, tmp_path):
+        script = textwrap.dedent(
+            """
+            import os
+            import sys
+            import threading
+            import time
+            from pathlib import Path
+
+            from lite_server import serve, stop_server
+
+            tmp = Path(sys.argv[1])
+            kwargs = dict(
+                port=0,
+                host="127.0.0.1",
+                no_metrics=True,
+                no_grpc=True,
+                graceful_timeout=2.0,
+                shutdown_stream_grace_ms=0,
+                log_level="info",
+                log_info_output=str(tmp / "info.log"),
+                log_rotation="none",
+            )
+
+            for index in range(2):
+                bound = tmp / f"bound-{index}.json"
+                os.environ["LITESERVER_BOUND_FILE"] = str(bound)
+                thread = threading.Thread(target=lambda: serve(**kwargs), daemon=True)
+                thread.start()
+                deadline = time.monotonic() + 30
+                while not bound.exists():
+                    if not thread.is_alive():
+                        raise SystemExit("serve() exited before binding")
+                    if time.monotonic() > deadline:
+                        raise SystemExit("timed out waiting for the bound file")
+                    time.sleep(0.05)
+                if not stop_server():
+                    raise SystemExit("stop_server() did not signal the server")
+                thread.join(15)
+                if thread.is_alive():
+                    raise SystemExit("serve() did not return after stop_server()")
+            """
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, (
+            f"serve/stop/serve child failed:\n{completed.stdout}\n{completed.stderr}"
+        )
+        text = (tmp_path / "info.log").read_text(encoding="utf-8")
+        assert text.count("Starting lite-server v") >= 2, (
+            "the second serve() must keep writing to the same info log; "
+            f"captured: {text!r}"
+        )
 
 
 class TestGilRelease:

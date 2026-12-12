@@ -29,10 +29,12 @@
 //! **Ensemble continuity**: `ensemble::execute_step` creates a child span and
 //! [`inject`]s the sub-step headers so the trace does not break.
 //!
-//! **Shutdown flush**: [`shutdown`] runs explicitly in the graceful-shutdown
-//! window (after HTTP/gRPC drain), wrapping `force_flush`+`shutdown` in
-//! `spawn_blocking` with a timeout — avoiding the BSP+Tokio Drop deadlock
-//! (opentelemetry-rust #2715) and never stalling shutdown.
+//! **Teardown flush**: a serve() ends by [`flush`]ing (after HTTP/gRPC drain)
+//! without shutting the providers down, because an in-process re-serve reuses
+//! the subscriber and its OTel layer. [`shutdown`] is reserved for process
+//! exit and tests. Both wrap `force_flush` in `spawn_blocking` with a timeout —
+//! avoiding the BSP+Tokio Drop deadlock (opentelemetry-rust #2715) and never
+//! stalling teardown.
 
 pub mod genai_attrs;
 pub use genai_attrs::trace_id_str;
@@ -271,6 +273,9 @@ pub fn init(_cfg: &TelemetryConfig) -> Option<BoxedLayer> {
 #[cfg(not(feature = "telemetry"))]
 pub async fn shutdown() {}
 
+#[cfg(not(feature = "telemetry"))]
+pub async fn flush() {}
+
 #[cfg(feature = "telemetry")]
 mod otel {
     //! Concrete OTel SDK wiring (cfg-gated). Kept in a submodule so the
@@ -301,6 +306,27 @@ mod otel {
     pub(super) static METER_PROVIDER: std::sync::RwLock<
         Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     > = std::sync::RwLock::new(None);
+
+    /// Process-lifetime runtime for OTLP exporter plumbing.
+    ///
+    /// The OTLP/tower stack binds its connection work to the ambient tokio
+    /// runtime when an exporter is built. A provider installed by one serve()
+    /// is reused by the next in-process serve(), so building it on that
+    /// serve's runtime would leave the reused provider exporting through a
+    /// dropped reactor. Build exporters on this dedicated runtime instead; it
+    /// lives for the whole process.
+    #[allow(clippy::expect_used)]
+    fn exporter_runtime() -> &'static tokio::runtime::Runtime {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .thread_name("otel-exporter")
+                .build()
+                .expect("failed to build the OTel exporter runtime")
+        })
+    }
 
     /// OTLP auth metadata built once from `telemetry.otlp_headers`.
     fn build_metadata(cfg: &TelemetryConfig) -> tonic::metadata::MetadataMap {
@@ -457,6 +483,10 @@ mod otel {
             return None;
         }
 
+        // Build both exporters inside the OTel runtime so their connection
+        // work is not bound to a serve() runtime that a later restart drops.
+        let _exporter_runtime = exporter_runtime().enter();
+
         let resource = build_resource(cfg);
 
         // ---- traces: OTLP/gRPC exporter → BatchSpanProcessor (dedicated thread) ----
@@ -604,10 +634,43 @@ mod otel {
             let _ = tokio::time::timeout(Duration::from_secs(5), stop).await;
         }
     }
+
+    /// Force an export pass without tearing the providers down.
+    ///
+    /// A serve() in a process that may serve again must not call
+    /// [`shutdown`]: the subscriber installed by the first serve keeps its OTel
+    /// layer bound to the installed provider's tracer, so taking the provider
+    /// out would leave that layer writing into a shut-down tracer. Flushing
+    /// exports buffered spans/metrics and leaves the provider installed; the
+    /// bound (5s, mirroring shutdown) keeps an unreachable collector from
+    /// stalling the teardown window. [`shutdown`] remains for process exit and
+    /// tests.
+    pub async fn flush() {
+        let tracer_provider = TRACER_PROVIDER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(provider) = tracer_provider {
+            let flush = tokio::task::spawn_blocking(move || {
+                let _ = provider.force_flush();
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), flush).await;
+        }
+        let meter_provider = METER_PROVIDER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(provider) = meter_provider {
+            let flush = tokio::task::spawn_blocking(move || {
+                let _ = provider.force_flush();
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), flush).await;
+        }
+    }
 }
 
 #[cfg(feature = "telemetry")]
-pub use otel::{init, shutdown};
+pub use otel::{flush, init, shutdown};
 
 #[cfg(all(test, feature = "telemetry"))]
 pub(crate) mod test_support {
@@ -913,6 +976,71 @@ mod tests {
         );
         // Leave no live provider behind for other tests.
         super::otel::shutdown().await;
+    }
+
+    /// A serve() that ends in the same process as a later serve() must NOT
+    /// shut the provider down: the installed subscriber keeps the OTel layer
+    /// bound to that provider's tracer. `flush` exports what is buffered and
+    /// leaves the provider installed; only `shutdown` clears the slots.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    #[serial_test::serial(otel)]
+    async fn flush_keeps_the_providers_installed() {
+        let _otel = test_support::OtelGlobalsGuard::capture();
+        let cfg = crate::config::TelemetryConfig {
+            enabled: true,
+            // Never actually dialed: the exporter builds lazily.
+            otlp_endpoint: "http://127.0.0.1:1".to_string(),
+            metrics_enabled: true,
+            ..Default::default()
+        };
+        let _layer = super::otel::init(&cfg);
+        assert!(
+            super::otel::TRACER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "init installs the tracer provider"
+        );
+        assert!(
+            super::otel::METER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "init installs the meter provider"
+        );
+
+        super::otel::flush().await;
+        assert!(
+            super::otel::TRACER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "flush must leave the tracer provider installed for the next serve"
+        );
+        assert!(
+            super::otel::METER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "flush must leave the meter provider installed"
+        );
+
+        super::otel::shutdown().await;
+        assert!(
+            super::otel::TRACER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "shutdown still clears the tracer provider"
+        );
+        assert!(
+            super::otel::METER_PROVIDER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "shutdown still clears the meter provider"
+        );
     }
 
     #[test]

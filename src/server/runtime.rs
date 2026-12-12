@@ -180,6 +180,11 @@ impl LiteServer {
         &self,
         shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(), AppError> {
+        // Prometheus gauges are process-global and a prior in-process serve()
+        // left the draining gauge at 1; clear it so the fresh run reports
+        // healthy from the first scrape.
+        reset_startup_gauges();
+
         // Register prometheus metrics
         if let Err(e) = prometheus::register_metrics() {
             error!("Failed to register metrics: {}", e);
@@ -375,7 +380,8 @@ impl LiteServer {
             {
                 Ok(bound) => bound,
                 Err(e) => {
-                    crate::telemetry::shutdown().await;
+                    arm_force_quit_watcher();
+                    crate::telemetry::flush().await;
                     self.worker_manager.shutdown().await;
                     return Err(e);
                 }
@@ -386,7 +392,8 @@ impl LiteServer {
         // listener has bound, before any worker spawns. A write failure
         // takes the same cleanup path as a bind failure.
         if let Err(e) = super::bound_file::announce_if_requested(&bound) {
-            crate::telemetry::shutdown().await;
+            arm_force_quit_watcher();
+            crate::telemetry::flush().await;
             self.worker_manager.shutdown().await;
             return Err(e);
         }
@@ -405,13 +412,17 @@ impl LiteServer {
         let seen_lma = tokio::select! {
             _ = &mut shutdown_sig => {
                 info!("shutdown signal received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
+                // The signal that entered this branch is the first event; a
+                // repeat during teardown must force the process out.
+                arm_force_quit_watcher();
+                crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
                 return Ok(());
             }
             _ = startup_stop_rx.changed() => {
                 info!("stop_server received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
+                arm_force_quit_watcher();
+                crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
                 return Ok(());
             }
@@ -736,12 +747,10 @@ impl LiteServer {
         // signal future has already resolved (tokio's registry swallows
         // repeats into a resolved future — a wedged teardown would otherwise
         // leave SIGKILL / taskkill as the only way out, e.g. a hung
-        // on_model_unload before workers ever get the stop message).
-        tokio::spawn(async {
-            first_event(shutdown_events()).await;
-            warn!("second signal received during shutdown; forcing exit");
-            std::process::exit(130);
-        });
+        // on_model_unload before workers ever get the stop message). A
+        // startup-load failure reaches this common path too and arms the same
+        // watcher; its first signal during teardown is the repeat.
+        arm_force_quit_watcher();
 
         // Fire ServerEnd callbacks with the same resolved ports ServerStart
         // reported. A pre-serving failure never fired ServerStart, so it must
@@ -905,12 +914,13 @@ impl LiteServer {
             h.abort();
         }
 
-        // Flush OTel traces/metrics before reaping workers. The 0.30
-        // BatchSpanProcessor/PeriodicReader run on dedicated threads; force_flush +
-        // shutdown run on a blocking thread with a timeout cap so a slow collector
-        // cannot stall the graceful-shutdown window (force_flush with a timeout;
-        // avoids the Drop-timeout deadlock in opentelemetry-rust #2715).
-        crate::telemetry::shutdown().await;
+        // Flush OTel traces/metrics before reaping workers. The provider is
+        // NOT shut down: an in-process re-serve reuses the subscriber and its
+        // OTel layer, which stays bound to this provider. The flush runs on a
+        // blocking thread with a timeout cap so a slow collector cannot stall
+        // the graceful-shutdown window (avoids the Drop-timeout deadlock in
+        // opentelemetry-rust #2715).
+        crate::telemetry::flush().await;
 
         // cache_registry: snapshot strategy + active-version pins before
         // worker_manager.shutdown() unloads everything (registry.remove empties
@@ -1057,6 +1067,49 @@ async fn close_streams_for_shutdown(queue: Arc<InferenceQueue>, window: Duration
     }
 }
 
+/// Reset process-global gauges for a fresh serve().
+///
+/// `DRAINING` is a process-global Prometheus gauge set at the start of every
+/// teardown. Without this, a serve/stop/serve cycle kept reporting
+/// `liteserver_draining 1` (and failing health) for the new run.
+fn reset_startup_gauges() {
+    prometheus::set_draining(false);
+}
+
+/// Decide whether a shutdown event force-quits the process.
+///
+/// The event that starts teardown is graceful; only a repeat event while
+/// teardown is already running forces an exit. `teardown_started` encodes the
+/// phase so one helper covers both — `false` models the first event (no
+/// force), `true` a repeat (force). Every production teardown site arms it with
+/// `true`: the trigger (signal, stop, or startup failure) has already started
+/// teardown, so the next event is the repeat.
+///
+/// Events are injected so tests can drive the decision through channels
+/// instead of signals and never call `process::exit`.
+async fn force_quit_decision(
+    events: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    teardown_started: bool,
+) -> bool {
+    first_event(events).await;
+    teardown_started
+}
+
+/// Arm the force-quit watcher for a teardown path.
+///
+/// Without it, teardown paths that never reach the main select! would leave
+/// SIGINT/SIGTERM unhandled until SIGKILL if the teardown wedged (e.g. a hung
+/// worker unload). The watcher subscribes to the signal set fresh because the
+/// signal futures consumed by the startup race are one-shot.
+fn arm_force_quit_watcher() {
+    tokio::spawn(async {
+        if force_quit_decision(shutdown_events(), true).await {
+            warn!("shutdown event received during teardown; forcing exit");
+            std::process::exit(130);
+        }
+    });
+}
+
 async fn shutdown_signal() {
     first_event(shutdown_events()).await;
     info!("signal received, starting graceful shutdown");
@@ -1163,8 +1216,72 @@ async fn parent_died(parent_pid: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_event, LiteServer, StartupLoad};
+    use super::{first_event, force_quit_decision, reset_startup_gauges, LiteServer, StartupLoad};
     use std::time::Duration;
+
+    /// `liteserver_draining` is process-global and was only ever set, never
+    /// cleared: a serve/stop/serve cycle kept reporting draining (and failing
+    /// health) for the fresh run. Startup must clear it.
+    #[test]
+    #[serial_test::serial(server_startup_teardown)]
+    fn startup_clears_a_stale_draining_gauge() {
+        crate::metrics::prometheus::set_draining(true);
+        reset_startup_gauges();
+        assert_eq!(
+            crate::metrics::prometheus::DRAINING.get(),
+            0,
+            "startup must clear the previous serve's draining gauge"
+        );
+    }
+
+    /// The event that starts teardown is graceful; only a repeat event while
+    /// teardown is already running force-quits. Driving the helper through a
+    /// channel keeps the test off `process::exit`.
+    #[tokio::test]
+    async fn first_shutdown_event_is_graceful_and_the_second_forces_quit() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use tokio::sync::watch;
+
+        type Events = Vec<Pin<Box<dyn Future<Output = ()> + Send>>>;
+        fn once(rx: &watch::Receiver<u64>) -> Events {
+            let mut rx = rx.clone();
+            vec![Box::pin(async move {
+                let _ = rx.changed().await;
+            })]
+        }
+
+        let (tx, mut rx) = watch::channel(0_u64);
+
+        let mut first = tokio::spawn(force_quit_decision(once(&rx), false));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut first)
+                .await
+                .is_err(),
+            "no decision before a shutdown event arrives"
+        );
+        tx.send(1).unwrap();
+        assert!(
+            !first.await.unwrap(),
+            "the first event starts graceful teardown, never a force-quit"
+        );
+
+        // Advance the test's own view past the first event so the second
+        // receiver waits for the next one instead of the stored value.
+        rx.changed().await.unwrap();
+        let mut second = tokio::spawn(force_quit_decision(once(&rx), true));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut second)
+                .await
+                .is_err(),
+            "the repeat decision waits for a second event"
+        );
+        tx.send(2).unwrap();
+        assert!(
+            second.await.unwrap(),
+            "a repeat event during teardown must force exit"
+        );
+    }
 
     // The platform event sets (signal::unix / signal::windows) exist only on
     // their own OS, so the Windows runtime path is not executed by these

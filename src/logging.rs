@@ -132,6 +132,16 @@ fn build_filter(level: &str, rust_log: Option<&str>) -> (EnvFilter, bool) {
     }
 }
 
+/// Whether `init` already installed this process's subscriber.
+///
+/// A re-serve makes `init` return early (and hand out a noop guard); callers
+/// that attach process-global state to the subscriber — notably the OTel
+/// layer/provider — must use this to skip rebuilding what the first serve
+/// already installed.
+pub fn installed() -> bool {
+    control::installed().is_some()
+}
+
 // allow: one-shot startup initialization; the parameters are every logging
 // config field (level/output/rotation/OTel layer); both call sites (lib/main)
 // assemble directly from config, so this is not a catch-all helper.
