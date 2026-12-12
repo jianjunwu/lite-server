@@ -534,3 +534,102 @@ def test_lifespan_closes_remaining_clients_when_one_raises():
     assert sorted(closed) == ["http_long", "http_stream", "store"], (
         f"shutdown must close every resource even when one fails, got {closed}"
     )
+
+
+# Every core streaming surface (SSE, WebSocket, h2 bidi) is long-lived and
+# must bypass the bounded unary client even when Accept is missing or rewritten.
+@pytest.mark.parametrize("tail", [
+    "v2/models/m/events",
+    "v2/models/m/versions/1/events",
+    "v2/models/m/generate_stream",
+    "v2/models/m/versions/1/generate_stream",
+    "v2/models/m/decoupled",
+    "v2/models/m/versions/1/decoupled",
+    "v2/models/m/stream",
+    "v2/models/m/versions/1/stream",
+    "v2/models/m/decoupled-stream",
+    "v2/models/m/versions/1/decoupled-stream",
+    "v2/models/m/bidi",
+    "v2/models/m/versions/1/bidi",
+])
+def test_stream_routes_are_classified_for_the_stream_client(tail):
+    from lite_server.webui import proxy
+
+    assert proxy._is_stream_route(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "v2/models/m/infer",
+    "v2/models/m/versions/1/infer",
+    "v2/models/m/generate",
+    "v1/chat/completions",
+])
+def test_unary_routes_are_not_classified_as_streams(tail):
+    from lite_server.webui import proxy
+
+    assert not proxy._is_stream_route(tail)
+
+
+@pytest.mark.parametrize(("method", "tail"), [
+    ("POST", "v2/models/m/generate_stream"),
+    ("POST", "v2/models/m/versions/1/generate_stream"),
+    ("POST", "v2/models/m/decoupled"),
+    ("GET", "v2/models/m/stream"),
+    ("GET", "v2/models/m/versions/1/decoupled-stream"),
+    ("POST", "v2/models/m/versions/1/bidi"),
+])
+def test_stream_routes_pick_the_stream_client_regardless_of_accept(method, tail):
+    from starlette.requests import Request
+
+    from lite_server.webui import proxy
+
+    class FakeUpstream:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+
+        async def aiter_raw(self):
+            yield b"data: one\n\n"
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        def __init__(self, name):
+            self.name = name
+            self.used = False
+
+        def build_request(self, *args, **kwargs):
+            return object()
+
+        async def send(self, req, stream=False):
+            self.used = True
+            return FakeUpstream()
+
+    clients = {name: FakeClient(name)
+               for name in ("http", "http_long", "http_stream")}
+    inst = InstanceConfig(id="inst", name="Inst", base_url="http://upstream")
+    app = SimpleNamespace(state=SimpleNamespace(
+        registry=MapRegistry([inst]),
+        user_store=None,
+        http=clients["http"],
+        http_long=clients["http_long"],
+        http_stream=clients["http_stream"],
+    ))
+
+    async def _receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http", "method": method,
+        "headers": [(b"accept", b"application/json")],
+        "query_string": b"", "path": f"/api/i/inst/{tail}",
+        "scheme": "http", "server": ("testserver", 80), "root_path": "",
+        "app": app, "state": {},
+    }
+    request = Request(scope, _receive)
+
+    asyncio.run(proxy._proxy(request, "inst", tail))
+
+    assert clients["http_stream"].used, f"{tail} must use the unbounded stream client"
+    assert not clients["http"].used
+    assert not clients["http_long"].used
