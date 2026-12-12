@@ -1222,15 +1222,15 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     let families = REGISTRY.gather();
     macro_rules! purge {
         ($vec:expr, $family:expr, $order:expr) => {
-            if let Some(mf) = families.iter().find(|f| f.get_name() == $family) {
+            if let Some(mf) = families.iter().find(|f| f.name() == $family) {
                 for m in mf.get_metric() {
                     let labels = m.get_label();
                     let matches = labels
                         .iter()
-                        .any(|l| l.get_name() == "model" && l.get_value() == model)
+                        .any(|l| l.name() == "model" && l.value() == model)
                         && labels
                             .iter()
-                            .any(|l| l.get_name() == "version" && l.get_value() == version);
+                            .any(|l| l.name() == "version" && l.value() == version);
                     if !matches {
                         continue;
                     }
@@ -1239,8 +1239,8 @@ pub fn remove_version_metrics(model: &str, version: &str) {
                         .map(|name| {
                             labels
                                 .iter()
-                                .find(|l| l.get_name() == *name)
-                                .map(|l| l.get_value())
+                                .find(|l| l.name() == *name)
+                                .map(|l| l.value())
                                 .unwrap_or("")
                         })
                         .collect();
@@ -1469,15 +1469,15 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     // between surviving versions stay.
     if let Some(mf) = families
         .iter()
-        .find(|f| f.get_name() == "liteserver_version_switches_total")
+        .find(|f| f.name() == "liteserver_version_switches_total")
     {
         for m in mf.get_metric() {
             let labels = m.get_label();
             let get = |name: &str| {
                 labels
                     .iter()
-                    .find(|l| l.get_name() == name)
-                    .map(|l| l.get_value())
+                    .find(|l| l.name() == name)
+                    .map(|l| l.value())
                     .unwrap_or("")
             };
             if get("model") == model && (get("from") == version || get("to") == version) {
@@ -2591,7 +2591,7 @@ mod tests {
         // After unload no series in the worker/custom families may still carry
         // the (model, version) label set.
         for family in REGISTRY.gather().iter() {
-            let name = family.get_name();
+            let name = family.name();
             let is_worker_family = name.starts_with("lite_server_prefill_ms")
                 || name.starts_with("lite_server_decode_ms")
                 || name.starts_with("lite_server_tokens_generated_total")
@@ -2603,10 +2603,10 @@ mod tests {
                 let labels = m.get_label();
                 let hit = labels
                     .iter()
-                    .any(|l| l.get_name() == "model" && l.get_value() == model)
+                    .any(|l| l.name() == "model" && l.value() == model)
                     && labels
                         .iter()
-                        .any(|l| l.get_name() == "version" && l.get_value() == version);
+                        .any(|l| l.name() == "version" && l.value() == version);
                 assert!(
                     !hit,
                     "PROM-1: {name} retains series {{model={model},version={version}}} \
@@ -2777,7 +2777,7 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_m6b_gauge"),
+                .any(|f| f.name() == "lite_server_m6b_gauge"),
             "M6b: custom family lite_server_m6b_gauge still exported after unload — \
              family objects are never deregistered"
         );
@@ -2898,7 +2898,7 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_sharedfam_gauge"),
+                .any(|f| f.name() == "lite_server_sharedfam_gauge"),
             "shared family still exported in /metrics after both versions unloaded"
         );
     }
@@ -3494,14 +3494,14 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_request_duration_seconds")
+            .find(|mf| mf.name() == "liteserver_request_duration_seconds")
             .expect("REQUEST_DURATION must be registered");
         let mut found = false;
         for m in family.get_metric() {
             if !m
                 .get_label()
                 .iter()
-                .any(|l| l.get_name() == "model" && l.get_value() == model)
+                .any(|l| l.name() == "model" && l.value() == model)
             {
                 continue;
             }
@@ -3510,10 +3510,10 @@ mod tests {
             let le30 = hist
                 .get_bucket()
                 .iter()
-                .find(|b| (*b).get_upper_bound() == 30.0)
+                .find(|b| (*b).upper_bound() == 30.0)
                 .unwrap_or_else(|| panic!("le=30 bucket missing in {model} series"));
             assert!(
-                le30.get_cumulative_count() >= 1,
+                le30.cumulative_count() >= 1,
                 "15s observation must land in le=30 bucket"
             );
             // gather does not emit an explicit +Inf bucket — compare the total
@@ -3521,7 +3521,7 @@ mod tests {
             // overflow.
             assert_eq!(
                 hist.get_sample_count(),
-                le30.get_cumulative_count(),
+                le30.cumulative_count(),
                 "no overflow beyond le=30 for a 15s observation"
             );
         }
@@ -3534,19 +3534,19 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == metric_name)
+            .find(|mf| mf.name() == metric_name)
             .unwrap_or_else(|| panic!("{metric_name} must be registered"));
         for m in family.get_metric() {
             if m.get_label()
                 .iter()
-                .any(|l| l.get_name() == "model" && l.get_value() == model)
+                .any(|l| l.name() == "model" && l.value() == model)
             {
                 let hist = m.get_histogram();
                 return hist
                     .get_bucket()
                     .iter()
-                    .find(|b| (*b).get_upper_bound() == le)
-                    .map(|b| b.get_cumulative_count())
+                    .find(|b| (*b).upper_bound() == le)
+                    .map(|b| b.cumulative_count())
                     .unwrap_or(0);
             }
         }
@@ -3672,19 +3672,19 @@ mod tests {
         let families = REGISTRY.gather();
         let leftover: Vec<String> = families
             .iter()
-            .filter(|mf| mf.get_name() != "liteserver_model_load_total")
+            .filter(|mf| mf.name() != "liteserver_model_load_total")
             .flat_map(|mf| {
                 mf.get_metric()
                     .iter()
                     .filter(|m| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == "model" && l.get_value() == model)
+                            .any(|l| l.name() == "model" && l.value() == model)
                             && m.get_label()
                                 .iter()
-                                .any(|l| l.get_name() == "version" && l.get_value() == version)
+                                .any(|l| l.name() == "version" && l.value() == version)
                     })
-                    .map(|m| format!("{}:{:?}", mf.get_name(), m.get_label()))
+                    .map(|m| format!("{}:{:?}", mf.name(), m.get_label()))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -3727,14 +3727,14 @@ mod tests {
         let leftover = REGISTRY
             .gather()
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_model_reload_restore_total")
+            .find(|mf| mf.name() == "liteserver_model_reload_restore_total")
             .map(|mf| {
                 mf.get_metric()
                     .iter()
                     .filter(|m| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == "model" && l.get_value() == model)
+                            .any(|l| l.name() == "model" && l.value() == model)
                     })
                     .count()
             })
@@ -3748,13 +3748,13 @@ mod tests {
         REGISTRY
             .gather()
             .iter()
-            .find(|mf| mf.get_name() == metric_name)
+            .find(|mf| mf.name() == metric_name)
             .and_then(|mf| mf.get_metric().first())
             .map(|m| {
-                if m.has_gauge() {
-                    m.get_gauge().get_value()
+                if m.get_gauge().is_some() {
+                    m.get_gauge().value()
                 } else {
-                    m.get_counter().get_value()
+                    m.get_counter().value()
                 }
             })
     }
@@ -3766,16 +3766,16 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_info")
+            .find(|mf| mf.name() == "liteserver_info")
             .expect("liteserver_info must be registered");
         let m = family.get_metric().first().expect("info series must exist");
         let version = m
             .get_label()
             .iter()
-            .find(|l| l.get_name() == "version")
-            .map(|l| l.get_value().to_string());
+            .find(|l| l.name() == "version")
+            .map(|l| l.value().to_string());
         assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-        assert_eq!(m.get_gauge().get_value(), 1.0);
+        assert_eq!(m.get_gauge().value(), 1.0);
     }
 
     /// gather_metrics() must refresh and export process metrics (RSS > 0 for
@@ -3837,12 +3837,12 @@ mod tests {
     /// set contains every (name, value) pair in `expected`.
     fn gathered_has_series(family: &str, expected: &[(&str, &str)]) -> bool {
         REGISTRY.gather().iter().any(|mf| {
-            mf.get_name() == family
+            mf.name() == family
                 && mf.get_metric().iter().any(|m| {
                     expected.iter().all(|(name, value)| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == *name && l.get_value() == *value)
+                            .any(|l| l.name() == *name && l.value() == *value)
                     })
                 })
         })
@@ -4370,7 +4370,7 @@ mod tests {
         let registered: std::collections::HashSet<String> = REGISTRY
             .gather()
             .iter()
-            .map(|f| f.get_name().to_string())
+            .map(|f| f.name().to_string())
             .collect();
         for name in [
             "ensemble_streaming_active",

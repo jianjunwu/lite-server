@@ -776,14 +776,14 @@ fn read_active_streams(
 ) -> i64 {
     let Some(family) = families
         .iter()
-        .find(|mf| mf.get_name() == "liteserver_streaming_connections")
+        .find(|mf| mf.name() == "liteserver_streaming_connections")
     else {
         return 0;
     };
     let mut total = 0.0;
     for m in family.get_metric() {
         if labels_match(m, model, version) {
-            total += m.get_gauge().get_value();
+            total += m.get_gauge().value();
         }
     }
     total as i64
@@ -793,10 +793,10 @@ fn labels_match(m: &prometheus::proto::Metric, model: &str, version: &str) -> bo
     let labels = m.get_label();
     labels
         .iter()
-        .any(|l| l.get_name() == "model" && l.get_value() == model)
+        .any(|l| l.name() == "model" && l.value() == model)
         && labels
             .iter()
-            .any(|l| l.get_name() == "version" && l.get_value() == version)
+            .any(|l| l.name() == "version" && l.value() == version)
 }
 
 /// Sum a counter family's series for one (model, version) across any
@@ -810,12 +810,12 @@ fn counter_family_sum(
     model: &str,
     version: &str,
 ) -> Option<f64> {
-    let family = families.iter().find(|mf| mf.get_name() == name)?;
+    let family = families.iter().find(|mf| mf.name() == name)?;
     let mut total = 0.0;
     let mut found = false;
     for m in family.get_metric() {
         if labels_match(m, model, version) {
-            total += m.get_counter().get_value();
+            total += m.get_counter().value();
             found = true;
         }
     }
@@ -834,7 +834,7 @@ fn histogram_p99_ms(
     model: &str,
     version: &str,
 ) -> f64 {
-    let Some(family) = families.iter().find(|mf| mf.get_name() == name) else {
+    let Some(family) = families.iter().find(|mf| mf.name() == name) else {
         return 0.0;
     };
     // (upper_bound, merged cumulative count); +Inf buckets are excluded.
@@ -847,13 +847,13 @@ fn histogram_p99_ms(
         let h = m.get_histogram();
         total += h.get_sample_count();
         for b in h.get_bucket() {
-            let upper = b.get_upper_bound();
+            let upper = b.upper_bound();
             if upper.is_infinite() {
                 continue;
             }
             match buckets.iter_mut().find(|(u, _)| *u == upper) {
-                Some((_, cum)) => *cum += b.get_cumulative_count(),
-                None => buckets.push((upper, b.get_cumulative_count())),
+                Some((_, cum)) => *cum += b.cumulative_count(),
+                None => buckets.push((upper, b.cumulative_count())),
             }
         }
     }

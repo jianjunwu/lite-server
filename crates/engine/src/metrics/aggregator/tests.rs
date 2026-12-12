@@ -732,7 +732,7 @@ fn ensemble_pipeline_metrics_are_registered() {
     let names: Vec<String> = REGISTRY
         .gather()
         .iter()
-        .map(|mf| mf.get_name().to_string())
+        .map(|mf| mf.name().to_string())
         .collect();
     for name in [
         "ensemble_pipeline_channel_saturation_seconds",

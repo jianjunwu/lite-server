@@ -96,7 +96,7 @@ async fn unary_unknown_model_enumeration_is_cardinality_capped() {
         prometheus::REGISTRY
             .gather()
             .iter()
-            .find(|f| f.get_name() == "liteserver_request_duration_seconds")
+            .find(|f| f.name() == "liteserver_request_duration_seconds")
             .map(|f| f.get_metric().len())
             .unwrap_or(0)
     };

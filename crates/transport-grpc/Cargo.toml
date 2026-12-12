@@ -36,7 +36,7 @@ sha2 = "0.10"
 mime = { workspace = true }
 libc = "0.2"
 ipnet = "2"
-prometheus = "0.13"
+prometheus = "0.14"
 tracing = { workspace = true }
 
 [build-dependencies]

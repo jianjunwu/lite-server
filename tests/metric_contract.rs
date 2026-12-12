@@ -34,10 +34,10 @@ fn metric_labels_do_not_carry_high_cardinality_keys() {
         for metric in family.get_metric() {
             for label in metric.get_label() {
                 assert!(
-                    !forbidden.contains(&label.get_name()),
+                    !forbidden.contains(&label.name()),
                     "metric {} carries high-cardinality label {}",
-                    family.get_name(),
-                    label.get_name()
+                    family.name(),
+                    label.name()
                 );
             }
         }
@@ -58,11 +58,11 @@ fn metric_family_and_label_names_are_frozen() {
             let mut labels: Vec<&str> = family
                 .get_metric()
                 .iter()
-                .flat_map(|metric| metric.get_label().iter().map(|label| label.get_name()))
+                .flat_map(|metric| metric.get_label().iter().map(|label| label.name()))
                 .collect();
             labels.sort_unstable();
             labels.dedup();
-            format!("{} [{}]", family.get_name(), labels.join(","))
+            format!("{} [{}]", family.name(), labels.join(","))
         })
         .collect();
     contract.sort();

@@ -2639,7 +2639,7 @@ class TestAPI(LitAPI):
             !crate::metrics::prometheus::REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_loadfail_gauge"),
+                .any(|f| f.name() == "lite_server_loadfail_gauge"),
             "the family must not be exported after the failed load"
         );
         let _ = std::fs::remove_dir_all(&repo);
