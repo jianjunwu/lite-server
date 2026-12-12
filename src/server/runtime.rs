@@ -27,6 +27,12 @@ use tokio::sync::mpsc;
 use tokio::time::{interval, Duration, Instant};
 use tracing::{error, info, warn};
 
+/// Test-only count of early-startup aborts (the pre-serving failures that must
+/// flush telemetry and reap worker actors before returning their error).
+#[cfg(test)]
+static EARLY_STARTUP_ABORTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub struct LiteServer {
     config: Config,
     registry: Arc<ModelRegistry>,
@@ -131,6 +137,19 @@ impl LiteServer {
         self
     }
 
+    /// Tear down a startup that failed after telemetry was initialized but
+    /// before the serving select loop: arm the force-quit watcher, flush
+    /// buffered traces/metrics, and reap worker actors so the Python CLI
+    /// runtime can drop cleanly. An early `?` return used to skip all of this.
+    async fn abort_failed_startup(&self, error: AppError) -> AppError {
+        #[cfg(test)]
+        EARLY_STARTUP_ABORTS.fetch_add(1, Ordering::SeqCst);
+        arm_force_quit_watcher();
+        crate::telemetry::flush().await;
+        self.worker_manager.shutdown().await;
+        error
+    }
+
     /// Loopback HTTP base URL handed to workers as --server-http so @route
     /// handlers can reach this server via ctx.server, computed from the
     /// CONFIGURED host/port. This is a placeholder: run() rewrites it from
@@ -192,8 +211,14 @@ impl LiteServer {
         // GIE/EPP semantic gauges, named via the
         // configurable metrics.metric_namespace; an invalid namespace fails
         // startup fast.
-        prometheus::register_gie_metrics(&self.config.metrics.metric_namespace)
-            .map_err(|e| AppError::Config(format!("invalid metrics.metric_namespace: {}", e)))?;
+        if let Err(e) = prometheus::register_gie_metrics(&self.config.metrics.metric_namespace) {
+            return Err(self
+                .abort_failed_startup(AppError::Config(format!(
+                    "invalid metrics.metric_namespace: {}",
+                    e
+                )))
+                .await);
+        }
 
         // Shared RateLimiter construction: same instance for HTTP/gRPC plus a
         // 60s cleanup.
@@ -319,19 +344,24 @@ impl LiteServer {
         let http_tls = match self.config.server.tls_settings() {
             // ka <= 0 disables keep-alive — on the TLS path that means
             // dropping the h2 ALPN offer (h2 has no Connection: close).
-            Some(s) => Some(Arc::new(crate::tls::TlsConfigStore::load_with_h1_only(
+            Some(s) => match crate::tls::TlsConfigStore::load_with_h1_only(
                 &s,
                 crate::tls::TlsProtocol::Http,
                 self.config.server.keepalive_timeout <= 0.0,
-            )?)),
+            ) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => return Err(self.abort_failed_startup(e).await),
+            },
             None => None,
         };
         let grpc_tls = if self.config.grpc.enabled {
             match self.config.grpc.tls_settings() {
-                Some(s) => Some(Arc::new(crate::tls::TlsConfigStore::load(
-                    &s,
-                    crate::tls::TlsProtocol::Grpc,
-                )?)),
+                Some(s) => {
+                    match crate::tls::TlsConfigStore::load(&s, crate::tls::TlsProtocol::Grpc) {
+                        Ok(store) => Some(Arc::new(store)),
+                        Err(e) => return Err(self.abort_failed_startup(e).await),
+                    }
+                }
                 None => None,
             }
         } else {
@@ -379,12 +409,7 @@ impl LiteServer {
             match listeners::PreboundListeners::bind(&self.config, &grpc_host, &metrics_host).await
             {
                 Ok(bound) => bound,
-                Err(e) => {
-                    arm_force_quit_watcher();
-                    crate::telemetry::flush().await;
-                    self.worker_manager.shutdown().await;
-                    return Err(e);
-                }
+                Err(e) => return Err(self.abort_failed_startup(e).await),
             };
         let resolved_ports = bound.resolved_ports(&self.config);
 
@@ -392,10 +417,7 @@ impl LiteServer {
         // listener has bound, before any worker spawns. A write failure
         // takes the same cleanup path as a bind failure.
         if let Err(e) = super::bound_file::announce_if_requested(&bound) {
-            arm_force_quit_watcher();
-            crate::telemetry::flush().await;
-            self.worker_manager.shutdown().await;
-            return Err(e);
+            return Err(self.abort_failed_startup(e).await);
         }
 
         // Workers spawned by the initial load (and every later spawn) must
@@ -408,7 +430,7 @@ impl LiteServer {
         // fall through to the shared teardown below so telemetry is flushed and
         // the ZMQ worker actors are reaped (an early return wedged the Python
         // CLI runtime on live worker actors and left them orphaned).
-        let mut startup_error: Option<AppError> = None;
+        let mut server_error: Option<AppError> = None;
         let seen_lma = tokio::select! {
             _ = &mut shutdown_sig => {
                 info!("shutdown signal received during startup; exiting before serving");
@@ -429,14 +451,14 @@ impl LiteServer {
             result = self.load_initial_models() => match StartupLoad::from_result(result) {
                 StartupLoad::Done(seen) => seen,
                 StartupLoad::Failed(error) => {
-                    startup_error = Some(error);
+                    server_error = Some(error);
                     HashSet::new()
                 }
             },
         };
         // A pre-serving failure skips the listener/task setup; the teardown
         // below still runs for every startup failure.
-        let serving = startup_error.is_none();
+        let serving = server_error.is_none();
 
         // Single source of truth for the repo root spelling: the watcher,
         // the reconcile task and the scanner all key on this, and it must agree
@@ -672,11 +694,11 @@ impl LiteServer {
 
         // Wait for any server to exit or shutdown signal.
         //
-        // A startup error (e.g. a port-bind conflict) must NOT `return Err`
-        // directly — that skips the graceful teardown below and leaves the ZMQ
-        // worker actors (spawn_blocking loops that exit only when their command
-        // channel closes) live. On the Python CLI path the tokio Runtime then
-        // drops normally and BlockingPool::shutdown dead-locks waiting for those
+        // A startup or serving error must NOT `return Err` directly — that
+        // skips the graceful teardown below and leaves the ZMQ worker actors
+        // (spawn_blocking loops that exit only when their command channel
+        // closes) live. On the Python CLI path the tokio Runtime then drops
+        // normally and BlockingPool::shutdown dead-locks waiting for those
         // actors, wedging the process with no error and orphaned workers. The
         // binary path dodges this only because main.rs exits via
         // std::process::exit(1). Capture the error and fall through to the same
@@ -684,9 +706,16 @@ impl LiteServer {
         // ZMQ client map in unload_version and lets the actors exit), then
         // return Err at the end.
         //
-        // A pre-serving failure (initial model load) already set `startup_error`
+        // A pre-serving failure (initial model load) already set `server_error`
         // above; no task was spawned, so skip the wait and run the teardown.
-        let shutdown_reason = if startup_error.is_some() {
+        //
+        // A listener that exits or fails here did so WHILE SERVING: the other
+        // listener must still drain. Record which handles completed so the
+        // drain phase never re-polls a finished JoinHandle (that panics).
+        let mut http_exited = false;
+        let mut grpc_exited = false;
+        let mut metrics_exited = false;
+        let shutdown_reason = if server_error.is_some() {
             "startup_error".to_string()
         } else {
             tokio::select! {
@@ -697,11 +726,12 @@ impl LiteServer {
                         None => futures::future::pending().await,
                     }
                 } => {
+                    http_exited = true;
                     match result {
                         Ok(Ok(())) => "http_server_finished".to_string(),
-                        Ok(Err(e)) => { startup_error = Some(e); "http_server_error".to_string() }
+                        Ok(Err(e)) => { server_error = Some(e); "http_server_error".to_string() }
                         Err(e) => {
-                            startup_error = Some(AppError::Internal(format!("HTTP task panicked: {}", e)));
+                            server_error = Some(AppError::Internal(format!("HTTP task panicked: {}", e)));
                             "http_server_panic".to_string()
                         }
                     }
@@ -712,11 +742,12 @@ impl LiteServer {
                         None => futures::future::pending().await,
                     }
                 } => {
+                    metrics_exited = true;
                     match result {
                         Ok(Ok(())) => "metrics_server_finished".to_string(),
-                        Ok(Err(e)) => { startup_error = Some(e); "metrics_server_error".to_string() }
+                        Ok(Err(e)) => { server_error = Some(e); "metrics_server_error".to_string() }
                         Err(e) => {
-                            startup_error = Some(AppError::Internal(format!("Metrics task panicked: {}", e)));
+                            server_error = Some(AppError::Internal(format!("Metrics task panicked: {}", e)));
                             "metrics_server_panic".to_string()
                         }
                     }
@@ -727,11 +758,12 @@ impl LiteServer {
                         None => futures::future::pending().await,
                     }
                 } => {
+                    grpc_exited = true;
                     match result {
                         Ok(Ok(())) => "grpc_server_finished".to_string(),
-                        Ok(Err(e)) => { startup_error = Some(e); "grpc_server_error".to_string() }
+                        Ok(Err(e)) => { server_error = Some(e); "grpc_server_error".to_string() }
                         Err(e) => {
-                            startup_error = Some(AppError::Internal(format!("gRPC task panicked: {}", e)));
+                            server_error = Some(AppError::Internal(format!("gRPC task panicked: {}", e)));
                             "grpc_server_panic".to_string()
                         }
                     }
@@ -740,6 +772,18 @@ impl LiteServer {
                 _ = parent_died(parent_pid), if die_with_parent => "parent_died".to_string(),
             }
         };
+
+        // Completed handles are never polled again: the drain phase awaits only
+        // the listeners still running. A finished handle is dropped here.
+        if http_exited {
+            http_handle = None;
+        }
+        if grpc_exited {
+            grpc_handle = None;
+        }
+        if metrics_exited {
+            metrics_handle = None;
+        }
 
         info!("{} received, starting graceful shutdown", shutdown_reason);
 
@@ -841,36 +885,41 @@ impl LiteServer {
         // Drain HTTP and gRPC in parallel, each bounded by graceful_timeout;
         // anything still running after the grace window is force-aborted below.
         //
-        // Only drain on a graceful shutdown. On a startup error the failing
-        // server handle already completed and re-polling its JoinHandle panics
-        // ("JoinHandle polled after completion"); there is also nothing
-        // in-flight to drain since the server never served.
+        // A pre-serving failure never served, so nothing drains. A listener
+        // that failed or finished while serving must not be awaited again
+        // ("JoinHandle polled after completion"); the surviving listener still
+        // drains so in-flight work on it is not cut off.
+        let plan = drain_plan(serving, http_handle.is_none(), grpc_handle.is_none());
         let graceful_timeout = Duration::from_secs_f32(self.config.server.graceful_timeout);
-        if startup_error.is_none() {
+        if plan.drain {
             let http_fut = async {
-                if let Some(h) = http_handle.as_mut() {
-                    match tokio::time::timeout(graceful_timeout, h).await {
-                        Ok(Ok(Ok(()))) => info!("HTTP server shut down gracefully"),
-                        Ok(Ok(Err(e))) => error!("HTTP server error during shutdown: {}", e),
-                        Ok(Err(e)) => error!("HTTP task panicked during shutdown: {}", e),
-                        Err(_) => warn!(
-                            "HTTP server graceful shutdown timed out after {}s ({} requests still pending)",
-                            self.config.server.graceful_timeout,
-                            shutdown_state.pending()
-                        ),
+                if plan.await_http {
+                    if let Some(h) = http_handle.as_mut() {
+                        match tokio::time::timeout(graceful_timeout, h).await {
+                            Ok(Ok(Ok(()))) => info!("HTTP server shut down gracefully"),
+                            Ok(Ok(Err(e))) => error!("HTTP server error during shutdown: {}", e),
+                            Ok(Err(e)) => error!("HTTP task panicked during shutdown: {}", e),
+                            Err(_) => warn!(
+                                "HTTP server graceful shutdown timed out after {}s ({} requests still pending)",
+                                self.config.server.graceful_timeout,
+                                shutdown_state.pending()
+                            ),
+                        }
                     }
                 }
             };
             let grpc_fut = async {
-                if let Some(h) = grpc_handle.as_mut() {
-                    match tokio::time::timeout(graceful_timeout, h).await {
-                        Ok(Ok(Ok(()))) => info!("gRPC server shut down gracefully"),
-                        Ok(Ok(Err(e))) => error!("gRPC server error during shutdown: {}", e),
-                        Ok(Err(e)) => error!("gRPC task panicked during shutdown: {}", e),
-                        Err(_) => warn!(
-                            "gRPC server graceful shutdown timed out after {}s",
-                            self.config.server.graceful_timeout
-                        ),
+                if plan.await_grpc {
+                    if let Some(h) = grpc_handle.as_mut() {
+                        match tokio::time::timeout(graceful_timeout, h).await {
+                            Ok(Ok(Ok(()))) => info!("gRPC server shut down gracefully"),
+                            Ok(Ok(Err(e))) => error!("gRPC server error during shutdown: {}", e),
+                            Ok(Err(e)) => error!("gRPC task panicked during shutdown: {}", e),
+                            Err(_) => warn!(
+                                "gRPC server graceful shutdown timed out after {}s",
+                                self.config.server.graceful_timeout
+                            ),
+                        }
                     }
                 }
             };
@@ -947,7 +996,7 @@ impl LiteServer {
         // Surface a captured startup error now that the teardown above has
         // released the worker/ZMQ resources (so the Runtime can drop cleanly on
         // the Python CLI path instead of dead-locking on live ZMQ actors).
-        if let Some(e) = startup_error {
+        if let Some(e) = server_error {
             return Err(e);
         }
         Ok(())
@@ -1000,7 +1049,7 @@ impl LiteServer {
 }
 
 /// Outcome of the initial model-load race. Extracted so the failure branch is
-/// unit-testable: a load error must become the captured `startup_error` that
+/// unit-testable: a load error must become the captured `server_error` that
 /// drives the shared teardown, never an early return that skips it.
 enum StartupLoad<T> {
     Done(T),
@@ -1013,6 +1062,27 @@ impl<T> StartupLoad<T> {
             Ok(value) => Self::Done(value),
             Err(error) => Self::Failed(error),
         }
+    }
+}
+
+/// How the shared teardown treats the listeners after the main select.
+///
+/// A pre-serving failure never served, so it must not drain. A listener whose
+/// handle already completed (clean finish or a runtime error) must not be
+/// awaited a second time; the listener still running drains normally so its
+/// in-flight work is not cut off by the backstop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainPlan {
+    drain: bool,
+    await_http: bool,
+    await_grpc: bool,
+}
+
+fn drain_plan(serving: bool, http_done: bool, grpc_done: bool) -> DrainPlan {
+    DrainPlan {
+        drain: serving,
+        await_http: serving && !http_done,
+        await_grpc: serving && !grpc_done,
     }
 }
 
@@ -1216,7 +1286,11 @@ async fn parent_died(parent_pid: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_event, force_quit_decision, reset_startup_gauges, LiteServer, StartupLoad};
+    use super::{
+        drain_plan, first_event, force_quit_decision, reset_startup_gauges, DrainPlan, LiteServer,
+        StartupLoad, EARLY_STARTUP_ABORTS,
+    };
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     /// `liteserver_draining` is process-global and was only ever set, never
@@ -1387,6 +1461,83 @@ mod tests {
             crate::metrics::prometheus::DRAINING.get(),
             1,
             "the startup failure must enter the shared teardown (draining is set there)"
+        );
+    }
+
+    /// Pre-serving failures must not drain (no listener ever ran), while a
+    /// listener that failed or finished AFTER serving started must not be
+    /// awaited again but must not stop the surviving listener from draining.
+    #[test]
+    fn drain_plan_separates_pre_serving_failures_from_serving_listener_exits() {
+        assert_eq!(
+            drain_plan(false, true, true),
+            DrainPlan {
+                drain: false,
+                await_http: false,
+                await_grpc: false,
+            },
+            "a pre-serving failure has no listener to drain"
+        );
+        assert_eq!(
+            drain_plan(true, false, false),
+            DrainPlan {
+                drain: true,
+                await_http: true,
+                await_grpc: true,
+            },
+            "a normal shutdown drains both listeners"
+        );
+        assert_eq!(
+            drain_plan(true, true, false),
+            DrainPlan {
+                drain: true,
+                await_http: false,
+                await_grpc: true,
+            },
+            "an HTTP runtime error must not re-await HTTP; gRPC still drains"
+        );
+        assert_eq!(
+            drain_plan(true, false, true),
+            DrainPlan {
+                drain: true,
+                await_http: true,
+                await_grpc: false,
+            },
+            "a gRPC runtime error (or disabled gRPC) leaves only HTTP to drain"
+        );
+    }
+
+    /// Invalid TLS material fails after telemetry init but before serving.
+    /// That early return used to bypass the cleanup the bind-failure path
+    /// runs (force-quit watcher + telemetry flush + worker reap).
+    #[tokio::test]
+    #[serial_test::serial(server_startup_teardown)]
+    async fn invalid_tls_pem_runs_the_early_startup_cleanup() {
+        let dir = TempDir::new("tls-fail");
+        let cert = dir.0.join("cert.pem");
+        let key = dir.0.join("key.pem");
+        std::fs::write(&cert, b"not a certificate").unwrap();
+        std::fs::write(&key, b"not a private key").unwrap();
+
+        let mut config = crate::config::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.http_port = 0;
+        config.grpc.enabled = false;
+        config.metrics.enabled = false;
+        config.model_repository.path = dir.path();
+        config.server.tls_cert_path = Some(cert.to_string_lossy().into_owned());
+        config.server.tls_key_path = Some(key.to_string_lossy().into_owned());
+
+        let before = EARLY_STARTUP_ABORTS.load(Ordering::SeqCst);
+        let server = LiteServer::new(config);
+        let error = server
+            .run(None)
+            .await
+            .expect_err("invalid TLS material must fail startup");
+        assert!(error.to_string().contains("TLS"), "{error}");
+        assert!(
+            EARLY_STARTUP_ABORTS.load(Ordering::SeqCst) > before,
+            "the early-startup cleanup must run before the TLS error returns"
         );
     }
 }

@@ -271,6 +271,9 @@ pub fn run_server(
     );
     // Keep the first serve's writer threads alive across a re-serve.
     let _ = retain_log_guard(log_guard);
+    // The Python-embedded CLI (`lite-server serve`) reaches this path instead
+    // of main.rs; report the same legacy config shapes it does.
+    preflight::warn_startup_preflight(cfg);
     info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
     info!("HTTP port: {}", cfg.server.http_port);
     if cfg.metrics.enabled {

@@ -718,6 +718,40 @@ fn test_server_compression_config() {
     assert!(cfg.server.compression);
 }
 
+/// `Duration::from_secs_f32` panics for finite values that overflow a
+/// `std::time::Duration` (anything above `u64::MAX` seconds, e.g. 1e20).
+/// These fields are converted at runtime construction and during shutdown, so
+/// a huge YAML value must fail config validation instead of panicking there.
+#[test]
+fn should_reject_durations_that_overflow_std_duration() {
+    for field in ["timeout", "graceful_timeout", "keepalive_timeout"] {
+        let cfg: Config = serde_yaml::from_str(&format!("server:\n  {field}: 1e20\n")).unwrap();
+        let err = cfg
+            .validate()
+            .expect_err(&format!("server.{field} = 1e20 must be rejected"));
+        assert!(
+            err.to_string().contains(field),
+            "the error must name the offending field: {err}"
+        );
+    }
+
+    let model = ModelConfig {
+        batch_timeout: 1e20,
+        ..Default::default()
+    };
+    let err = model
+        .validate()
+        .expect_err("a model duration of 1e20 must be rejected");
+    assert!(err.to_string().contains("batch_timeout"), "{err}");
+
+    // Large but representable values still pass.
+    let ok: Config = serde_yaml::from_str("server:\n  timeout: 86400.0\n").unwrap();
+    assert!(
+        ok.validate().is_ok(),
+        "a one-day timeout is representable and must stay valid"
+    );
+}
+
 #[test]
 fn test_request_decompression_config() {
     // Off by default; opt-in via server.request_decompression.

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use lite_server::config::CliOverrides;
 use lite_server::server::LiteServer;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 #[derive(Parser)]
 #[command(name = "lite-server")]
@@ -295,7 +295,7 @@ fn main() {
                 let _rt_guard = rt.enter();
                 lite_server::telemetry::init(&cfg.telemetry)
             };
-            let (_log_guard, log_control) = lite_server::logging::init(
+            let (log_guard, log_control) = lite_server::logging::init(
                 &cfg.logging.level,
                 cfg.logging.format,
                 cfg.logging.info_output.as_deref(),
@@ -309,10 +309,9 @@ fn main() {
 
             info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
             // Warn about legacy config shapes, naming the migration.md
-            // entry for each.
-            for w in lite_server::preflight::startup_preflight(cfg) {
-                warn!("config preflight: {w}");
-            }
+            // entry for each. The Python-embedded `run_server` path calls the
+            // same helper, so both entry points report identical warnings.
+            lite_server::preflight::warn_startup_preflight(cfg);
             debug!("Configuration loaded, log level: {}", cfg.logging.level);
             debug!("Server config: {:?}", cfg.server);
             info!("HTTP port: {}", cfg.server.http_port);
@@ -329,8 +328,7 @@ fn main() {
                 .with_cli_overrides(cli_overrides)
                 .with_log_control(log_control);
             if let Err(e) = rt.block_on(server.run(None)) {
-                error!("Server error: {}", e);
-                std::process::exit(1);
+                exit_on_serve_error(log_guard, e, |code| std::process::exit(code));
             }
         }
 
@@ -379,6 +377,26 @@ fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
     }
 }
 
+/// Report a terminal serve error and exit after flushing the log sinks.
+///
+/// `std::process::exit` runs no destructors, so without the explicit drop the
+/// non-blocking file writers owned by the log guard may never flush their
+/// buffered lines — the final `Server error:` line (and anything just before
+/// it) could vanish from the file outputs. `exit` is injected so the drop
+/// ordering is unit-testable without terminating the test process.
+fn exit_on_serve_error<G, E, F>(log_guard: G, error: E, exit: F) -> !
+where
+    E: std::fmt::Display,
+    F: FnOnce(i32),
+{
+    error!("Server error: {}", error);
+    drop(log_guard);
+    exit(1);
+    // Reachable only when a test injects a returning exit callback; the real
+    // `std::process::exit` never returns.
+    unreachable!("the exit callback must not return")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +422,40 @@ mod tests {
         };
         assert_eq!(recycle_stream_drain_timeout_secs, Some(120.5));
         assert_eq!(recycle_stream_grace_ms, Some(3000));
+    }
+
+    /// A serve error must flush the log sinks (drop the guard) before the
+    /// process exits; `process::exit` runs no destructors, so the buffered
+    /// final line could otherwise be lost. `exit` is injected to observe the
+    /// ordering without terminating the test process.
+    #[test]
+    fn serve_error_path_drops_the_log_guard_before_exiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let flushed = Arc::new(AtomicBool::new(false));
+        let flushed_at_exit = flushed.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exit_on_serve_error(DropProbe(flushed.clone()), "boom", move |code| {
+                assert_eq!(code, 1, "a serve error exits non-zero");
+                assert!(
+                    flushed_at_exit.load(Ordering::SeqCst),
+                    "the log guard must drop (flush) before exit"
+                );
+                panic!("injected exit");
+            })
+        }));
+        assert!(result.is_err(), "the injected exit must be reached");
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "the guard must have been dropped"
+        );
     }
 }

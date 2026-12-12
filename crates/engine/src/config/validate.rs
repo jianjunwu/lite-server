@@ -11,7 +11,10 @@ use super::{
 };
 
 /// Reject float values that would later panic at `Duration::from_secs_f*`.
-/// A duration-like config field must be finite and non-negative (0 = disabled).
+/// A duration-like config field must be finite, non-negative (0 = disabled),
+/// and representable as a `std::time::Duration`. `from_secs_f32` panics on a
+/// finite value above `u64::MAX` seconds (e.g. a YAML typo yielding `1e20`),
+/// and such values reached it from server startup and shutdown.
 fn check_duration_secs(name: &str, v: f32) -> ConfigResult<()> {
     if !v.is_finite() {
         return Err(ConfigError::invalid_field(
@@ -23,6 +26,15 @@ fn check_duration_secs(name: &str, v: f32) -> ConfigResult<()> {
         return Err(ConfigError::invalid_field(
             name,
             format!("config field `{name}` must be >= 0 seconds, got {v}"),
+        ));
+    }
+    if std::time::Duration::try_from_secs_f32(v).is_err() {
+        return Err(ConfigError::invalid_field(
+            name,
+            format!(
+                "config field `{name}` must not exceed {} seconds, got {v}",
+                u64::MAX
+            ),
         ));
     }
     Ok(())
