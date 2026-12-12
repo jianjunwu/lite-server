@@ -913,6 +913,9 @@ impl WorkerManager {
                     &model_config,
                     self.stream_channel_size,
                 );
+                // The handshake is the only source of the worker's protocol
+                // version; the transport gates cancel frames on it.
+                zmq_client.set_supports_cancel(supports_unary_cancel(startup.protocol_version));
                 zmq_clients_for_model.push(zmq_client.clone());
 
                 let pid = child.id();
@@ -939,7 +942,7 @@ impl WorkerManager {
                         version.to_string(),
                         worker_id as u32,
                         pid,
-                        super::process::CrashRecovery {
+                        super::restart::CrashRecovery {
                             respawn_tx: Some(self.respawn_tx.clone()),
                             refresh_status: self.refresh_status_closure(model_name, version),
                         },
@@ -1893,20 +1896,7 @@ impl WorkerManager {
             (workers.remove(&key), clients)
         };
 
-        // Bounded-respawn retry state is per version: a removed version must
-        // not leave entries behind that would throttle a later reload of the
-        // same slot. A retry already sleeping for this slot is dropped at
-        // fire time (no live process / no registry entry).
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
-        // Crash streaks are per version generation too — a reload must start
-        // with a fresh backoff, not inherit the old generation's count.
-        self.crash_restart_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
+        self.clear_restart_bookkeeping(model_name, version);
 
         if let Some(mut procs) = procs {
             // Phase 1 — graceful: send each worker the ZMQ stop message.
@@ -2008,20 +1998,7 @@ impl WorkerManager {
             (workers.remove(&key), clients)
         };
 
-        // Bounded-respawn retry state is per version: a removed version must
-        // not leave entries behind that would throttle a later reload of the
-        // same slot. A retry already sleeping for this slot is dropped at
-        // fire time (no live process / no registry entry).
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
-        // Crash streaks are per version generation too — a reload must start
-        // with a fresh backoff, not inherit the old generation's count.
-        self.crash_restart_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
+        self.clear_restart_bookkeeping(model_name, version);
 
         // Force-unload skips the graceful phases but the actor
         // teardown must still precede the socket-file delete.

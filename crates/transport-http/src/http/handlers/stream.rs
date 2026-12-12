@@ -58,17 +58,17 @@ impl StreamSource {
         &mut self,
         deadline: Option<std::time::Instant>,
         idle: Option<std::time::Duration>,
+        first_chunk_deadline: Option<std::time::Instant>,
     ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
         match self {
-            Self::Direct(session) => session.recv(deadline, idle).await,
-            Self::Ensemble(rx) => {
-                streaming::recv_chunk(rx, deadline, idle)
-                    .await
-                    .map_err(|elapsed| match elapsed {
-                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
-                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
-                    })
-            }
+            Self::Direct(session) => session.recv(deadline, idle, first_chunk_deadline).await,
+            Self::Ensemble(rx) => streaming::recv_chunk(rx, deadline, idle, first_chunk_deadline)
+                .await
+                .map_err(|elapsed| match elapsed {
+                    streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
+                    streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                    streaming::RecvElapsed::FirstChunk => StreamRecvElapsed::FirstChunk,
+                }),
         }
     }
 }
@@ -908,6 +908,10 @@ async fn sse_infer_impl(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
     // SSE keepalive comment interval (None = off). Shares the same knob with
     // the WS Ping ticker (stream liveness, distinct from the h1 idle reaper
     // keepalive_timeout).
@@ -1073,6 +1077,7 @@ async fn sse_infer_impl(
         let open_time = std::time::Instant::now();
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
+        let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
         // Terminal-reason enum: each break point only sets reason, and the tail
         // consumes it via record_stream_terminal (family/cancelled have a single
         // source; exactly-once is guaranteed by the single finalizer).
@@ -1116,7 +1121,7 @@ async fn sse_infer_impl(
 
         loop {
             let chunk = match tokio::select! {
-                c = source.recv(stream_deadline, stream_idle) => c,
+                c = source.recv(stream_deadline, stream_idle, first_chunk_deadline) => c,
                 _ = async {
                     match &mut ka_ticker {
                         Some(t) => t.tick().await,
@@ -1139,7 +1144,12 @@ async fn sse_infer_impl(
                     }
                 }
             } {
-                Ok(Some(c)) => c,
+                Ok(Some(c)) => {
+                    // The first frame arrived; the first-chunk bound no
+                    // longer applies.
+                    first_chunk_deadline = None;
+                    c
+                }
                 Ok(None) => {
                     // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal for the client: an error frame +
@@ -1176,6 +1186,10 @@ async fn sse_infer_impl(
                         StreamRecvElapsed::Idle => {
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
+                        }
+                        StreamRecvElapsed::FirstChunk => {
+                            reason = prometheus::StreamCloseReason::FirstChunk;
+                            "stream closed: first chunk timed out"
                         }
                     };
                     let event = sse_error_event(sse_protocol, None, msg);
@@ -2182,6 +2196,10 @@ async fn handle_ws_stream(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
     // Server-initiated WS Ping keepalive interval
     // (None = off). A periodic send gives stalled zero-traffic streams a
     // dead-peer check and keeps intermediaries from dropping silent streams.
@@ -2724,6 +2742,7 @@ async fn handle_ws_stream(
         let open_time = stream_open_time;
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
+        let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
         // Terminal-reason enum: each break point only sets reason, and the tail
         // consumes it via record_stream_terminal (family/cancelled have a
         // single source).
@@ -2746,7 +2765,7 @@ async fn handle_ws_stream(
 
         loop {
             let chunk = tokio::select! {
-                c = source.recv(stream_deadline, stream_idle) => c,
+                c = source.recv(stream_deadline, stream_idle, first_chunk_deadline) => c,
                 _ = async {
                     match &mut ping_ticker {
                         Some(t) => t.tick().await,
@@ -2794,7 +2813,12 @@ async fn handle_ws_stream(
                 }
             };
             let chunk = match chunk {
-                Ok(Some(c)) => c,
+                Ok(Some(c)) => {
+                    // The first frame arrived; the first-chunk bound no
+                    // longer applies.
+                    first_chunk_deadline = None;
+                    c
+                }
                 Ok(None) => {
                     // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal: an error message + close, so a
@@ -2831,6 +2855,10 @@ async fn handle_ws_stream(
                         StreamRecvElapsed::Idle => {
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
+                        }
+                        StreamRecvElapsed::FirstChunk => {
+                            reason = prometheus::StreamCloseReason::FirstChunk;
+                            "stream closed: first chunk timed out"
                         }
                     };
                     // Bounded — same rationale as the SSE reclaim path:
@@ -3010,6 +3038,9 @@ async fn handle_ws_stream(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     //! Task D (HTTP): SSE inference callbacks. The forwarder spawns with a
     //! 64-event buffer, so it processes the worker's Chunk + Done (and fires the
@@ -3021,10 +3052,11 @@ mod tests {
     include!("stream_extra_tests.rs");
     include!("stream_security_tests.rs");
 
+    use super::test_support::ready_state_with_budgets;
     use super::*;
 
     /// Test helper: wrap a JSON `Value` as `RequestBody::Json(Bytes)`.
-    fn json_body(v: serde_json::Value) -> RequestBody {
+    pub(super) fn json_body(v: serde_json::Value) -> RequestBody {
         RequestBody::Json(bytes::Bytes::from(serde_json::to_vec(&v).unwrap()))
     }
 
@@ -3088,7 +3120,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
-    fn ipc_endpoint(tag: &str) -> String {
+    pub(super) fn ipc_endpoint(tag: &str) -> String {
         #[cfg(unix)]
         {
             format!(
@@ -3345,7 +3377,7 @@ mod tests {
         panic!("condition never met within ~1.5s: {}", label);
     }
 
-    fn test_cx() -> HttpContext {
+    pub(super) fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
             request_id: crate::request_context::RequestId::try_new("sse-rid").unwrap(),
             client_ip: "127.0.0.1".to_string(),
@@ -3893,39 +3925,6 @@ mod tests {
         );
     }
 
-    /// A stalled SSE stream (worker sends one chunk, then hangs) with no client
-    /// deadline is reclaimed by the always-on chunk-idle, not left unbounded.
-    /// The forwarder breaks on idle-elapsed without emitting
-    /// `[DONE]`, so draining the body completes within ~idle (not 300s).
-    fn make_state_with_idle_and_server_timeout(
-        cb: Arc<CallbackRunner>,
-        idle_secs: f32,
-        server_timeout: f32,
-    ) -> Arc<AppState> {
-        let mut config = crate::config::Config::default();
-        config.server.timeout = server_timeout;
-        config.server.decoupled_idle_timeout_secs = idle_secs;
-        let registry = Arc::new(ModelRegistry::new());
-        let queue = Arc::new(InferenceQueue::new());
-        let wm = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::path::PathBuf::new(),
-            queue.clone(),
-            "warn".to_string(),
-            cb.clone(),
-        ));
-        Arc::new(AppState::new(
-            registry,
-            wm,
-            queue,
-            config,
-            std::path::PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
-    }
-
     async fn ready_state_with_idle(
         model: &str,
         endpoint: String,
@@ -3949,39 +3948,7 @@ mod tests {
         idle_secs: f32,
         server_timeout: f32,
     ) -> Arc<AppState> {
-        let state = make_state_with_idle_and_server_timeout(cb, idle_secs, server_timeout);
-        state
-            .registry
-            .register(
-                model,
-                "1",
-                ModelConfig::default(),
-                ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        state.registry.mark_ready(model, "1").unwrap();
-        state
-            .registry
-            .set_workers(
-                model,
-                "1",
-                vec![WorkerInfo {
-                    worker_id: 0.into(),
-                    device: "cpu:0".to_string(),
-                    endpoint: String::new(),
-                    pid: None,
-                    status: WorkerStatus::Ready,
-                    capacity: None,
-                }],
-            )
-            .unwrap();
-        let client = Arc::new(WorkerZmqClient::new(endpoint));
-        state
-            .worker_manager
-            .insert_zmq_clients_for_test(model, "1", vec![client])
-            .await;
-        state
+        ready_state_with_budgets(model, endpoint, cb, idle_secs, server_timeout, 0.0).await
     }
 
     /// PAIR worker: Open → ONE chunk, then stall (no Done / close).
@@ -4577,7 +4544,7 @@ mod tests {
         // Mirror of the WS writer inner loop in `handle_ws_stream`.
         // Uses is_stream_terminal — the same check the handler uses.
         loop {
-            let chunk = match streaming::recv_chunk(&mut rx, None, None).await {
+            let chunk = match streaming::recv_chunk(&mut rx, None, None, None).await {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(_) => break,
@@ -4616,7 +4583,7 @@ mod tests {
     /// PAIR worker: records (action, decoupled_flag_from_open); after Open,
     /// sends `respond_chunks` chunks then Done. `respond_chunks == 0` means
     /// stall after Open (no Done, no chunks — for idle-reclaim tests).
-    fn spawn_decoupled_recording_worker(
+    pub(super) fn spawn_decoupled_recording_worker(
         endpoint: String,
         respond_chunks: usize,
     ) -> (

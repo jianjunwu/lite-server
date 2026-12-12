@@ -6,9 +6,10 @@ use serde::Deserialize;
 /// capability types. Re-exported here so every worker path keeps importing
 /// through one module.
 pub use worker_protocol::{
-    supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
-    WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
-    WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    supports_unary_cancel, supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata,
+    WorkerHandshakeV2, WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION,
+    MIN_SUPPORTED_WORKER_PROTOCOL_VERSION, WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    WORKER_PROTOCOL_VERSION_V3,
 };
 
 /// Legacy v1 handshake payload (the only JSON shape from before the v2 wire).
@@ -654,13 +655,23 @@ mod tests {
     #[test]
     fn unsupported_version_is_an_actionable_error() {
         let line =
-            r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
+            r#"{"protocol_version": 4, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
         let err = WorkerHandshake::parse(line).unwrap_err();
-        assert!(matches!(err, HandshakeParseError::UnsupportedVersion(3)));
+        assert!(matches!(err, HandshakeParseError::UnsupportedVersion(4)));
         assert_eq!(
             err.to_string(),
-            "unsupported worker protocol version 3 (core supports 1..=2)"
+            "unsupported worker protocol version 4 (core supports 1..=3)"
         );
+    }
+
+    #[test]
+    fn v3_handshake_parses_and_reports_the_cancel_capability() {
+        let line =
+            r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
+        let handshake = WorkerHandshake::parse(line).expect("v3 must parse");
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+        assert!(handshake.is_ready());
+        assert!(supports_unary_cancel(handshake.protocol_version));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use super::*;
 
+mod cancel;
+
 /// A wedged actor must not park the caller before the response timeout
 /// starts: enqueueing itself is bounded.
 #[tokio::test]

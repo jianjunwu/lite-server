@@ -45,6 +45,7 @@ from lite_server.context import (
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import _adapt, _wrap_ctx_method
 from lite_server.proto import CBAddRequest, Request, Response, SingleResponse
+from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
     _format_exc_brief,
@@ -616,6 +617,12 @@ class CBLoop:
             self._enqueue_inbound(("add", cb_add))
         elif request.HasField("cb_remove"):
             self._enqueue_inbound(("remove", request.cb_remove.uid))
+        elif request.HasField("cancel"):
+            # A cancelled generation is dropped from the active set exactly
+            # like an explicit remove; the step loop stops extending it. The
+            # reason is advisory only.
+            CANCEL_REGISTRY.cancel(request.uid)
+            self._enqueue_inbound(("remove", request.uid))
         elif request.HasField("stream"):
             # CB workers do not serve streams — answer stream opens with an
             # explicit terminal error instead of swallowing (the client

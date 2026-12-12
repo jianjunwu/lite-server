@@ -343,6 +343,7 @@ fn route_harness(
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(None),

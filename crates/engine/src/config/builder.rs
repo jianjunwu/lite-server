@@ -74,6 +74,7 @@ impl ServerConfigBuilder {
         balance_abs_threshold: u32,
         balance_rel_threshold: f32,
         decoupled_idle_timeout_secs: f32,
+        stream_first_chunk_timeout_secs: f32,
         max_concurrent_streaming_dags: usize,
         max_inflight: usize,
         max_connections: usize,
@@ -169,6 +170,7 @@ mod tests {
             .balance_abs_threshold(3)
             .balance_rel_threshold(2.0)
             .decoupled_idle_timeout_secs(45.0)
+            .stream_first_chunk_timeout_secs(12.5)
             .max_concurrent_streaming_dags(16)
             .max_inflight(512)
             .max_connections(4096)
@@ -207,6 +209,7 @@ mod tests {
         assert_eq!(built.balance_abs_threshold, 3);
         assert_eq!(built.balance_rel_threshold, 2.0);
         assert_eq!(built.decoupled_idle_timeout_secs, 45.0);
+        assert_eq!(built.stream_first_chunk_timeout_secs, 12.5);
         assert_eq!(built.max_concurrent_streaming_dags, 16);
         assert_eq!(built.max_inflight, 512);
         assert_eq!(built.max_connections, 4096);

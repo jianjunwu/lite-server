@@ -21,7 +21,7 @@ from lite_server.context import (
     RequestMeta,
     request_context,
 )
-from lite_server.exceptions import HTTPException
+from lite_server.exceptions import HTTPException, RequestCancelled
 from lite_server.pipeline import (
     Pipeline,
     _is_json_content_type,
@@ -40,6 +40,7 @@ from lite_server.proto import (
     Status,
 )
 from lite_server.response import _run_background_task
+from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
     _format_exc_brief,
@@ -287,6 +288,15 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
     pipe = _get_pipeline(lit_api)
     background = None
 
+    # Health probes are answered directly below; they must not enter the
+    # cancellation registry (no model work to stop). Every other path is
+    # registered before dispatch so a cancel frame arriving mid-flight finds
+    # the uid, and unregistered in the finally.
+    is_health_probe = request.HasField("single") and _is_health_probe(meta)
+    registered_uid = not is_health_probe
+    if registered_uid:
+        CANCEL_REGISTRY.register(uid)
+
     try:
         if request.HasField("route_call"):
             # Register the request task before the handler runs: the Rust
@@ -344,6 +354,7 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
                 # Pass a ctx so finalize can hand back the Response.background
                 # selected for this request.
                 ctx = RequestContext(meta=meta, request={}, mode="unary")
+                ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
                 resp_bytes, status, metrics, resp_headers = await pipe.run_single(
                     request.single.data, meta, ctx=ctx
                 )
@@ -385,6 +396,9 @@ async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
         collect_metrics(lit_api)
         hdrs = dict(getattr(e, "_response_headers", None) or {})
         response = _make_error_response(uid, f"{type(e).__name__}: {e}", headers=hdrs or None)
+    finally:
+        if registered_uid:
+            CANCEL_REGISTRY.unregister(uid)
 
     # The response is on the wire only once this returns; a failed or
     # cancelled send propagates and skips the background task.
@@ -465,6 +479,24 @@ def _make_batch_item_error(item_uid: str, err: Exception,
 async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
                         meta: RequestMeta, lit_api: LitAPI,
                         log: logging.Logger) -> Response:
+    """Register the batch item uids, then run the per-item pipeline.
+
+    Every item uid enters the cancellation registry for the duration of the
+    batch so a cancel frame can mark individual items; siblings keep running.
+    """
+    item_uids = [item.uid for item in batch.items]
+    for item_uid in item_uids:
+        CANCEL_REGISTRY.register(item_uid)
+    try:
+        return await _handle_batch_inner(pipe, uid, batch, meta, lit_api, log)
+    finally:
+        for item_uid in item_uids:
+            CANCEL_REGISTRY.unregister(item_uid)
+
+
+async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
+                              meta: RequestMeta, lit_api: LitAPI,
+                              log: logging.Logger) -> Response:
     """Batch request: per-item preprocess → batched predict → per-item postprocess.
 
     Each item carries its own status_code, media_type, and headers via
@@ -497,12 +529,21 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             request={},
             mode="batch",
         )
+        ctx._cancel_check = lambda item_uid=item.uid: CANCEL_REGISTRY.is_cancelled(item_uid)
+        # A cancellation that landed before preprocess fails only this item;
+        # its siblings keep their worker slot.
+        if CANCEL_REGISTRY.is_cancelled(item.uid):
+            error_map[item.uid] = RequestCancelled()
+            continue
         try:
             if _is_json_content_type(content_type):
                 ctx.request = _parse_json_payload(item.data)
             else:
                 ctx.request = item.data  # raw bytes
             await pipe.preprocess(ctx)
+        except RequestCancelled as e:
+            error_map[item.uid] = e
+            continue
         except Exception as e:
             log.warning("batch item %s preprocess failed: %s", item.uid, _format_exc_brief(e))
             await pipe.run_on_error(ctx, e)
@@ -527,6 +568,11 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             )
             for u, out in zip(decoded_uids, outputs):
                 ctx_map[u].output = out
+            # A cancel that landed mid-predict overrides that item with the
+            # cancellation error; the other items still return their results.
+            for u in decoded_uids:
+                if CANCEL_REGISTRY.is_cancelled(u):
+                    error_map[u] = RequestCancelled()
         except Exception as e:
             log.error("batch predict failed: %s", _format_exc_brief(e))
             for u in decoded_uids:
@@ -539,7 +585,10 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             return_exceptions=True,
         )
         for u, result in zip(list(ctx_map.keys()), results):
-            if isinstance(result, Exception):
+            if isinstance(result, RequestCancelled):
+                # Cancellation is control flow; on_error must not run.
+                error_map[u] = result
+            elif isinstance(result, Exception):
                 log.error("predict failed for %s: %s", u, _format_exc_brief(result))
                 await pipe.run_on_error(ctx_map[u], result)
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], result)
@@ -552,6 +601,9 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
         try:
             if ctx.early is None:
                 await pipe.postprocess(ctx)
+        except RequestCancelled as e:
+            error_map[item_uid] = e
+            continue
         except Exception as e:
             log.warning("batch item %s postprocess failed: %s", item_uid, _format_exc_brief(e))
             await pipe.run_on_error(ctx, e)

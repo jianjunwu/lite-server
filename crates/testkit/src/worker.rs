@@ -81,7 +81,7 @@ impl ScriptedHandshake {
     /// here is plain data, so this only fails on a broken custom type.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(&WorkerHandshakeV2 {
-            protocol_version: worker_protocol::WORKER_PROTOCOL_VERSION_V2,
+            protocol_version: worker_protocol::WORKER_PROTOCOL_VERSION_V3,
             backend_kind: BackendKind::Rust,
             status: self.status.clone(),
             worker_id: self.worker_id,

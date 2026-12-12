@@ -64,9 +64,14 @@ lite-server core (Rust)                worker process (your binary)
   worker's **stdout**. Unknown flags or a missing flag value fail the launch
   loudly (see [Launch arguments](#launch-arguments)).
 - The handshake is a versioned JSON line (`WorkerHandshakeV2`,
-  `protocol_version: 2`): status, capabilities, model input/output metadata,
-  custom-metric specs, and custom-route declarations. A setup failure is
-  reported the same way with `status: "error"` and an actionable message, so
+  `protocol_version: 3` from this SDK; the v2 schema is reused): status,
+  capabilities, model input/output metadata, custom-metric specs, and
+  custom-route declarations. v3 additionally advertises the unary cancel
+  control frame: the core sends it when a unary/batch waiter is gone, and a
+  worker that implements it stops cooperatively at the next stage boundary.
+  Such cancellation never interrupts a running synchronous call. A setup
+  failure is reported the same way with `status: "error"` and an actionable
+  message, so
   the core surfaces the cause instead of an opaque crash. During `setup()`
   the runtime redirects the worker's stdout to stderr so native-library init
   logs cannot corrupt that first line.
@@ -1110,6 +1115,14 @@ tracing::warn!(request_id = %ctx.meta.request_id, "slow request");
 - **Cancellation** is a shared `Cancellation` token on the context:
   `is_cancelled()` polls, `cancelled()` awaits. The core flips it on client
   disconnect and shutdown; stream senders observe it and fail fast.
+- **Unary/batch cancel frames** — a v3 `Request.cancel` flips the in-flight
+  request's token. Unary and custom-route futures are dropped at their next
+  await once cancelled, and a cancelled batch item answers
+  504 / `cancelled` without failing its siblings; a cancel arriving during a
+  batch predict cannot stop that single backend call, so the item answers
+  once predict returns. Async backends must be cancel-safe at await points;
+  synchronous blocking work inside a backend cannot be interrupted and runs
+  to completion before the runtime observes the cancel.
 - **Deadlines** arrive as the absolute `meta.deadline_unix_ns`; check
   `ctx.deadline_remaining_ms()` per chunk (negative once expired) and stop
   streaming cooperatively. Unary requests that overrun the budget fail with

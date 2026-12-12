@@ -47,6 +47,8 @@ pub enum StreamRecvElapsed {
     Deadline,
     /// The chunk-idle budget elapsed.
     Idle,
+    /// The time-to-first-chunk bound elapsed before any chunk arrived.
+    FirstChunk,
 }
 
 /// A live worker stream. Dropping it releases the worker slot's in-flight
@@ -64,6 +66,7 @@ pub trait WorkerStreamSession: crate::sealed::Sealed + Send {
         &mut self,
         deadline: Option<Instant>,
         idle: Option<Duration>,
+        first_chunk_deadline: Option<Instant>,
     ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed>;
 
     /// Cloneable cancel handle that outlives the session (teardown / panic).

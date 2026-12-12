@@ -230,12 +230,14 @@ impl WorkerStreamSession for DirectStreamSession {
         &mut self,
         deadline: Option<Instant>,
         idle: Option<Duration>,
+        first_chunk_deadline: Option<Instant>,
     ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
-        streaming::recv_chunk(&mut self.chunk_rx, deadline, idle)
+        streaming::recv_chunk(&mut self.chunk_rx, deadline, idle, first_chunk_deadline)
             .await
             .map_err(|elapsed| match elapsed {
                 streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
                 streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                streaming::RecvElapsed::FirstChunk => StreamRecvElapsed::FirstChunk,
             })
     }
 

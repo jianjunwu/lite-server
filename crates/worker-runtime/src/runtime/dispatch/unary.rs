@@ -34,10 +34,15 @@ impl<B: Backend> RuntimeState<B> {
             );
         }
 
+        // Register before any user code runs so a Cancel frame racing the
+        // pipeline finds the uid; the guard reclaims the entry on every exit.
+        let cancellation = self.register_inflight(&uid);
+        let _registration = InflightRegistration::new(self, &uid);
+
         if let Some(operation) = meta.operation.clone() {
             if matches!(operation.as_str(), "chat" | "completions" | "embeddings") {
                 return self
-                    .handle_openai_unary(uid, &operation, single.data, meta)
+                    .handle_openai_unary(uid, &operation, single.data, meta, cancellation)
                     .await;
             }
         }
@@ -45,6 +50,7 @@ impl<B: Backend> RuntimeState<B> {
         // The ctx exists before the body parse so a malformed body can still
         // drive on_error with the request's own context (Python parity).
         let mut ctx = self.request_context(ctx_meta);
+        ctx.cancellation = cancellation.clone();
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => {
@@ -64,7 +70,15 @@ impl<B: Backend> RuntimeState<B> {
 
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-        match pipeline.run_unary(request, &mut ctx).await {
+        // A cancel drops the pipeline future; async backends must therefore be
+        // cancel-safe at their await points (a running synchronous call inside
+        // a backend cannot be interrupted).
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(BackendError::cancelled()),
+            result = pipeline.run_unary(request, &mut ctx) => result,
+        };
+        match result {
             Ok(response) => ok_response(uid, response, pb_metrics(&self.metrics)),
             Err(error) => error_response_with_ctx(uid, &error, &ctx),
         }
@@ -77,58 +91,68 @@ impl<B: Backend> RuntimeState<B> {
         operation: &str,
         data: Bytes,
         meta: RequestMeta,
+        cancellation: Cancellation,
     ) -> pb::Response {
         let Some(adapter) = self.openai.as_ref() else {
             return error_response(uid, &BackendError::not_implemented("the OpenAI surface"));
         };
-        let ctx = self.request_context(meta);
+        let mut ctx = self.request_context(meta);
+        ctx.cancellation = cancellation.clone();
         let invalid = |error: serde_json::Error| {
             BackendError::bad_request(format!("invalid {operation} request: {error}"))
         };
-        let response = match operation {
-            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
-                Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
-                    encode_with_usage(
-                        &ctx,
-                        &response,
-                        response.usage.map(|usage| usage.prompt_tokens),
-                        response.usage.map(|usage| usage.completion_tokens),
-                        "chat",
-                    )
-                }),
-                Err(error) => Err(invalid(error)),
-            },
-            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
-                Ok(request) => adapter
-                    .completion(request, &ctx)
-                    .await
-                    .and_then(|response| {
-                        encode_with_usage(
-                            &ctx,
-                            &response,
-                            response.usage.map(|usage| usage.prompt_tokens),
-                            response.usage.map(|usage| usage.completion_tokens),
-                            "completion",
-                        )
-                    }),
-                Err(error) => Err(invalid(error)),
-            },
-            "embeddings" => match serde_json::from_slice::<EmbeddingRequest>(&data) {
-                Ok(request) => adapter
-                    .embeddings(request, &ctx)
-                    .await
-                    .and_then(|response| {
-                        encode_with_usage(
-                            &ctx,
-                            &response,
-                            response.usage.map(|usage| usage.prompt_tokens),
-                            None,
-                            "embedding",
-                        )
-                    }),
-                Err(error) => Err(invalid(error)),
-            },
-            other => Err(BackendError::not_implemented(other)),
+        // The typed adapter call is one await; race it so a cancel arriving
+        // before or during it is honored without changing the response shape.
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(BackendError::cancelled()),
+            response = async {
+                match operation {
+                    "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                        Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
+                            encode_with_usage(
+                                &ctx,
+                                &response,
+                                response.usage.map(|usage| usage.prompt_tokens),
+                                response.usage.map(|usage| usage.completion_tokens),
+                                "chat",
+                            )
+                        }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                        Ok(request) => adapter
+                            .completion(request, &ctx)
+                            .await
+                            .and_then(|response| {
+                                encode_with_usage(
+                                    &ctx,
+                                    &response,
+                                    response.usage.map(|usage| usage.prompt_tokens),
+                                    response.usage.map(|usage| usage.completion_tokens),
+                                    "completion",
+                                )
+                            }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    "embeddings" => match serde_json::from_slice::<EmbeddingRequest>(&data) {
+                        Ok(request) => adapter
+                            .embeddings(request, &ctx)
+                            .await
+                            .and_then(|response| {
+                                encode_with_usage(
+                                    &ctx,
+                                    &response,
+                                    response.usage.map(|usage| usage.prompt_tokens),
+                                    None,
+                                    "embedding",
+                                )
+                            }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    other => Err(BackendError::not_implemented(other)),
+                }
+            } => response,
         };
         match response {
             Ok(bytes) => ok_response(
@@ -174,6 +198,12 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
             ));
         }
+        // Unary `Cancel` frames address the request uid, so register it before
+        // any user code; the same token also backs the route stream's
+        // `StreamCancel` registration below. The guard reclaims it on every
+        // exit path.
+        let cancellation = self.register_inflight(&uid);
+        let _registration = InflightRegistration::new(self, &uid);
         // Body decoding precedes every callback (Python parity): a malformed
         // JSON body is a 400 with no callback involvement.
         let payload = match route_payload(&route.data, &meta.headers) {
@@ -193,9 +223,9 @@ impl<B: Backend> RuntimeState<B> {
         // A route stream is keyed by the request uid (the core's stream id
         // for routes) and must be cancellable before the first frame: the
         // core can cancel on its first-frame timeout while the handler is
-        // still running. Register before any user code runs, and let an RAII
-        // guard reclaim the entry on every exit, including a panic.
-        let cancellation = Cancellation::default();
+        // still running. Reuse the in-flight token registered above, and let
+        // an RAII guard reclaim the stream entry on every exit, including a
+        // panic.
         ctx.cancellation = cancellation.clone();
         self.streams
             .lock()
@@ -266,7 +296,21 @@ impl<B: Backend> RuntimeState<B> {
             state: ctx.state.clone(),
         };
 
-        match backend.handle_route(route_request, &route_ctx).await {
+        // A cancel may arrive before the handler is entered or while it runs;
+        // the biased select observes an already-flipped token first. Dropping
+        // the handler future requires cancel safety at its await points.
+        let handler_result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Outcome::Reply(error_response_with_ctx(
+                    uid,
+                    &BackendError::cancelled(),
+                    &ctx,
+                ));
+            }
+            result = backend.handle_route(route_request, &route_ctx) => result,
+        };
+        match handler_result {
             Ok(worker_sdk::route::RouteResponse::Unary(response)) => {
                 match pipeline.route_after_encode(response, &mut ctx).await {
                     Ok(response) => {
@@ -452,6 +496,7 @@ mod tests {
             metrics: MetricsHandle::default(),
             config: worker_sdk::context::WorkerConfig::default(),
             streams: std::sync::Mutex::new(HashMap::new()),
+            inflight: std::sync::Mutex::new(HashMap::new()),
             pending_commands: std::sync::Mutex::new(HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
             cb: tokio::sync::Mutex::new(None),

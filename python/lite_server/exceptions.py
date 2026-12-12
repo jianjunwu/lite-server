@@ -120,3 +120,15 @@ class ServiceUnavailableError(HTTPException):
         headers: dict[str, str] | None = None,
     ):
         super().__init__(503, detail, error_type, code=code, param=param, headers=headers)
+
+
+class RequestCancelled(HTTPException):
+    """HTTP 504 — the request was cancelled cooperatively.
+
+    Raised only by the framework's cancellation checks at pipeline stage
+    boundaries; model code should not raise it directly. The core may already
+    have dropped the waiter, in which case the reply is discarded.
+    """
+
+    def __init__(self, detail: str = "request cancelled"):
+        super().__init__(504, detail, error_type="server_error", code="cancelled")

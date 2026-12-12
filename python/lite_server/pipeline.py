@@ -47,7 +47,7 @@ from lite_server.callbacks._base import (
     _overrides,
 )
 from lite_server.context import RequestContext, RequestMeta
-from lite_server.exceptions import HTTPException
+from lite_server.exceptions import HTTPException, RequestCancelled
 from lite_server.proto import AcceleratorReading, Metrics, MetricValue, Status
 from lite_server.response import Response as LiteResponse
 
@@ -831,6 +831,7 @@ class Pipeline:
 
     async def preprocess(self, ctx: RequestContext) -> None:
         """before_decode_request hooks → decode_request → after_decode_request hooks."""
+        ctx.raise_if_cancelled()
         ctx.stage = "decode_request"
         await self._run_chain("before_decode_request", ctx)
         if ctx.early is not None:
@@ -842,11 +843,13 @@ class Pipeline:
 
     async def predict_value(self, ctx: RequestContext) -> None:
         """predict (single-item).  Batch/stream paths drive predict themselves."""
+        ctx.raise_if_cancelled()
         ctx.stage = "predict"
         await self._stage(self._predict, ctx.input, ctx, "output")
 
     async def postprocess(self, ctx: RequestContext) -> None:
         """after_predict hooks → encode_response → after_encode_response hooks."""
+        ctx.raise_if_cancelled()
         ctx.stage = "encode_response"
         await self._run_chain("after_predict", ctx)
         if ctx.early is not None:
@@ -901,11 +904,19 @@ class Pipeline:
                     ctx.request = _parse_request_json(data)
                 else:
                     ctx.request = data  # raw bytes — user's decode_request handles it
+            ctx.raise_if_cancelled()
             await self.preprocess(ctx)
+            ctx.raise_if_cancelled()
             if ctx.early is None:
                 await self.predict_value(ctx)
+            ctx.raise_if_cancelled()
             if ctx.early is None:
                 await self.postprocess(ctx)
+            ctx.raise_if_cancelled()
+        except RequestCancelled:
+            # Cancellation is control flow, not a model error: on_error must
+            # not fabricate a response for a waiter that is already gone.
+            raise
         except Exception as e:
             custom = await self.run_on_error(ctx, e)
             if custom is not None:                  # on_error custom response

@@ -434,10 +434,67 @@ pub(super) async fn do_send_batch(
     // Single timeout layer: the configured request_timeout is passed down to
     // the ZMQ wait itself, so it is the real effective bound (previously the
     // outer wrapper raced a hardcoded inner timeout and the shorter one won).
-    let result = if request_timeout > Duration::ZERO {
-        zmq_client.send_with_timeout(request, request_timeout).await
+    let send_fut = async {
+        if request_timeout > Duration::ZERO {
+            zmq_client.send_with_timeout(request, request_timeout).await
+        } else {
+            zmq_client.send(request).await
+        }
+    };
+    // Race the send against the batch items' cancellation tokens so a
+    // cancelled item tells the worker to stop instead of burning compute for
+    // a dead waiter. The send future is NOT abandoned until every item is
+    // gone: batchmates still waiting need their responses from this same
+    // reply frame. With no tokens the path is the plain direct await.
+    let has_tokens = batch.iter().any(|item| item.cancellation.is_some());
+    let result = if !has_tokens {
+        send_fut.await
     } else {
-        zmq_client.send(request).await
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut fired: FuturesUnordered<_> = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                item.cancellation.clone().map(|token| async move {
+                    token.cancelled_owned().await;
+                    idx
+                })
+            })
+            .collect();
+        tokio::pin!(send_fut);
+        loop {
+            tokio::select! {
+                result = &mut send_fut => break result,
+                Some(idx) = fired.next() => {
+                    zmq_client.cancel(&batch[idx].uid, "client_cancel");
+                    if batch.iter().all(QueueItem::is_abandoned) {
+                        // Nobody can receive the reply: tell the worker to
+                        // stop every item (the token that woke us is not
+                        // necessarily the only one already closed), then drop
+                        // the send future (the actor reaps the pending slot)
+                        // instead of holding a worker slot for a dead batch.
+                        for item in batch.iter() {
+                            zmq_client.cancel(&item.uid, "client_cancel");
+                        }
+                        if !all_warmup {
+                            prometheus::observe_inference_duration(
+                                model_name,
+                                version,
+                                send_start.elapsed().as_secs_f64(),
+                            );
+                        }
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        return Err(BatchError {
+                            worker_idx: Some(worker_idx),
+                            code: "Error".to_string(),
+                            message: "all batch items abandoned".to_string(),
+                            single: None,
+                        });
+                    }
+                }
+            }
+        }
     };
     if !all_warmup {
         prometheus::observe_inference_duration(

@@ -83,6 +83,12 @@ server:
   decoupled_idle_timeout_secs: 300.0  # Idle timeout (s) for a DecoupledInfer stream — no
                                # chunk within this window → server closes + cancels the worker.
                                # 0 = disabled (stream lives until model close / client cancel)
+  stream_first_chunk_timeout_secs: 0.0  # Time-to-first-chunk bound (s) for every streaming
+                               # transport (SSE, WebSocket, gRPC stream/decoupled/bidi, custom
+                               # routes, ensemble steps). Applies only until the first chunk:
+                               # a stream that yields its first chunk in time is unaffected
+                               # afterwards (the normal deadline/idle bounds take over).
+                               # 0 = disabled (default).
   # Overload protection
   max_inflight: 4096          # Global in-flight inference cap. Inference beyond this concurrent
                                # count is rejected 503 / gRPC Unavailable + Retry-After. Health/admin

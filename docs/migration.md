@@ -38,6 +38,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M25 | 0.9.0 | Rust worker authoring API aligned with Python: `stream`→`stream_predict`, `bidi`→`bidi_stream`/`BidiStreamHandler`, `DecoupledSender`→`ResponseSender`, `ActiveSequence`→`CBSequence`, `RouteSpec`→`RouteDef`, `WorkerResponse.data`→`content`, `Headers::get_all`→`getlist`, `register`/`report`/`report_accelerator`→`*_metric(s)`, `map_error` removed (`on_error` returns `Option<WorkerResponse>`), `ctx.config` is the parsed YAML, and modules move to Python-shaped paths; no protobuf/HTTP/gRPC schema change, but Rust 404/503/501 wire error types change |
 | M26 | 0.9.1 | Rust worker authoring API: `decode_request`/`predict` return `Result<StageOutcome<T>, BackendError>` (`Ok(x)` → `Ok(x.into())`); an `Early(WorkerResponse)` skips the remaining stages/hooks; `after_encode_response` takes `&mut RequestContext` and runs before ctx header merge; no protobuf/HTTP/gRPC schema change |
 | M27 | 0.9.3 | Prometheus metric prefix unified on `liteserver_` (see M27 below) |
+| M28 | 0.9.3 | Worker protocol v3 adds the unary cancel control frame; custom workers must advertise v3 to receive it (see M28 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -1101,3 +1102,29 @@ these series, and model authors that declare custom metrics.
 
 **Wire impact:** none — no HTTP, gRPC, or protobuf change; only the Prometheus
 series names change.
+
+## M28 — Worker protocol v3: cooperative unary cancellation (0.9.3)
+
+Worker protocol v3 keeps the v2 handshake schema and adds one additive control
+frame: `Request.cancel` (`CancelRequest`, field 23). When a unary or batch
+waiter is already gone (client disconnect, deadline, or dispatch timeout), the
+core sends the in-flight item uid(s) with a reason. The worker marks them and
+stops at the next pipeline stage boundary; it never replies to the frame and
+never exits.
+
+The core only emits cancel frames to workers whose handshake advertises
+`protocol_version >= 3` (the bundled Python worker does). A v2 worker keeps
+working unchanged — it simply never receives the frame, so the request runs to
+completion. A custom worker that wants the cancellation savings must advertise
+v3 and understand the frame; nothing else in the v2 schema changed.
+
+Model-visible behavior is unchanged: a synchronous model call is never
+interrupted mid-call, on_error does not run for a cancelled request, and the
+cancelled uid's reply is discarded by the core either way.
+
+**Who is affected:** authors of custom workers that hard-code
+`protocol_version: 2`; they stay compatible but forgo cancellation until they
+move to v3.
+
+**Wire impact:** additive protobuf field and an additive worker-protocol
+version; no HTTP or gRPC surface change.

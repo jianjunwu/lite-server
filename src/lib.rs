@@ -206,6 +206,8 @@ pub fn run_server(
             worker_kill_timeout,
             respawn_max_retries,
             hook_http_timeout,
+            // Resilience knobs without CLI flags (config.yaml/model_defaults).
+            ..Default::default()
         },
     };
     // One resolver owns precedence and validation; a bad float tunable fails

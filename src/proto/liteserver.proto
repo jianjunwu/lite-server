@@ -69,12 +69,22 @@ message Request {
     // the monitor observes the natural process exit instead. A hung worker
     // that never reads this message is SIGKILLed after the timeout.
     StopRequest stop = 22;
+    // Cancel an in-flight unary/batch item by Request.uid. The worker marks the
+    // uid and stops cooperatively at the next stage boundary; it never replies
+    // to this frame and never terminates the process. Additive in protocol v3.
+    CancelRequest cancel = 23;
     StreamRequest stream = 30;
   }
 }
 
 // Graceful-stop control message. See Request.stop for the contract.
 message StopRequest {}
+
+// Cooperative cancellation of one in-flight unary/batch item. Sent by the core
+// only to workers advertising protocol v3; the worker never replies.
+message CancelRequest {
+  optional string reason = 1;
+}
 
 message SingleRequest {
   bytes data = 1;

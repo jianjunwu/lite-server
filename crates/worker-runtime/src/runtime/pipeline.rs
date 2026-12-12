@@ -743,6 +743,12 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         let mut inputs: Vec<B::Input> = Vec::with_capacity(requests.len());
 
         for (index, (mut request, ctx)) in requests.into_iter().zip(ctxs.iter_mut()).enumerate() {
+            // A cancel that landed before this item's preprocessing starts
+            // answers 504 for the item without running any user code.
+            if ctx.cancellation.is_cancelled() {
+                results[index] = Some(Err(BackendError::cancelled()));
+                continue;
+            }
             // Python `_handle_batch` parity: each item's decode runs through
             // `preprocess`, which tags the decode stage first.
             ctx.stage = Some(PipelineStage::DecodeRequest);
@@ -796,8 +802,14 @@ impl<'a, B: Backend> Pipeline<'a, B> {
                     match rejected {
                         Some(result) => results[index] = Some(result),
                         None => {
-                            indices.push(index);
-                            inputs.push(input);
+                            // A cancel during preprocessing discards the
+                            // decoded input instead of entering predict.
+                            if ctx.cancellation.is_cancelled() {
+                                results[index] = Some(Err(BackendError::cancelled()));
+                            } else {
+                                indices.push(index);
+                                inputs.push(input);
+                            }
                         }
                     }
                 }
@@ -808,6 +820,20 @@ impl<'a, B: Backend> Pipeline<'a, B> {
             }
         }
 
+        // Drop items cancelled before the predict stage; their siblings still
+        // run. A cancel after this point cannot interrupt the single backend
+        // batch call, so the item is answered 504 once predict returns.
+        let mut kept_indices = Vec::with_capacity(indices.len());
+        let mut kept_inputs = Vec::with_capacity(inputs.len());
+        for (index, input) in indices.into_iter().zip(inputs) {
+            if ctxs[index].cancellation.is_cancelled() {
+                results[index] = Some(Err(BackendError::cancelled()));
+            } else {
+                kept_indices.push(index);
+                kept_inputs.push(input);
+            }
+        }
+        let (indices, inputs) = (kept_indices, kept_inputs);
         if inputs.is_empty() {
             return finish_batch(results);
         }
@@ -854,7 +880,13 @@ impl<'a, B: Backend> Pipeline<'a, B> {
         }
 
         for (index, output) in outputs {
-            results[index] = Some(self.process_batch_item(output, &mut ctxs[index]).await);
+            // A cancel that landed during predict discards this item's
+            // computed output before postprocessing.
+            results[index] = Some(if ctxs[index].cancellation.is_cancelled() {
+                Err(BackendError::cancelled())
+            } else {
+                self.process_batch_item(output, &mut ctxs[index]).await
+            });
         }
 
         finish_batch(results)

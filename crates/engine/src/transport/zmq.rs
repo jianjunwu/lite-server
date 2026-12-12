@@ -2,10 +2,11 @@ use crate::error::AppError;
 use liteserver_proto::liteserver as pb;
 use prost::Message;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Backstop response timeout applied by [`WorkerZmqClient::send`] when the
 /// caller has no timeout of its own (e.g. request_timeout disabled). Must be
@@ -68,6 +69,10 @@ enum ZmqCommand {
         response_tx: oneshot::Sender<pb::Response>,
         chunk_tx: mpsc::Sender<pb::StreamResponse>,
     },
+    /// Cooperative cancel of one unary/batch item by uid. Fire-and-forget:
+    /// a v3 worker marks the uid and stops at the next stage boundary; it
+    /// never replies and never exits. No pending response slot is registered.
+    Cancel { uid: String, reason: &'static str },
     /// Fail every in-flight request: the worker process is gone (crash or
     /// supervisor kill). Pending unary slots get an error response, stream
     /// routes get a terminal Error frame. The transport itself stays up —
@@ -119,6 +124,9 @@ pub struct WorkerZmqClient {
     /// the child receives the OS-assigned address — no derived port, no
     /// reserve-and-close race.
     bound_endpoint: tokio::sync::watch::Receiver<Option<Result<String, String>>>,
+    /// Set once the worker handshake advertises protocol v3+. Only then does
+    /// the transport emit cancel frames (an older worker cannot parse them).
+    supports_cancel: AtomicBool,
 }
 
 /// See WorkerZmqClient::actor_exit.
@@ -529,7 +537,20 @@ impl WorkerZmqClient {
             stream_channel_size,
             actor_exit,
             bound_endpoint: bound_rx,
+            supports_cancel: AtomicBool::new(false),
         }
+    }
+
+    /// Record whether the worker handles the unary cancel frame. Set from the
+    /// handshake protocol version; default false keeps older workers silent.
+    pub fn set_supports_cancel(&self, enabled: bool) {
+        self.supports_cancel.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether the worker advertised protocol v3+ (the cancel capability).
+    #[must_use]
+    pub fn supports_unary_cancel(&self) -> bool {
+        self.supports_cancel.load(Ordering::Relaxed)
     }
 
     /// The concrete endpoint the actor bound, with ZMQ wildcards
@@ -594,6 +615,14 @@ impl WorkerZmqClient {
         if let Some(e) = self.fatal_err() {
             return Err(e);
         }
+        // The pending slot is reaped on timeout, so without a cancel frame the
+        // worker keeps computing for a waiter that is already gone. Clone the
+        // uids only for v3 peers; the default path stays allocation-free.
+        let cancel_uids = if self.supports_unary_cancel() {
+            cancel_uids(&request)
+        } else {
+            Vec::new()
+        };
         let (response_tx, response_rx) = oneshot::channel();
         let cmd = ZmqCommand::Unary {
             request,
@@ -604,8 +633,38 @@ impl WorkerZmqClient {
 
         tokio::time::timeout(timeout, response_rx)
             .await
-            .map_err(|_| AppError::InferenceTimeout("ZMQ response timeout".to_string()))?
+            .map_err(|_| {
+                for uid in &cancel_uids {
+                    self.cancel(uid, "timeout");
+                }
+                AppError::InferenceTimeout("ZMQ response timeout".to_string())
+            })?
             .map_err(|_| AppError::Transport("ZMQ response channel closed".to_string()))
+    }
+
+    /// Ask a v3+ worker to stop a unary/batch item cooperatively.
+    ///
+    /// Best-effort fire-and-forget: unknown uids are accepted, a full/closed
+    /// command channel only logs at debug (the pending slot's own timeout
+    /// remains the backstop), and non-v3 peers never see the frame.
+    pub fn cancel(&self, uid: &str, reason: &'static str) {
+        if !self.supports_unary_cancel() || uid.is_empty() {
+            return;
+        }
+        match self.cmd_tx.try_send(ZmqCommand::Cancel {
+            uid: uid.to_string(),
+            reason,
+        }) {
+            Ok(()) => self.wake_actor(),
+            Err(e) => debug!(
+                uid,
+                "ZMQ cancel dropped ({}); cancellation is best-effort",
+                match e {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => "command channel full",
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "command channel closed",
+                }
+            ),
+        }
     }
 
     /// # Cancel Safety
@@ -825,6 +884,10 @@ impl crate::transport::WorkerTransport for WorkerZmqClient {
     fn graceful_cancel_all(&self, reason: &str, grace_ms: u32) {
         WorkerZmqClient::graceful_cancel_all(self, reason, grace_ms);
     }
+
+    fn cancel(&self, uid: &str, reason: &'static str) {
+        WorkerZmqClient::cancel(self, uid, reason);
+    }
 }
 
 impl Drop for WorkerZmqClient {
@@ -943,6 +1006,18 @@ fn drain_commands(
                     }
                 }
             }
+            Ok(ZmqCommand::Cancel { uid, reason }) => {
+                let request = pb::Request {
+                    uid: uid.clone(),
+                    meta: None,
+                    payload: Some(pb::request::Payload::Cancel(pb::CancelRequest {
+                        reason: Some(reason.to_string()),
+                    })),
+                };
+                if let Err(e) = socket.send(request.encode_to_vec(), 0) {
+                    debug!("ZMQ cancel send failed for {}: {}", uid, e);
+                }
+            }
             Ok(ZmqCommand::Shutdown) => {
                 // Same teardown as a closed command channel (the
                 // caller — WorkerZmqClient::shutdown — waits on actor_exit).
@@ -1019,6 +1094,21 @@ fn release_stream_routes(
         crate::task_scope::spawn_observed("stream-release-delivery", async move {
             let _ = tokio::time::timeout(OVERFLOW_DELIVERY_TIMEOUT, tx.send(term)).await;
         });
+    }
+}
+
+/// The in-flight item uids a unary/batch frame carries: the request uid for a
+/// single or custom-route call, each item uid for a batch, and none for the
+/// control/stream payloads (their cancellation paths are separate).
+fn cancel_uids(request: &pb::Request) -> Vec<String> {
+    match request.payload {
+        Some(pb::request::Payload::Single(_)) | Some(pb::request::Payload::RouteCall(_)) => {
+            vec![request.uid.clone()]
+        }
+        Some(pb::request::Payload::Batch(ref batch)) => {
+            batch.items.iter().map(|item| item.uid.clone()).collect()
+        }
+        _ => Vec::new(),
     }
 }
 

@@ -36,11 +36,13 @@ use super::Outbound;
 
 mod batch;
 mod bidi;
+mod cancel;
 mod lifecycle;
 mod pending;
 mod stream;
 mod unary;
 
+pub(crate) use cancel::InflightRegistration;
 pub(crate) use pending::{FlushPending, PendingCommands, PENDING_OVERFLOW_MESSAGE};
 
 /// One open stream, keyed by the core's stream id.
@@ -127,6 +129,9 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) config: worker_sdk::context::WorkerConfig,
     /// Open stream state; a cancel/close frame finds the session here.
     pub(crate) streams: Mutex<HashMap<String, ActiveStream>>,
+    /// In-flight unary/batch requests keyed by request uid; a `Cancel` frame
+    /// flips the token and the running pipeline races against it.
+    pub(crate) inflight: Mutex<HashMap<String, Cancellation>>,
     /// Chunk/close frames that beat their open frame. The socket loop spawns
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.
@@ -210,6 +215,13 @@ impl<B: Backend> RuntimeState<B> {
             }
             Some(pb::request::Payload::CbRemove(remove)) => {
                 self.handle_cb_remove(&remove.uid).await;
+                Outcome::Consumed
+            }
+            // Cooperative unary/batch cancellation: mark the uid and never
+            // reply (the core already dropped the waiter). An unknown uid is
+            // a no-op — the request may have finished moments ago.
+            Some(pb::request::Payload::Cancel(_)) => {
+                self.cancel_inflight(&uid);
                 Outcome::Consumed
             }
             Some(pb::request::Payload::CbAdd(_)) => Outcome::Reply(error_response(

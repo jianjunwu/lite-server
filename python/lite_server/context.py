@@ -18,8 +18,9 @@ import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
+from lite_server.exceptions import RequestCancelled
 from lite_server.response import Response
 
 
@@ -144,6 +145,9 @@ class RequestContext:
     stream_stats: dict[str, int] | None = None  # {chunks, bytes} for a uni-stream run; set by _consume_stream, read at on_stream_close
     error_overridden: bool = False  # on_error returned a custom Response → stream fallback close reason "error" (not "done")
     background: Any = None  # Response.background selected by finalize; run after the response is sent
+    # Cooperative cancellation probe bound by the worker dispatch path. None
+    # means the request is not cancellable (health probes, standalone runs).
+    _cancel_check: Callable[[], bool] | None = field(default=None, repr=False)
 
     def respond(
         self,
@@ -195,6 +199,24 @@ class RequestContext:
         Replaces hand-rolled ``start_ns`` bookkeeping in timing/audit hooks.
         """
         return (time.time_ns() - self.meta.timestamp_ns) / 1_000_000.0
+
+    def cancelled(self) -> bool:
+        """Whether the core has asked this request to stop cooperatively.
+
+        Always False when no cancellation probe is bound. A synchronous model
+        call already running is never interrupted; the flag is observed at the
+        next pipeline stage boundary.
+        """
+        return self._cancel_check is not None and self._cancel_check()
+
+    def raise_if_cancelled(self) -> None:
+        """Raise :class:`RequestCancelled` when the request was cancelled.
+
+        Called at stage boundaries by the pipeline; on_error is not invoked
+        for cancellation.
+        """
+        if self.cancelled():
+            raise RequestCancelled()
 
 
 class CBSequence:

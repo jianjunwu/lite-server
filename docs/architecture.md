@@ -414,6 +414,8 @@ can reintroduce it additively.
 
 Workers communicate with the Rust core using ZeroMQ PAIR sockets with protobuf serialization. On Unix, the transport uses `ipc://` (Unix domain sockets); on Windows, it falls back to `tcp://127.0.0.1:<port>`.
 
+The handshake line advertises the worker protocol version. Protocol v3 adds an additive unary `Cancel` control frame (`Request.cancel`, field 23): when a unary or batch waiter is gone (client disconnect, deadline, or dispatch timeout), the core sends the frame with the in-flight item uid(s) and a reason. It is fire-and-forget — the worker never replies and never exits; it marks the uid and stops at the next stage boundary, and the core discards whatever reply arrives. Cancel frames are gated on the handshake: only workers advertising `protocol_version >= 3` receive them, so v2 workers keep working unchanged.
+
 Custom `@route` handlers run inside the model worker and share this channel: an unmatched `/v2/models/<model>/<tail>` HTTP path falls through to a fallback handler, is enqueued to the model's InferenceQueue, and is dispatched to the worker like an inference request. From a route handler, `ctx.server` reaches back into the Rust core over loopback HTTP (`server_proxy.py`) for registry queries or cross-model inference.
 
 ## Data Path

@@ -285,6 +285,11 @@ impl GrpcService {
         } else {
             None
         };
+        // Time-to-first-chunk budget (None = disabled). Armed at the stream
+        // open and dropped once the first frame arrives.
+        let stream_first_chunk_timeout = crate::deadline::idle_budget(
+            self.app_state.config.server.stream_first_chunk_timeout_secs,
+        );
         // Panic handling — the forward task is a DETACHED spawn; without
         // catch_forward_panic a body panic becomes a clean client EOF, loses
         // the Panic terminal metric, and never cancels the worker stream.
@@ -306,6 +311,7 @@ impl GrpcService {
             let open_time = std::time::Instant::now();
             let mut first_chunk = true;
             let mut last_chunk_time = open_time;
+            let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
             // Record the overall duration once at close; mid-stream worker
             // errors are recorded by their status family.
             let mut stream_family = "2xx";
@@ -325,10 +331,20 @@ impl GrpcService {
             let mut route_code = "OK";
 
             loop {
-                let chunk = match streaming::recv_chunk(&mut chunk_rx, stream_deadline, stream_idle)
-                    .await
+                let chunk = match streaming::recv_chunk(
+                    &mut chunk_rx,
+                    stream_deadline,
+                    stream_idle,
+                    first_chunk_deadline,
+                )
+                .await
                 {
-                    Ok(Some(c)) => c,
+                    Ok(Some(c)) => {
+                        // The first frame arrived; the first-chunk bound no
+                        // longer applies.
+                        first_chunk_deadline = None;
+                        c
+                    }
                     Ok(None) => {
                         // The actor dropped the route (worker died
                         // mid-stream) — terminal: end with an Err(Status)
@@ -365,6 +381,10 @@ impl GrpcService {
                             streaming::RecvElapsed::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
                                 Status::deadline_exceeded("stream closed: idle timeout")
+                            }
+                            streaming::RecvElapsed::FirstChunk => {
+                                reason = crate::metrics::prometheus::StreamCloseReason::FirstChunk;
+                                Status::deadline_exceeded("stream closed: first chunk timed out")
                             }
                         };
                         // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.

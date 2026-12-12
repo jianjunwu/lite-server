@@ -5,6 +5,7 @@ pub mod naming;
 pub mod observability;
 pub mod prometheus;
 pub mod request_stats;
+mod stream_close;
 
 #[cfg(test)]
 mod tests {

@@ -139,6 +139,7 @@ fn cb_step_harness(rows: Arc<Mutex<Vec<StepRow>>>) -> Arc<RuntimeState<CbStepBac
             ..Default::default()
         },
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
@@ -422,6 +423,7 @@ fn cb_panic_step_harness() -> Arc<RuntimeState<CbPanicStepBackend>> {
             ..Default::default()
         },
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),

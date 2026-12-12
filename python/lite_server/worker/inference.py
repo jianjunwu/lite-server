@@ -37,6 +37,7 @@ from lite_server.pipeline import (
     Pipeline,
     extract_response_meta,
 )
+from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (  # noqa: F401 — re-export; the
 # historical ``lite_server.worker.inference.X`` path keeps working.
     _build_single_response,
@@ -453,6 +454,12 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                 await socket.send(_make_error_response("", f"Protobuf parse: {e}").SerializeToString())
                 continue
 
+            if request.HasField("cancel"):
+                # Mark the in-flight uid; the pipeline stops at its next stage
+                # boundary. Unknown uids are late frames and a no-op.
+                CANCEL_REGISTRY.cancel(request.uid)
+                continue
+
             if request.HasField("stop"):
                 # Graceful stop (server unload / shutdown): break the recv
                 # loop — the cleanup below (cancel pending tasks, close bidi
@@ -653,7 +660,7 @@ def worker_main():
     except Exception as e:
         log.error(f"Failed to load model: {e}")
         print(json.dumps({
-            "protocol_version": 2,
+            "protocol_version": 3,
             "backend_kind": "python",
             "status": "error",
             "worker_id": args.worker_id,
@@ -695,7 +702,7 @@ def worker_main():
         "openai": openai_capabilities(lit_api),
     }
     ready_payload = json.dumps({
-        "protocol_version": 2,
+        "protocol_version": 3,
         "backend_kind": "python",
         "status": "ready",
         "worker_id": args.worker_id,

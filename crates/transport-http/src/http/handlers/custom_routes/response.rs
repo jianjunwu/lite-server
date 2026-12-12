@@ -58,6 +58,7 @@ pub(super) fn build_route_stream_http_response(
     chunk_rx: mpsc::Receiver<pb::StreamResponse>,
     deadline: Option<Instant>,
     idle: Option<Duration>,
+    first_chunk_deadline: Option<Instant>,
     callback_runner: std::sync::Arc<crate::callback::CallbackRunner>,
     req_ctx: crate::callback::InferenceContext,
     open_time: Instant,
@@ -114,6 +115,7 @@ pub(super) fn build_route_stream_http_response(
         let _inflight_guard = inflight_guard;
         let mut guard = guard;
         let mut rx = chunk_rx;
+        let mut first_chunk_deadline = first_chunk_deadline;
         loop {
             // The overall deadline / chunk-idle bound this recv. A reclaim is
             // NOT a channel close: the worker may still be generating, so it
@@ -130,7 +132,7 @@ pub(super) fn build_route_stream_http_response(
                 _ = out_tx.closed() => {
                     break;
                 }
-                received = crate::streaming::recv_chunk(&mut rx, deadline, idle) => {
+                received = crate::streaming::recv_chunk(&mut rx, deadline, idle, first_chunk_deadline) => {
                     match received {
                         Ok(Some(f)) => (Some(f), false),
                         Ok(None) => (None, false), // worker closed the stream
@@ -141,6 +143,11 @@ pub(super) fn build_route_stream_http_response(
                     }
                 }
             };
+
+            // The first frame arrived; the first-chunk bound no longer applies.
+            if frame.is_some() {
+                first_chunk_deadline = None;
+            }
 
             // Bytes to deliver (if any) and whether the stream ends after them.
             let (out, terminal) = match frame.map(|f| f.payload) {

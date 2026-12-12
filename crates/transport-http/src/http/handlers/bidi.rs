@@ -82,17 +82,17 @@ impl BidiSource {
         &mut self,
         deadline: Option<std::time::Instant>,
         idle: Option<std::time::Duration>,
+        first_chunk_deadline: Option<std::time::Instant>,
     ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
         match self {
-            Self::Direct(session) => session.recv(deadline, idle).await,
-            Self::Ensemble(rx) => {
-                streaming::recv_chunk(rx, deadline, idle)
-                    .await
-                    .map_err(|elapsed| match elapsed {
-                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
-                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
-                    })
-            }
+            Self::Direct(session) => session.recv(deadline, idle, first_chunk_deadline).await,
+            Self::Ensemble(rx) => streaming::recv_chunk(rx, deadline, idle, first_chunk_deadline)
+                .await
+                .map_err(|elapsed| match elapsed {
+                    streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
+                    streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                    streaming::RecvElapsed::FirstChunk => StreamRecvElapsed::FirstChunk,
+                }),
         }
     }
 }
@@ -693,6 +693,10 @@ async fn h2_bidi_entry_impl(
         ensemble_step_deadline,
     );
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
 
     // Spawn forwarder: incoming → worker, worker → outgoing → response body.
     let (tx, rx) = mpsc::channel::<Bytes>(64);
@@ -813,6 +817,8 @@ async fn h2_bidi_entry_impl(
                     let open_time = std::time::Instant::now();
                     let mut first_chunk = true;
                     let mut last_chunk_time = open_time;
+                    let mut first_chunk_deadline =
+                        stream_first_chunk_timeout.map(|d| open_time + d);
                     // The send side carries the SAME bound the recv side
                     // uses — min(overall client deadline, chunk-idle) — so a
                     // stalled reader trips the request's own deadline instead of
@@ -835,8 +841,16 @@ async fn h2_bidi_entry_impl(
                     let mut output_tokens: Option<u64> = None;
 
                     loop {
-                        let chunk = match source.recv(stream_deadline, stream_idle).await {
-                            Ok(Some(c)) => c,
+                        let chunk = match source
+                            .recv(stream_deadline, stream_idle, first_chunk_deadline)
+                            .await
+                        {
+                            Ok(Some(c)) => {
+                                // The first frame arrived; the first-chunk
+                                // bound no longer applies.
+                                first_chunk_deadline = None;
+                                c
+                            }
                             Ok(None) => {
                                 // The worker died mid-stream — terminal: an
                                 // LPM error frame + close (mirror the worker
@@ -876,6 +890,10 @@ async fn h2_bidi_entry_impl(
                                     StreamRecvElapsed::Idle => {
                                         reason = prometheus::StreamCloseReason::Idle;
                                         "stream closed: idle timeout"
+                                    }
+                                    StreamRecvElapsed::FirstChunk => {
+                                        reason = prometheus::StreamCloseReason::FirstChunk;
+                                        "stream closed: first chunk timed out"
                                     }
                                 };
                                 let frame = h2_error_frame(&stream_id_out, msg, "");
@@ -1176,6 +1194,9 @@ fn bidi_initial_data_is_json(headers: &HeaderMap) -> bool {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     include!("bidi_extra_tests.rs");
     include!("bidi_security_tests.rs");
@@ -1183,13 +1204,12 @@ mod tests {
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
-    use crate::inference_queue::InferenceQueue;
     use crate::registry::types::{ModelType, WorkerInfo, WorkerStatus};
-    use crate::registry::ModelRegistry;
-    use crate::worker::WorkerManager;
     use axum::body::Body;
     use prost::Message;
     use std::sync::Arc;
+
+    use super::test_support::{make_state, make_state_with_config};
 
     fn ipc_endpoint(tag: &str) -> String {
         #[cfg(unix)]
@@ -1215,35 +1235,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("condition never met within ~1.5s: {}", label);
-    }
-
-    fn make_state(cb: Arc<CallbackRunner>) -> Arc<AppState> {
-        make_state_with_config(cb, crate::config::Config::default())
-    }
-
-    fn make_state_with_config(
-        cb: Arc<CallbackRunner>,
-        config: crate::config::Config,
-    ) -> Arc<AppState> {
-        let registry = Arc::new(ModelRegistry::new());
-        let queue = Arc::new(InferenceQueue::new());
-        let wm = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::path::PathBuf::new(),
-            queue.clone(),
-            "warn".to_string(),
-            cb.clone(),
-        ));
-        Arc::new(AppState::new(
-            registry,
-            wm,
-            queue,
-            config,
-            std::path::PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
     }
 
     async fn ready_state(model: &str, endpoint: String) -> Arc<AppState> {

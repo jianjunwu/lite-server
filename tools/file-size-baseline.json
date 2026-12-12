@@ -2,12 +2,12 @@
   "files": {
     "crates/engine/src/config.rs": {
       "expires": "0.10.0",
-      "lines": 1375,
+      "lines": 1076,
       "owner": "H11"
     },
     "crates/engine/src/ensemble/exec.rs": {
       "expires": "0.10.0",
-      "lines": 2427,
+      "lines": 2325,
       "owner": "H8"
     },
     "crates/engine/src/ensemble/tests.rs": {
@@ -17,22 +17,22 @@
     },
     "crates/engine/src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 3552,
+      "lines": 3526,
       "owner": "H14"
     },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
-      "lines": 3341,
+      "lines": 3305,
       "owner": "E7"
     },
     "crates/engine/src/worker/lifecycle.rs": {
       "expires": "0.10.0",
-      "lines": 4096,
+      "lines": 4095,
       "owner": "W10"
     },
     "crates/engine/src/worker/process.rs": {
       "expires": "0.10.0",
-      "lines": 2870,
+      "lines": 2841,
       "owner": "W10"
     },
     "crates/transport-grpc/src/grpc/admin.rs": {
@@ -52,7 +52,7 @@
     },
     "crates/transport-http/src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1705,
+      "lines": 1692,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/config.rs": {
@@ -72,7 +72,7 @@
     },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4872,
+      "lines": 4835,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/tests.rs": {

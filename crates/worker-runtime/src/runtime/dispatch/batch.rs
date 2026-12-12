@@ -26,6 +26,9 @@ impl<B: Backend> RuntimeState<B> {
 
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
+        // Keep every item's in-flight registration alive until the whole
+        // batch response is assembled; the guards deregister on drop.
+        let mut _registrations = Vec::with_capacity(batch.items.len());
         for (index, item) in batch.items.iter().enumerate() {
             // An item carrying its own wire meta (sequence identity/lifecycle
             // markers) builds its ctx from that meta; items without one inherit
@@ -44,6 +47,15 @@ impl<B: Backend> RuntimeState<B> {
             // `_handle_batch` parity).
             let mut ctx = self.request_context(meta.clone());
             ctx.mode = RequestMode::Batch;
+            let cancellation = self.register_inflight(&item.uid);
+            _registrations.push(InflightRegistration::new(self, &item.uid));
+            ctx.cancellation = cancellation.clone();
+            // A cancel can land while earlier items are still preprocessing;
+            // answer this item 504 without disturbing its siblings.
+            if cancellation.is_cancelled() {
+                item_results[index] = Some(Err(BackendError::cancelled()));
+                continue;
+            }
             match inbound_payload(item.data.clone(), &meta.headers) {
                 Ok(payload) => {
                     valid_indices.push(index);
@@ -67,6 +79,14 @@ impl<B: Backend> RuntimeState<B> {
         // ride its error frame).
         let mut err_headers_map: HashMap<usize, BTreeMap<String, String>> = HashMap::new();
         for ((index, result), ctx) in valid_indices.into_iter().zip(results).zip(ctxs.iter()) {
+            // A cancel that landed during (or just after) predict cannot stop
+            // the single backend batch call, but its item no longer ships a
+            // result: answer 504 for that uid only.
+            let result = if ctx.cancellation.is_cancelled() {
+                Err(BackendError::cancelled())
+            } else {
+                result
+            };
             if result.is_err() && !ctx.response_headers.is_empty() {
                 err_headers_map.insert(index, ctx.response_headers.clone());
             }

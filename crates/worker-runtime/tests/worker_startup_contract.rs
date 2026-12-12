@@ -95,7 +95,7 @@ fn setup_failure_emits_structured_error_handshake() {
     let line = first_line(stdout, Duration::from_secs(15));
     let handshake: serde_json::Value =
         serde_json::from_str(line.trim()).expect("error handshake is one JSON line");
-    assert_eq!(handshake["protocol_version"], 2);
+    assert_eq!(handshake["protocol_version"], 3);
     assert_eq!(handshake["backend_kind"], "rust");
     assert_eq!(handshake["status"], "error");
     assert_eq!(handshake["worker_id"], 0);
@@ -200,7 +200,7 @@ fn assert_config_launch_fails(config_path: &Path, expect_in_message: &str) {
     let line = first_line(stdout, Duration::from_secs(15));
     let handshake: serde_json::Value =
         serde_json::from_str(line.trim()).expect("error handshake is one JSON line");
-    assert_eq!(handshake["protocol_version"], 2);
+    assert_eq!(handshake["protocol_version"], 3);
     assert_eq!(handshake["status"], "error");
     let message = handshake["message"]
         .as_str()

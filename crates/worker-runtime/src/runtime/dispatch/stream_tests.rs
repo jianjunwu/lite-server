@@ -453,6 +453,7 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
         opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(None),

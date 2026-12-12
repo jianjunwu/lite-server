@@ -9,6 +9,9 @@ mod endpoint;
 mod lifecycle;
 pub mod log_buffer;
 mod process;
+#[cfg(test)]
+mod process_crash_tests;
+mod restart;
 mod routing;
 pub mod stream_port;
 mod win_job;
@@ -66,7 +69,7 @@ pub struct WorkerManager {
     // successful respawn — only a crash-free `crash_restart_reset_secs`
     // window resets it, so a flapping worker keeps backing off.
     crash_restart_state:
-        std::sync::Mutex<HashMap<(String, String, u32), process::CrashRestartState>>,
+        std::sync::Mutex<HashMap<(String, String, u32), restart::CrashRestartState>>,
     // Process-wide sliding one-minute crash-restart budget. Bounds a
     // fleet-wide crash loop (fork bomb) independently of per-slot backoff.
     crash_restart_window: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,

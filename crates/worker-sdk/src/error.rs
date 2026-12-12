@@ -130,6 +130,18 @@ impl BackendError {
         )
     }
 
+    /// The caller cancelled the in-flight request; maps to `504` with wire
+    /// type `server_error` and code `cancelled`. Not retryable: the caller
+    /// already abandoned the request.
+    pub fn cancelled() -> Self {
+        Self::new(
+            ErrorKind::DeadlineExceeded,
+            Some(504),
+            Some("cancelled".into()),
+            "request cancelled",
+        )
+    }
+
     /// Model-defined error with an explicit status. The wire type defaults to
     /// `model_error`; code, param, and headers come from the builders.
     pub fn model_error(status_code: u16, detail: impl Into<String>) -> Self {

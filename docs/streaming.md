@@ -39,6 +39,15 @@ unary requests and pre-dispatch waits). The chunk-IDLE reclaim
 recovered instead of hanging unbounded. To bound memory for long streams,
 tune `decoupled_idle_timeout_secs` and `max_concurrent_streams`.
 
+**First-chunk bound:** `server.stream_first_chunk_timeout_secs` (default 0 =
+disabled) bounds the time to the FIRST chunk across every streaming transport.
+Before the first chunk arrives each receive is capped by
+`min(overall deadline, stream open + this budget, chunk-idle)`; once a chunk
+has been produced the first-chunk bound no longer applies, so a slow
+continuation is governed only by the overall deadline and the idle budget. A
+timeout closes the stream with a terminal error frame and cancels the worker
+(reason `first_chunk_timeout`).
+
 `features.decoupled` defaults to `true`; setting it to `false` unmounts both
 decoupled routes at the router (404).
 

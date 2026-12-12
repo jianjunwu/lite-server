@@ -24,7 +24,7 @@ use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
 use worker_protocol::{
     BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
-    WORKER_PROTOCOL_VERSION_V2,
+    WORKER_PROTOCOL_VERSION_V3,
 };
 
 use crate::pb::liteserver as pb;
@@ -193,6 +193,7 @@ impl<B: Backend> WorkerBuilder<B> {
             metrics: metrics.clone(),
             config: config.clone(),
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+            inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
             opening: std::sync::Mutex::new(std::collections::HashMap::new()),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
@@ -295,7 +296,7 @@ fn build_handshake<B: Backend>(
         capabilities.openai = openai.chat_capabilities();
     }
     WorkerHandshakeV2 {
-        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        protocol_version: WORKER_PROTOCOL_VERSION_V3,
         backend_kind: BackendKind::Rust,
         status: "ready".to_string(),
         worker_id,
@@ -309,13 +310,13 @@ fn build_handshake<B: Backend>(
 
 /// Failure handshake emitted on stdout when backend setup fails.
 ///
-/// Mirrors the Python worker's error line: a v2 handshake with an `error`
+/// Mirrors the Python worker's error line: a v3 handshake with an `error`
 /// status and an actionable message, so the core reports the setup cause
 /// instead of an opaque crash. Capabilities/metadata are empty — the worker is
 /// not serving.
 fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
     WorkerHandshakeV2 {
-        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        protocol_version: WORKER_PROTOCOL_VERSION_V3,
         backend_kind: BackendKind::Rust,
         status: "error".to_string(),
         worker_id,
@@ -699,6 +700,16 @@ mod tests {
             WorkerResponse::json(&serde_json::json!({}))
                 .map_err(|error| BackendError::internal(error.to_string()))
         }
+    }
+
+    #[test]
+    fn handshake_advertises_protocol_v3() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&UnaryOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+
+        let error = build_error_handshake(0, "setup failed");
+        assert_eq!(error.protocol_version, WORKER_PROTOCOL_VERSION_V3);
     }
 
     #[test]
