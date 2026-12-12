@@ -468,8 +468,9 @@ lazy_static! {
     /// (tcp|tls|uds). Connection-level observability was missing entirely —
     /// request-level metrics cannot see idle keep-alive connections, TLS
     /// handshakes, or slowloris holds. Incremented at accept, decremented
-    /// when the connection task ends (the reaper makes the decrement
-    /// observable on idle close).
+    /// when the connection IO is dropped (at the connection task's end for a
+    /// plain request, at session close for an upgraded WebSocket; the idle
+    /// reaper makes the decrement observable on idle close).
     ///
     /// Blind spot: the tls series counts only POST-handshake connections
     /// (CountedTlsStream is constructed after the handshake completes), so a

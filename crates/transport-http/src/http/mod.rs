@@ -1,4 +1,5 @@
 pub mod api_error;
+mod conn_count;
 pub mod context;
 pub mod cors;
 pub(crate) mod decompress;
@@ -769,7 +770,7 @@ pub async fn start_http_server(
         #[cfg(unix)]
         HttpListener::Uds { listener, path } => {
             info!("Starting HTTP server on unix:{}", path);
-            serve_unix(listener, app, config.server.clone(), shutdown_rx).await?;
+            serve_unix(listener, app, config.server.clone(), shutdown_rx, None).await?;
         }
         HttpListener::Tcp(listener) => {
             let addr = listener.local_addr().map_err(AppError::Io)?;
@@ -826,7 +827,15 @@ pub async fn start_http_server(
                 // available to extractors/middleware — peer_ip_fallback uses it to
                 // populate client_ip for direct connections. serve_tcp preserves it
                 // via Connected<SocketAddr> (axum serve.rs parity).
-                serve_tcp(listener, app, config.server.clone(), shutdown_rx, None).await?;
+                serve_tcp(
+                    listener,
+                    app,
+                    config.server.clone(),
+                    shutdown_rx,
+                    None,
+                    None,
+                )
+                .await?;
             }
         }
     }
@@ -840,12 +849,17 @@ async fn serve_unix(
     app: Router,
     server_config: crate::config::ServerConfig,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    // Test/observability seam: a UDS connection counter. It does not back a
+    // cap (UDS has none) but exposes the IO-owned gauge lifetime to tests.
+    open_connections_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(), AppError> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
     use hyper_util::service::TowerToHyperService;
 
     let listener = Arc::new(listener);
+    let open_connections =
+        open_connections_out.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     accept_loop(
         move || {
             let listener = listener.clone();
@@ -855,9 +869,16 @@ async fn serve_unix(
         move |stream, mut shutdown| {
             let app = app.clone();
             let server_config = server_config.clone();
+            let open_connections = Arc::clone(&open_connections);
             async move {
-                crate::metrics::prometheus::record_http_connection_open("uds");
-                let io = TokioIo::new(stream);
+                // The gauge is owned by the IO, so an upgraded WebSocket keeps
+                // it open until the session ends. The counter is observational
+                // only — UDS has no connection cap.
+                let io = TokioIo::new(conn_count::CountedIo::new(
+                    stream,
+                    "uds",
+                    Some(open_connections),
+                ));
                 let hyper_service = TowerToHyperService::new(app);
                 if server_config.keepalive_timeout <= 0.0 {
                     // h1-only — see serve_tcp for why the auto builder's
@@ -898,7 +919,6 @@ async fn serve_unix(
                         tracing::debug!("Connection error: {}", e);
                     }
                 }
-                crate::metrics::prometheus::record_http_connection_close("uds");
             }
         },
     )
@@ -968,6 +988,9 @@ async fn serve_tcp(
     // connection tasks are reaped instead of accumulating for the server's
     // lifetime.
     connection_tasks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    // Test seam: when set, the caller observes the live-connection counter
+    // that backs `max_connections` (independent of the task count above).
+    open_connections_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(), AppError> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
@@ -986,9 +1009,11 @@ async fn serve_tcp(
     // is still notified.
     let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     // Hard connection cap (0 = off). The counter is decremented when the
-    // connection task ends.
+    // connection's IO is dropped — at task end for a plain request, at session
+    // close for an upgraded WebSocket.
     let max_connections = server_config.max_connections;
-    let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_connections =
+        open_connections_out.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -1013,10 +1038,16 @@ async fn serve_tcp(
                     drop(stream);
                     continue;
                 }
-                open_connections.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let open_connections = Arc::clone(&open_connections);
                 // OS-level keepalive on the accepted socket.
                 crate::net::set_tcp_keepalive(&stream);
+                // Count the connection as soon as it is accepted, but let the
+                // IO own the decrement: an upgrade moves this IO into the
+                // WebSocket task while the HTTP connection future completes.
+                let io = TokioIo::new(conn_count::CountedIo::new(
+                    stream,
+                    "tcp",
+                    Some(Arc::clone(&open_connections)),
+                ));
                 poll_fn(|cx| {
                     tower_service::Service::<SocketAddr>::poll_ready(&mut make_service, cx)
                 })
@@ -1035,11 +1066,9 @@ async fn serve_tcp(
                 let server_config = server_config.clone();
                 let mut conn_shutdown = shutdown_watch_rx.clone();
                 connections.spawn(async move {
-                    // Connection-level gauge, held for the task's lifetime
-                    // (the idle reaper closes the connection → the task ends →
-                    // the gauge decrements).
-                    crate::metrics::prometheus::record_http_connection_open("tcp");
-                    let io = TokioIo::new(stream);
+                    // The connection gauge is owned by `CountedIo` (created at
+                    // accept): it is released when hyper — or an upgrade task
+                    // — drops the IO, not when this connection task ends.
                     if server_config.keepalive_timeout <= 0.0 {
                         // h1-only — hyper-util's auto builder ignores
                         // http1_only() on the with_upgrades path (0.1.20
@@ -1085,11 +1114,6 @@ async fn serve_tcp(
                             tracing::debug!("Connection error: {}", e);
                         }
                     }
-                    // Release the connection slot FIRST — observers that poll
-                    // the connection gauge for "connection gone" must never see
-                    // the gauge drop while the cap counter still holds.
-                    open_connections.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    crate::metrics::prometheus::record_http_connection_close("tcp");
                 });
                 // Reap completed connection tasks so their JoinHandles
                 // don't accumulate in the JoinSet until shutdown.

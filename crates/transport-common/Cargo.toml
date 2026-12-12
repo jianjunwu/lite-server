@@ -25,6 +25,9 @@ tracing = { workspace = true }
 
 dashmap = "6.1"
 tokio = { workspace = true }
+# getuid for the shared UDS ownership check (cfg unix). Already in the graph
+# via tokio/mio; pinned as a direct dependency.
+libc = "0.2"
 
 [dev-dependencies]
 rcgen = "0.13"

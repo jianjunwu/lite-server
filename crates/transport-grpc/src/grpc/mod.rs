@@ -1145,27 +1145,6 @@ fn chmod_uds(path: &str, mode: u32, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Refuse to remove a pre-existing UDS owned by another user (symlink safety).
-#[cfg(unix)]
-fn check_uds_owner(path: &str, label: &str) -> Result<(), AppError> {
-    let path = std::path::Path::new(path);
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let me = current_uid();
-        if metadata.uid() != me {
-            return Err(AppError::Config(format!(
-                "refusing to remove existing {} UDS {} owned by uid {} (current uid {}); \
-                 remove it manually or choose a different path",
-                label,
-                path.display(),
-                metadata.uid(),
-                me
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Admin UDS hardening: after bind+chmod, the socket must be owned by
 /// the current process AND have NO group/other permission bits — otherwise any
 /// local user could connect and bypass admin fail-closed.

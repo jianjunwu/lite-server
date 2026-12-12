@@ -4431,6 +4431,7 @@ dependencies = [
  "codec-openai",
  "dashmap",
  "engine",
+ "libc",
  "rcgen",
  "rustls",
  "rustls-pemfile",
