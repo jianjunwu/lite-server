@@ -83,12 +83,19 @@ one-shots; document the rest.
   process-lifetime by design — it exists to kill a wedged teardown.
 - Worker stdout/stderr pumps and the child-exit monitor exit on child EOF /
   death; the supervisor owns killing the child.
-- **Known remaining gap (follow-up, not fixed here):** a bidi Cancel frame
-  that beats the open task's session registration is dropped
-  (`cancel_stream` finds no session and purges the pending queue), leaking
-  the session until the client goes away. The core only cancels streams it
-  opened, so the window is small; closing it needs a cancelled-id set or
-  open-time cancel check and is a protocol-behavior change, not hardening.
+
+### Follow-up closed: bidi Cancel-before-registration
+
+A bidi Cancel frame that beat the open task's session registration used to be
+dropped (`cancel_stream` found no session and purged the pending queue),
+leaking the session until the client went away. The in-flight open mark now
+carries a cancelled state: `cancel_stream` and the open's registration take
+the stream table and the mark under the same lock, so whichever runs first
+decides the session. A cancel that wins leaves the mark cancelled and the open
+abandons before starting user code; a registration that wins is reclaimed by
+the cancel, which flips the token the open checks before running the backend.
+The mark exists only for accepted-but-unregistered opens, so it is bounded by
+in-flight opens rather than accumulating ids.
 
 ## Alternatives considered
 
@@ -112,6 +119,10 @@ in-flight sends and cleanup short without a measured failure mode.
   `fake_core_bidi_cancel_with_held_sender_reaps_session`, and
   `fake_core_cb_worker_runs_teardown_on_stop` fail without the fixes and
   pass with them.
+- `cancel_that_beats_a_bidi_open_never_starts_the_session` fails without the
+  open-time cancel check (the session registers after the cancel) and passes
+  with it; `concurrent_bidi_open_and_cancel_never_leak_the_session` drives
+  both orderings through one barrier and asserts no session survives.
 - `cargo test -p worker-runtime`, `-p engine --lib`, `-p worker-sdk` green.
 - No new detached `tokio::spawn` in engine outside `spawn_observed`; new
   spawn sites elsewhere must name their owner or shutdown signal in a
@@ -131,10 +142,12 @@ All four items shipped as proposed: the bidi drain wakes on cancel and the
 cb step loop is owned (ff982ba, f6223c0), detached engine one-shots go
 through `task_scope::spawn_observed` (2b4d84a), and `# Cancel Safety` rustdoc
 marks the select sites. The regression tests named in the Verification
-section fail without the fixes and pass with them. The known remaining gap
-(the bidi Cancel frame racing session registration) is unchanged and still
-tracked as follow-up work, not fixed in 0.9.0.
+section fail without the fixes and pass with them. The follow-up gap (the
+bidi Cancel frame racing session registration) is now fixed: the worker's
+in-flight open mark records the cancel, and registration consults it under
+the same lock as `cancel_stream`, so the session never starts when the cancel
+wins. The Worker Protocol wire contract is unchanged.
 
 ## Related
 
-[Worker exception containment and terminal cleanup](../bug-fix/2026-12-08-worker-exception-containment.md) adds panic containment to the owned CB and spawned stream tasks. The bidi Cancel-before-registration gap described above is separate and remains unchanged.
+[Worker exception containment and terminal cleanup](../bug-fix/2026-12-08-worker-exception-containment.md) adds panic containment to the owned CB and spawned stream tasks. The bidi Cancel-before-registration gap described above is fixed in the worker's open registration path, independently of that containment work.

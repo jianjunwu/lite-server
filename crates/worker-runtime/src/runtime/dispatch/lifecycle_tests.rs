@@ -106,7 +106,7 @@ fn cb_harness(override_body: Option<Value>) -> CbHarness {
         },
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     });
@@ -377,7 +377,7 @@ fn cb_prefill_fault_harness() -> (
         },
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     });

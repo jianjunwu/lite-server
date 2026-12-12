@@ -5,7 +5,7 @@
 //! structured error body, metrics projection) live here so the backend never
 //! sees protobuf types.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -72,6 +72,23 @@ impl ActiveStream {
     }
 }
 
+/// State of an accepted bidi open whose session has not registered yet.
+///
+/// The socket thread marks every accepted bidi open synchronously, before the
+/// per-frame tasks race, so this is the only in-order decision point. A cancel
+/// and the open's registration both take the `streams` lock and then this map,
+/// so whichever runs first decides the session: a cancel that wins leaves
+/// [`OpeningMark::Cancelled`], and a registration that wins clears the mark and
+/// is then found by the cancel, which flips the session token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpeningMark {
+    /// The open task is still running; chunk/close frames queue behind it.
+    Pending,
+    /// A cancel reached the runtime before the open registered. The open must
+    /// abandon without starting user code when it reaches the stream table.
+    Cancelled,
+}
+
 /// One active continuous-batching sequence.
 ///
 /// The generated-token history lives inside `active` (the SDK
@@ -115,11 +132,14 @@ pub(crate) struct RuntimeState<B: Backend> {
     /// open task registered its session; the open drains this queue.
     pub(crate) pending_commands: Mutex<HashMap<String, PendingCommands>>,
     /// Bidi opens the socket thread accepted whose session has not registered
-    /// yet. A chunk for an id in this set queues behind the open; a chunk for
-    /// any other unknown id is an explicit "bidi stream not found" error
-    /// (Python parity), never a silent buffer. The mark is cleared when the
-    /// session registers and on every open failure/close/cancel path.
-    pub(crate) opening: Mutex<HashSet<String>>,
+    /// yet. A chunk for a pending open queues behind it; a chunk for any other
+    /// unknown id is an explicit "bidi stream not found" error (Python
+    /// parity), never a silent buffer. A cancel that arrives while the open is
+    /// in flight leaves [`OpeningMark::Cancelled`] here, which the open
+    /// observes atomically with registration so the session never starts. The
+    /// mark is cleared when the session registers and on every open
+    /// failure/close path.
+    pub(crate) opening: Mutex<HashMap<String, OpeningMark>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
     /// Typed OpenAI adapter; `None` when the worker serves inference only.

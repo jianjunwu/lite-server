@@ -430,7 +430,7 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
         cb: tokio::sync::Mutex::new(None),
         openai: Some(Arc::new(OpenAiProbe { drops: drop_tx })),
     });

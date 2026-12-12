@@ -58,19 +58,35 @@ impl<B: Backend> RuntimeState<B> {
         // error without starting a session that would execute a truncated
         // conversation.
         let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                stream_id.clone(),
-                ActiveStream::Bidi {
-                    cancellation: cancellation.clone(),
-                    commands: commands_tx.clone(),
-                },
-            );
-        // The session is registered: later chunks find it in the stream
-        // table, so the in-flight mark has served its purpose.
-        self.remove_opening(&stream_id);
+        // Registration and the cancel race serialize on `streams` and then
+        // `opening` (the same order `cancel_stream` and `frame_target` use).
+        // If a cancel ran first it left a `Cancelled` mark, and the open must
+        // not register: the cancel already purged the pending queue, so a
+        // session started now would never be reclaimed. If registration wins,
+        // the cancel finds the entry and flips the token, which the check
+        // below observes before any user code runs.
+        let cancelled_before_registration = {
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+            let cancelled = matches!(opening.get(&stream_id), Some(OpeningMark::Cancelled));
+            opening.remove(&stream_id);
+            if !cancelled {
+                streams.insert(
+                    stream_id.clone(),
+                    ActiveStream::Bidi {
+                        cancellation: cancellation.clone(),
+                        commands: commands_tx.clone(),
+                    },
+                );
+            }
+            cancelled
+        };
+        if cancelled_before_registration {
+            // No session ever opened, so no close hooks run either. The
+            // cancel already cleared the pending queue; drop the receivers
+            // with the abandoned open.
+            return;
+        }
         // Detach the buffer through the same locked flush later frames use:
         // taking the queue and delivering it must be one critical section,
         // or a concurrent flush could ship a newer frame ahead of the

@@ -76,10 +76,13 @@ impl<B: Backend> RuntimeState<B> {
         };
         if let Some(pb::stream_request::Action::Open(open)) = &stream.action {
             if open.bidi.unwrap_or(false) {
+                // Keep an earlier cancel's mark: a duplicate open for the same
+                // id must not revive a session the core already abandoned.
                 self.opening
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(stream.stream_id.clone());
+                    .entry(stream.stream_id.clone())
+                    .or_insert(OpeningMark::Pending);
             }
             return;
         }

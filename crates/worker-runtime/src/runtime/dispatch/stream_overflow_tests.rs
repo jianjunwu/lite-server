@@ -95,30 +95,36 @@ async fn bidi_reorder_buffer_overflow_is_reclaimed_by_cancel_and_close() {
         enqueue_frame(&h, stream_request("ov3", chunk_action(b"{}")));
     }
 
-    // Cancel first: no frame, state reclaimed.
+    // Cancel first: no frame, and the open that runs behind it abandons
+    // without registering.
     dispatch_socket_frame(&h, stream_request("ov3", cancel_action(None))).await;
+    assert_no_frame(&mut h.frames).await;
+    dispatch_socket_frame(&h, open).await;
     assert_no_frame(&mut h.frames).await;
     assert_reclaimed(&h, "ov3");
 
-    // Refill the buffer past the cap and let a close observe the overflow.
-    enqueue_frame(&h, open.clone());
+    // Refill the buffer past the cap under a fresh id and let a close observe
+    // the overflow. Reusing "ov3" would still carry the cancel that the
+    // undispatched open never consumed.
+    let second_open = stream_request("ov4", bidi_open_with_data(b"{}", &[]));
+    enqueue_frame(&h, second_open.clone());
     for _ in 0..65 {
-        enqueue_frame(&h, stream_request("ov3", chunk_action(b"{}")));
+        enqueue_frame(&h, stream_request("ov4", chunk_action(b"{}")));
     }
-    dispatch_socket_frame(&h, stream_request("ov3", close_action())).await;
+    dispatch_socket_frame(&h, stream_request("ov4", close_action())).await;
     let error = recv_stream_error(&mut h.frames).await;
     assert_eq!(error["error"]["message"], OVERFLOW_MESSAGE);
     assert_no_frame(&mut h.frames).await;
 
     // The open behind the close finds the poison: it cleans up quietly
     // (the error already reached the core) and never registers.
-    dispatch_socket_frame(&h, open).await;
+    dispatch_socket_frame(&h, second_open).await;
     assert_no_frame(&mut h.frames).await;
     assert!(
-        !panic_registered(&h, "ov3"),
+        !panic_registered(&h, "ov4"),
         "a truncated session must never register"
     );
-    assert_reclaimed(&h, "ov3");
+    assert_reclaimed(&h, "ov4");
 }
 
 /// The buffer overflows in the window between the open's registration and
@@ -157,7 +163,7 @@ async fn bidi_open_racing_an_overflow_reclaims_the_registration() {
             .opening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains("ov9")
+            .contains_key("ov9")
         {
             assert!(
                 std::time::Instant::now() < registration_deadline,
@@ -445,7 +451,7 @@ async fn bidi_open_racing_a_reported_overflow_ships_no_second_error() {
             .opening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains("ov9")
+            .contains_key("ov9")
         {
             assert!(
                 std::time::Instant::now() < registration_deadline,

@@ -74,19 +74,32 @@ impl<B: Backend> RuntimeState<B> {
     }
 
     pub(super) fn cancel_stream(&self, stream_id: &str) {
-        if let Some(stream) = self
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(stream_id)
-        {
+        let stream = {
+            // Registration order is `streams` then `opening` (also in
+            // `frame_target`); cancel takes both together so the open cannot
+            // register between "no session" and "mark the open cancelled". A
+            // cancel that loses the race finds the session and flips its
+            // token, which the open checks right after registering.
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let stream = streams.remove(stream_id);
+            let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+            if stream.is_some() {
+                opening.remove(stream_id);
+            } else if let Some(mark) = opening.get_mut(stream_id) {
+                // The open task has not registered yet: leave the cancel for
+                // it to observe atomically with registration instead of
+                // letting the session start after the pending queue is gone.
+                *mark = OpeningMark::Cancelled;
+            }
+            stream
+        };
+        if let Some(stream) = stream {
             stream.cancellation().cancel();
         }
         self.pending_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(stream_id);
-        self.remove_opening(stream_id);
     }
 
     /// Flush buffered frames and settle an overflow in one place: the first
@@ -120,7 +133,11 @@ impl<B: Backend> RuntimeState<B> {
             Some(_) => StreamFrameTarget::Active,
             None => {
                 let opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-                if opening.contains(stream_id) {
+                // A cancelled-before-registration open is dead: treat it like
+                // any unknown id so a later chunk reports the explicit error
+                // instead of queueing behind a marker that will never
+                // register.
+                if matches!(opening.get(stream_id), Some(OpeningMark::Pending)) {
                     StreamFrameTarget::Opening
                 } else {
                     StreamFrameTarget::Unknown

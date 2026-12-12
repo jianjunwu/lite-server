@@ -425,7 +425,7 @@ async fn bidi_open_marks_in_flight_until_the_session_registers() {
             .opening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains("b1"),
+            .contains_key("b1"),
         "the socket thread marks a bidi open in flight"
     );
 
@@ -535,7 +535,49 @@ async fn non_bidi_open_clears_a_stale_in_flight_mark() {
 }
 
 #[tokio::test]
-async fn cancel_clears_the_in_flight_mark() {
+async fn cancel_that_beats_a_bidi_open_never_starts_the_session() {
+    let mut h = harness();
+    let open = stream_request("b1", bidi_open_with_data(b"{}", &[]));
+    // Socket-thread order: the open is accepted and marked in flight, then
+    // the cancel task runs before the open task registers its session.
+    socket_enqueue(&h, &open);
+    h.state
+        .handle_stream(stream_request("b1", cancel_action(None)), &h.outbound)
+        .await;
+
+    // The open task runs next. It must observe the earlier cancel instead of
+    // registering a session the cancel already purged from the pending queue.
+    h.state.handle_stream(open, &h.outbound).await;
+    assert!(
+        !registered(&h, "b1"),
+        "a cancel before registration must not leak the bidi session"
+    );
+    assert!(
+        h.state
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "the abandoned open must consume its in-flight mark"
+    );
+    // The session never opened: no terminal frame, no close hook, and a
+    // later chunk is unknown rather than queued behind a phantom session.
+    assert_no_frame(&mut h.frames).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), h.closes.recv())
+            .await
+            .is_err(),
+        "a session that never opened must not run close hooks"
+    );
+    drive_bidi_chunk(&h, "b1").await;
+    assert_eq!(
+        recv_stream_error_message(&mut h.frames).await,
+        "bidi stream not found"
+    );
+}
+
+#[tokio::test]
+async fn cancel_marks_the_in_flight_open_cancelled() {
     let mut h = harness();
     let open = stream_request("b1", bidi_open_with_data(b"{}", &[]));
     socket_enqueue(&h, &open);
@@ -543,12 +585,15 @@ async fn cancel_clears_the_in_flight_mark() {
         .handle_stream(stream_request("b1", cancel_action(None)), &h.outbound)
         .await;
     assert!(
-        h.state
-            .opening
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty(),
-        "a cancel clears the in-flight mark"
+        matches!(
+            h.state
+                .opening
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("b1"),
+            Some(OpeningMark::Cancelled)
+        ),
+        "a cancel before registration leaves the open cancelled"
     );
 
     // The open was never dispatched; a chunk is unknown, not queued.
@@ -557,6 +602,49 @@ async fn cancel_clears_the_in_flight_mark() {
         recv_stream_error_message(&mut h.frames).await,
         "bidi stream not found"
     );
+}
+
+/// One synchronization point releases the open and cancel handlers together,
+/// so both interleavings occur; whichever wins, the session must be gone once
+/// both handlers return. Without the open-time cancel check, a cancel that
+/// lands first is dropped and the session stays registered until the client
+/// disconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_bidi_open_and_cancel_never_leak_the_session() {
+    let h = harness();
+    for round in 0..64 {
+        let id = format!("race-{round}");
+        let open = stream_request(&id, bidi_open_with_data(b"{}", &[]));
+        socket_enqueue(&h, &open);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+
+        let open_task = {
+            let state = h.state.clone();
+            let outbound = h.outbound.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.wait().await;
+                state.handle_stream(open, &outbound).await;
+            })
+        };
+        let cancel_task = {
+            let state = h.state.clone();
+            let outbound = h.outbound.clone();
+            let gate = gate.clone();
+            let cancel = stream_request(&id, cancel_action(None));
+            tokio::spawn(async move {
+                gate.wait().await;
+                state.handle_stream(cancel, &outbound).await;
+            })
+        };
+        open_task.await.expect("open task");
+        cancel_task.await.expect("cancel task");
+
+        assert!(
+            !registered(&h, &id),
+            "round {round}: the cancel/open race leaked the bidi session"
+        );
+    }
 }
 
 #[tokio::test]
