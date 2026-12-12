@@ -4,6 +4,7 @@ identity forwarding."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from lite_server.webui.app import build_app
 from lite_server.webui.auth import UserStore
 from lite_server.webui.authdb import AuthDB
 from lite_server.webui.config import InstanceConfig
-from lite_server.webui.ownership import parse_model_mutation
+from lite_server.webui.ownership import parse_model_mutation, parse_model_path
+from lite_server.webui.proxy import _OPENAI_BODY_LIMIT
 from lite_server.webui.registry import InstanceStore
 
 from .conftest import MapRegistry
@@ -281,3 +283,171 @@ def test_x_lite_user_forwarded_and_browser_value_stripped(ctx, upstream):
     op1 = client_for(ctx, "op1", "Operator-pass-1")
     op1.get("/api/i/plain/v2/models", headers={"x-lite-user": "forged"})
     assert upstream.last_request["headers"].get("x-lite-user") == "op1"
+
+
+# ===== OpenAI /v1 model whitelist =====
+
+OPENAI_INFERENCE_TAILS = ["v1/chat/completions", "v1/completions", "v1/embeddings"]
+
+
+def test_parse_model_path_recognizes_openai_model():
+    assert parse_model_path("v1/models/alpha") == "alpha"
+    # The list endpoint itself carries no model segment (it is response-filtered).
+    assert parse_model_path("v1/models") is None
+
+
+@pytest.mark.parametrize("path", OPENAI_INFERENCE_TAILS)
+def test_openai_inference_requires_model_grant(ctx, upstream, path):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+
+    denied = op1.post(f"/api/i/plain/{path}", headers=CSRF, json={"model": "beta"})
+    assert denied.status_code == 403
+    assert denied.json()["reason"] == "model_denied"
+    assert upstream.last_request is None, "the denied request must not reach the instance"
+
+    allowed = op1.post(f"/api/i/plain/{path}", headers=CSRF, json={"model": "alpha"})
+    assert allowed.status_code == 200
+    assert upstream.last_request["url"] == f"/{path}"
+    assert json.loads(upstream.last_request["body"])["model"] == "alpha"
+
+
+def test_openai_inference_without_model_fails_closed(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.post("/api/i/plain/v1/chat/completions", headers=CSRF,
+                   json={"messages": []})
+    assert res.status_code == 400
+    assert upstream.last_request is None
+
+
+def test_openai_inference_non_json_body_fails_closed(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.post("/api/i/plain/v1/chat/completions", headers=CSRF,
+                   content=b"not json")
+    assert res.status_code == 400
+    assert upstream.last_request is None
+
+
+def test_openai_inference_oversized_body_fails_closed(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    oversized = b'{"model":"alpha","pad":"' + b"x" * _OPENAI_BODY_LIMIT + b'"}'
+    res = op1.post("/api/i/plain/v1/chat/completions", headers=CSRF, content=oversized)
+    assert res.status_code == 400
+    assert upstream.last_request is None
+
+
+def test_openai_unknown_v1_path_denied_for_whitelist_user(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.get("/api/i/plain/v1/audio/transcriptions")
+    assert res.status_code == 403
+    assert upstream.last_request is None
+
+
+def test_openai_single_model_read_gated_by_grant(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    assert op1.get("/api/i/plain/v1/models/alpha").status_code == 200
+    res = op1.get("/api/i/plain/v1/models/beta")
+    assert res.status_code == 403
+    assert res.json()["reason"] == "model_denied"
+    assert upstream.last_request["url"] != "/v1/models/beta"
+
+
+def test_openai_model_list_filtered_for_whitelist_user(ctx):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.get("/api/i/plain/v1/models")
+    assert res.status_code == 200
+    assert [m["id"] for m in res.json()["data"]] == ["alpha"]
+
+
+def test_openai_behavior_unchanged_without_grants(ctx, upstream):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.get("/api/i/plain/v1/models")
+    assert res.status_code == 200
+    assert {m["id"] for m in res.json()["data"]} == {"alpha", "beta"}
+    res = op1.post("/api/i/plain/v1/chat/completions", headers=CSRF,
+                   json={"model": "beta", "messages": []})
+    assert res.status_code == 200
+    assert upstream.last_request["url"] == "/v1/chat/completions"
+
+
+# ===== whole-model delete =====
+
+def test_parse_model_mutation_classifies_whole_model_delete():
+    mutation = parse_model_mutation("v2/models/m")
+    assert mutation is not None
+    assert (mutation.kind, mutation.model, mutation.version, mutation.session_id) == (
+        "model_delete", "m", None, None)
+
+
+def test_whole_model_delete_is_admin_only(ctx, upstream):
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    res = op1.delete("/api/i/plain/v2/models/m", headers=CSRF)
+    assert res.status_code == 403
+    assert res.json()["reason"] == "admin_required"
+    assert upstream.last_request is None
+
+
+def test_whole_model_delete_purges_ownership_rows(ctx):
+    admin = client_for(ctx, "admin", "Admin-pass-1234")
+    ctx.store.record_version_owner("plain", "m", "1", "op1")
+    ctx.store.record_version_owner("plain", "m", "2", "op1")
+    ctx.store.record_session_owner("plain", "sid", "m", "1", "op1")
+
+    res = admin.delete("/api/i/plain/v2/models/m", headers=CSRF)
+    assert res.status_code == 200
+    assert ctx.store.version_owner("plain", "m", "1") is None
+    assert ctx.store.version_owner("plain", "m", "2") is None
+    assert ctx.store.session_owner("plain", "sid") is None
+
+
+def test_whole_model_path_is_method_scoped(ctx):
+    # A GET on the path is a read; only DELETE is the admin-only model delete.
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    assert op1.get("/api/i/plain/v2/models/m").status_code == 200
+
+
+# ===== whitelist observability leaks =====
+
+def test_whitelist_user_cannot_read_metrics_or_server_config(ctx, upstream):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    op1 = client_for(ctx, "op1", "Operator-pass-1")
+    for path in ("metrics", "v2/server/config"):
+        res = op1.get(f"/api/i/plain/{path}")
+        assert res.status_code == 403, path
+        assert res.json()["reason"] == "admin_required"
+    assert upstream.last_request is None
+
+
+def test_admin_and_unrestricted_users_read_metrics(ctx):
+    ctx.store.set_model_grant("op1", "plain", "alpha", "viewer")
+    admin = client_for(ctx, "admin", "Admin-pass-1234")
+    op2 = client_for(ctx, "op2", "Operator-pass-2")
+    assert admin.get("/api/i/plain/metrics").status_code == 200
+    assert admin.get("/api/i/plain/v2/server/config").status_code == 200
+    assert op2.get("/api/i/plain/metrics").status_code == 200
+
+
+# ===== user deletion =====
+
+def test_removing_user_drops_ownership_rows(tmp_path):
+    store = UserStore(str(tmp_path / "auth.db"),
+                      {"LITE_UI_ADMIN_PASSWORD": "boot-pass-1"})
+    store.create({"username": "op1", "password": "Operator-pass-1", "role": "operator"})
+    store.record_version_owner("i1", "m", "1", "op1")
+    store.record_session_owner("i1", "sid", "m", "1", "op1")
+
+    store.remove("op1", "admin")
+    assert store.version_owner("i1", "m", "1") is None
+    assert store.session_owner("i1", "sid") is None
+
+    # A same-named recreated account must not inherit the old rows.
+    store.create({"username": "op1", "password": "Operator-pass-1", "role": "operator"})
+    assert store.version_owner("i1", "m", "1") is None
+    assert store.session_owner("i1", "sid") is None
+    store.close()

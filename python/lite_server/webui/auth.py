@@ -277,6 +277,10 @@ class UserStore:
         self._db.execute("DELETE FROM users WHERE username = ?", (username,))
         self._db.execute("DELETE FROM instance_grants WHERE username = ?", (username,))
         self._db.execute("DELETE FROM model_grants WHERE username = ?", (username,))
+        # Ownership is keyed by username; without this, a same-named account
+        # recreated later would inherit the deleted user's model versions and
+        # upload sessions.
+        self.remove_owners(username)
 
     def _admin_count(self) -> int:
         return self._db.query_one("SELECT COUNT(*) FROM users WHERE role = 'admin'")[0]
@@ -511,6 +515,23 @@ class UserStore:
             "DELETE FROM version_owners"
             " WHERE instance_id = ? AND model = ? AND version = ?",
             (instance_id, model, version))
+
+    def remove_model_owners(self, instance_id: str, model: str) -> None:
+        """Drops every version/session ownership row of one model; called
+        after a whole-model delete so a recreated model starts unowned."""
+        self._db.execute(
+            "DELETE FROM version_owners WHERE instance_id = ? AND model = ?",
+            (instance_id, model))
+        self._db.execute(
+            "DELETE FROM upload_session_owners WHERE instance_id = ? AND model = ?",
+            (instance_id, model))
+
+    def remove_owners(self, username: str) -> None:
+        """Drops every username-keyed ownership row; called when the account
+        is deleted so a same-named recreated account inherits nothing."""
+        self._db.execute("DELETE FROM version_owners WHERE owner = ?", (username,))
+        self._db.execute(
+            "DELETE FROM upload_session_owners WHERE owner = ?", (username,))
 
     def session_owner_row(self, instance_id: str, session_id: str):
         return self._db.query_one(

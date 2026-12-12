@@ -137,6 +137,14 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
             # response headers arrive (bounded by the transfer timeout, not
             # the unary one).
             time.sleep(1)
+        if self.path == "/v1/models":
+            # OpenAI model list shape: rows keyed by `id`.
+            payload = json.dumps({"object": "list", "data": [
+                {"id": "alpha", "object": "model", "created": 1, "owned_by": "lite"},
+                {"id": "beta", "object": "model", "created": 1, "owned_by": "lite"},
+            ]}).encode()
+            self._send_json(payload)
+            return
         if self.path == "/v2/models":
             # Loaded-models list, shaped like the instance handler.
             payload = json.dumps({"models": [

@@ -49,6 +49,18 @@ _METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 # must not be bounded by the unary read timeout.
 _TRANSFER_LAST_SEGMENTS = frozenset({"upload", "download"})
 
+# OpenAI inference endpoints carry the model in the JSON body rather than the
+# path. For whitelist users the (small) body is buffered so the target model
+# can be authorized before anything reaches the instance.
+_OPENAI_BODY_TAILS = frozenset({
+    "v1/chat/completions", "v1/completions", "v1/embeddings",
+})
+# Chat payloads carrying inline images routinely exceed 1 MiB; the bound only
+# needs to keep an unauthorized body from being buffered without limit.
+_OPENAI_BODY_LIMIT = 8 * 1024 * 1024
+# The model list has no model segment but is response-filtered per grant.
+_OPENAI_LIST_TAIL = "v1/models"
+
 
 def _is_transfer_route(tail: str) -> bool:
     segments = tail.split("/")
@@ -67,6 +79,36 @@ def _is_config_patch(method: str, tail: str) -> bool:
     # synchronous reload_model upstream, minute-scale for large models.
     segments = tail.split("/")
     return method == "PATCH" and segments[-1] == "config" and segments[:2] == ["v2", "models"]
+
+
+def _bad_request(detail: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "detail": detail}, status_code=400)
+
+
+async def _read_openai_model(
+        request: Request) -> tuple[bytes | None, str | None, JSONResponse | None]:
+    """Buffers a bounded OpenAI request body to read its `model` field.
+
+    Returns (raw, model, None) on success, or (None, None, error_response).
+    An unparseable, oversized, or model-less body is never forwarded on a
+    whitelisted path (fail closed)."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _OPENAI_BODY_LIMIT:
+            return None, None, _bad_request(
+                "request body exceeds the model authorization limit")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None, None, _bad_request("request body is not JSON")
+    model = payload.get("model") if isinstance(payload, dict) else None
+    if not isinstance(model, str) or not model:
+        return None, None, _bad_request("request body has no string model")
+    return raw, model, None
 
 
 def _upstream_headers(request: Request, inst) -> dict[str, str]:
@@ -103,6 +145,7 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     # has no user store (single-user local mode).
     user = getattr(request.state, "user", None)
     store = getattr(request.app.state, "user_store", None)
+    buffered_body: bytes | None = None
     if store is not None and user is not None:
         # Model whitelist runs before ownership: it decides whether the
         # caller may touch this model at all on this instance.
@@ -112,6 +155,32 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
             deny = ownership.check_model_grant(store, inst_id, user, model, write=write)
             if deny is not None:
                 return deny
+        elif ownership.whitelist_active(store, inst_id, user):
+            # Model-less paths: deny anything that would leak or bypass the
+            # per-model whitelist (see the OpenAI and admin-only branches).
+            tail_key = tail.strip("/")
+            if ownership.is_admin_only_tail(tail_key):
+                # These payloads expose every model/version and cannot be
+                # filtered per model.
+                return ownership.deny("admin_required", detail="endpoint is admin-only")
+            if request.method == "POST" and tail_key in _OPENAI_BODY_TAILS:
+                try:
+                    buffered_body, model, bad = await _read_openai_model(request)
+                except ClientDisconnect:
+                    _logger.info("client disconnected before model authorization: %s", tail)
+                    return Response(status_code=499)
+                if bad is not None:
+                    return bad
+                deny = ownership.check_model_grant(store, inst_id, user, model,
+                                                   write=False)
+                if deny is not None:
+                    return deny
+            elif ((tail_key == "v1" or tail_key.startswith("v1/"))
+                  and tail_key != _OPENAI_LIST_TAIL):
+                # An OpenAI path that carries no model segment cannot be
+                # authorized against the whitelist; fail closed.
+                return ownership.deny(
+                    "admin_required", detail="openai path is not model-scoped")
     mutation = ownership.parse_model_mutation(tail)
     if store is not None and user is not None and mutation is not None:
         deny = ownership.check_ownership(store, inst_id, user, mutation,
@@ -134,7 +203,14 @@ async def _proxy(request: Request, inst_id: str, tail: str = ""):
     else:
         client = request.app.state.http
     # Stream the request body: large uploads must not be buffered in BFF memory.
-    body = None if request.method in ("GET", "HEAD") else request.stream()
+    # Only a whitelisted OpenAI call was already read (to authorize its model),
+    # and its exact bytes are forwarded in place of the consumed stream.
+    if request.method in ("GET", "HEAD"):
+        body = None
+    elif buffered_body is not None:
+        body = buffered_body
+    else:
+        body = request.stream()
     req = client.build_request(
         request.method, url, headers=_upstream_headers(request, inst), content=body
     )
