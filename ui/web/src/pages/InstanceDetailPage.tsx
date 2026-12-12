@@ -56,10 +56,10 @@ function formatValue(v: unknown): string {
 
 /** read-only config tab: search + per-section grouped rows, each
  * `path | value | source badge`. Secrets arrive redacted. */
-function ConfigTab({ instanceId }: { instanceId: string }) {
+function ConfigTab({ instanceId, active = true }: { instanceId: string; active?: boolean }) {
   const { t } = useTranslation();
   const neutrals = useNeutrals();
-  const query = useServerConfig(instanceId);
+  const query = useServerConfig(instanceId, active);
   const [filter, setFilter] = useState('');
 
   const groups = useMemo(() => {
@@ -467,7 +467,8 @@ export function InstanceDetailPage() {
           {
             key: 'config',
             label: tabLabel(<SettingOutlined aria-hidden />, t('instance.detail.tabs.config')),
-            children: <ConfigTab instanceId={id} />,
+            // Same active-only gate as the accelerator pane below.
+            children: <ConfigTab instanceId={id} active={tab === 'config'} />,
           },
           {
             key: 'accelerator',
@@ -483,6 +484,7 @@ export function InstanceDetailPage() {
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
         existingModels={uniqueModels.map((m) => m.name)}
+        instanceId={id}
       />
     </div>
   );

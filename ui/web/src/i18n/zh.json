@@ -497,7 +497,8 @@
     "ofTraffic": "{{weight}}% 流量",
     "loadedSince": "已加载 {{age}}",
     "lastFailure": "最近失败",
-    "noLastFailure": "暂无失败记录"
+    "noLastFailure": "暂无失败记录",
+    "notFound": "仓库中不存在此版本"
   },
   "versionLogs": {
     "title": "Worker 日志",

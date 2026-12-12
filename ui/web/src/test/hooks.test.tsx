@@ -2,7 +2,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useMergedModels, useRepoIndex, useRepositoryDrift, useVersions, useWorkerLogs } from '../api/hooks';
+import {
+  useMergedModels,
+  useMergedVersions,
+  useRepoIndex,
+  useRepositoryDrift,
+  useVersions,
+  useWorkerLogs,
+} from '../api/hooks';
 
 function wrapper({ children }: { children: ReactNode }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -44,6 +51,34 @@ describe('useVersions', () => {
     const { result } = renderHook(() => useVersions('prod', 'm'), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toBeNull();
+  });
+
+  it('should_not_fetch_runtime_versions_while_inactive', async () => {
+    // A collapsed/unloaded model card must not poll /versions (404 forever).
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    renderHook(() => useVersions('prod', 'm', false), { wrapper });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('useMergedVersions', () => {
+  it('should_not_poll_runtime_versions_when_inactive_but_keep_repo_rows', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes('/v2/repository/index')) {
+        return Promise.resolve(
+          json({ models: [{ name: 'm', version: '1', path: '/r/m/1', has_config: true, type: 'litapi' }] }),
+        );
+      }
+      return Promise.resolve(notFound());
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useMergedVersions('prod', 'm', false), { wrapper });
+    await waitFor(() => expect(result.current.versions.length).toBe(1));
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(urls.some((url) => url.includes('/versions'))).toBe(false);
+    expect(result.current.versions[0]).toMatchObject({ version: '1', loaded: false });
   });
 });
 

@@ -70,8 +70,11 @@ vi.mock('../context/AuthContext', async (importOriginal) => {
   };
 });
 
+const serverConfigSpy = vi.hoisted(() =>
+  vi.fn((..._args: unknown[]) => ({ data: undefined, isLoading: false, isError: true })),
+);
 vi.mock('../api/config', () => ({
-  useServerConfig: () => ({ data: undefined, isLoading: false, isError: true }),
+  useServerConfig: (...args: unknown[]) => serverConfigSpy(...args),
 }));
 
 vi.mock('../context/ThemeModeContext', () => ({
@@ -106,6 +109,7 @@ beforeEach(() => {
   timelineAllSpy.mockClear();
   acceleratorSpy.mockClear();
   driftSpy.mockClear();
+  serverConfigSpy.mockClear();
   uploadProps.mockClear();
   mockModels = { models: [] };
   mockHealth = { status: 'ready', models: [] };
@@ -133,6 +137,19 @@ describe('InstanceDetailPage accelerator tab polling', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
     expect(lastAcceleratorActive()).toBe(false);
+  });
+});
+
+describe('InstanceDetailPage config tab polling', () => {
+  it('should_poll_server_config_only_while_the_config_tab_is_active', () => {
+    renderPage();
+    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    const onConfig = serverConfigSpy.mock.calls.at(-1);
+    expect(onConfig?.[1]).not.toBe(false);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
+    const offConfig = serverConfigSpy.mock.calls.at(-1);
+    expect(offConfig?.[1]).toBe(false);
   });
 });
 

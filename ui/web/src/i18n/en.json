@@ -502,7 +502,8 @@
     "ofTraffic": "{{weight}}% of traffic",
     "loadedSince": "loaded {{age}} ago",
     "lastFailure": "Last failure",
-    "noLastFailure": "No recorded failure"
+    "noLastFailure": "No recorded failure",
+    "notFound": "Version not found in the repository"
   },
   "versionLogs": {
     "title": "Worker logs",

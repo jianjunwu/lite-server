@@ -17,8 +17,9 @@ export function useModelConfig(
   instanceId: string | null,
   model: string,
   version: string,
-  opts?: { pausePolling?: boolean },
+  opts?: { pausePolling?: boolean; active?: boolean },
 ) {
+  const active = opts?.active ?? true;
   return useQuery({
     queryKey: [instanceId, 'model-config', model, version],
     queryFn: () =>
@@ -26,10 +27,10 @@ export function useModelConfig(
         instanceId!,
         `/v2/models/${encodeURIComponent(model)}/versions/${encodeURIComponent(version)}/config`,
       ),
-    enabled: instanceId !== null && model !== '' && version !== '',
+    enabled: instanceId !== null && model !== '' && version !== '' && active,
     // Edit mode pauses polling so a background refresh can't clobber the
     // local draft.
-    refetchInterval: opts?.pausePolling ? false : 30_000,
+    refetchInterval: opts?.pausePolling || !active ? false : 30_000,
     retry: 1,
   });
 }
@@ -90,12 +91,12 @@ export interface ServerConfigResponse {
   redacted: string[];
 }
 
-export function useServerConfig(instanceId: string | null) {
+export function useServerConfig(instanceId: string | null, active = true) {
   return useQuery({
     queryKey: [instanceId, 'server-config'],
     queryFn: () => apiFetch<ServerConfigResponse>(instanceId!, '/v2/server/config'),
-    enabled: instanceId !== null,
-    refetchInterval: 30_000,
+    enabled: instanceId !== null && active,
+    refetchInterval: active ? 30_000 : false,
     retry: 1,
   });
 }

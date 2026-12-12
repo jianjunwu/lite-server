@@ -161,8 +161,12 @@ function ModelCard({
   const ilink = useInstanceLink();
   const navigate = useNavigate();
   const neutrals = useNeutrals();
-  const merged = useMergedVersions(instanceId, model.name);
   const [expanded, setExpanded] = useState(false);
+  // Runtime versions are only meaningful for loaded models, or when the
+  // user opens the disclosure. Unloaded cards read the repository rows
+  // instead of polling a 404 every 10s.
+  const versionsActive = expanded || model.status !== 'unloaded';
+  const merged = useMergedVersions(instanceId, model.name, versionsActive);
 
   const loaded = merged.versions.filter((v) => v.loaded);
   const active = loaded.find((v) => v.active);

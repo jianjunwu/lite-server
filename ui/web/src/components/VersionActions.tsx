@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
 import { modelOps, withAdminKeyRetry } from '../api/mutations';
 import { downloadModelPackage } from '../api/download';
+import { isCancelledError } from '../api/client';
 import { useTasks } from '../context/TaskContext';
 import { lifecycleKey, useLifecycleOp, type LifecycleAction } from './useLifecycleOp';
 import { formatBytes } from './format';
@@ -36,7 +37,7 @@ export function VersionActions({ model, version }: VersionActionsProps) {
   const { message, modal } = App.useApp();
   const { instanceId } = useInstance();
   const queryClient = useQueryClient();
-  const { addTask, updateTask } = useTasks();
+  const { addTask, updateTask, dismissTask } = useTasks();
   const { runLifecycle, pending } = useLifecycleOp();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -102,13 +103,21 @@ export function VersionActions({ model, version }: VersionActionsProps) {
       onProgress: (percent, loaded, total) =>
         updateTask(taskId, { progress: percent, detail: `${formatBytes(loaded)} / ${formatBytes(total)}` }),
     });
-    updateTask(taskId, { abort: () => handle.abort() });
+    // The anchor fallback has no cancellable stream; do not offer an abort
+    // control that cannot work.
+    if (handle.cancellable !== false) updateTask(taskId, { abort: () => handle.abort() });
     handle.promise.then(
       ({ fileName }) => {
         updateTask(taskId, { status: 'success', progress: 100, abort: undefined });
         message.success(t('ops.downloadDone', { fileName }));
       },
       (err) => {
+        // A user cancel is not a failure: drop the task instead of a red
+        // error toast.
+        if (isCancelledError(err)) {
+          dismissTask(taskId);
+          return;
+        }
         const text = err instanceof Error ? err.message : String(err);
         updateTask(taskId, { status: 'error', detail: text, abort: undefined });
         message.error(text);

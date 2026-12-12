@@ -4,6 +4,7 @@ import { BellOutlined, BellFilled } from '@ant-design/icons';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
+import { useInstanceLink } from '../context/useInstanceLink';
 import { useAlerts } from '../api/hooks';
 import {
   ensureNotificationPermission, loadNotifyPref, notificationsSupported, saveNotifyPref,
@@ -28,6 +29,7 @@ export function AlertsPage() {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const { instanceId } = useInstance();
+  const ilink = useInstanceLink();
   const alertsQuery = useAlerts(instanceId);
   const alerts = alertsQuery.data?.alerts ?? [];
   const [notifyOn, setNotifyOn] = useState(loadNotifyPref());
@@ -91,7 +93,10 @@ export function AlertsPage() {
               title: t('models.name'),
               dataIndex: 'model',
               render: (m: string, a) => (
-                <Link to={`/models/${encodeURIComponent(m)}/versions/${encodeURIComponent(a.version)}`} style={dataTextStyle}>
+                <Link
+                  to={ilink(`/models/${encodeURIComponent(m)}/versions/${encodeURIComponent(a.version)}`)}
+                  style={dataTextStyle}
+                >
                   {m}/{a.version}
                 </Link>
               ),

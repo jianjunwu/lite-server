@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntdApp } from 'antd';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { SettingsPage } from '../pages/SettingsPage';
@@ -34,6 +34,11 @@ function stubFetch() {
   );
 }
 
+function LocationProbe() {
+  const loc = useLocation();
+  return <div data-testid="loc">{loc.pathname + loc.search}</div>;
+}
+
 function renderAt(url: string) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
@@ -41,6 +46,7 @@ function renderAt(url: string) {
       <QueryClientProvider client={queryClient}>
         <AntdApp>
           <SettingsPage />
+          <LocationProbe />
         </AntdApp>
       </QueryClientProvider>
     </MemoryRouter>,
@@ -67,5 +73,14 @@ describe('SettingsPage tab deep-linking', () => {
     renderAt('/settings?tab=bogus');
     const tab = await screen.findByRole('tab', { name: 'Instances' });
     expect(tab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('should_preserve_the_instance_pin_when_switching_tabs', async () => {
+    stubFetch();
+    renderAt('/settings?i=prod&tab=keys');
+    fireEvent.click(await screen.findByRole('tab', { name: 'Security' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('loc').textContent).toBe('/settings?i=prod&tab=security'),
+    );
   });
 });

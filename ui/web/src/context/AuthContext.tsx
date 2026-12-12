@@ -1,6 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { authApi, roleAtLeast, type LoginResult, type Role, type SessionUser } from '../api/auth';
 import { setOnBffUnauthorized } from '../api/client';
+
+const ADMIN_KEY_PREFIX = 'lite-ui-admin-key:';
 
 interface AuthContextValue {
   user: SessionUser | null;
@@ -16,8 +19,19 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // A session end must not leak the previous user's browser admin keys or
+  // cached instance data into the next login in the same tab.
+  const clearBrowserState = useCallback(() => {
+    for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+      const key = sessionStorage.key(i);
+      if (key?.startsWith(ADMIN_KEY_PREFIX)) sessionStorage.removeItem(key);
+    }
+    queryClient.clear();
+  }, [queryClient]);
 
   const refresh = useCallback(async () => {
     try {
@@ -36,9 +50,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Any BFF 401 {error:'bff_unauthenticated'} anywhere drops the session.
   useEffect(() => {
-    setOnBffUnauthorized(() => setUser(null));
+    setOnBffUnauthorized(() => {
+      clearBrowserState();
+      setUser(null);
+    });
     return () => setOnBffUnauthorized(null);
-  }, []);
+  }, [clearBrowserState]);
 
   const login = useCallback(async (username: string, password: string) => {
     const result = await authApi.login(username, password);
@@ -57,9 +74,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await authApi.logout();
     } finally {
+      clearBrowserState();
       setUser(null);
     }
-  }, []);
+  }, [clearBrowserState]);
 
   const can = useCallback((required: Role) => (user ? roleAtLeast(user.role, required) : false), [user]);
 

@@ -22,6 +22,17 @@ export class ApiError extends Error {
   }
 }
 
+/** User-initiated abort surfaced by the upload/download handles. Status 0 is
+ * the local-abort path (no HTTP response); it is not a failure and must not
+ * raise an error toast. */
+export function isCancelledError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 0 &&
+    (err.message === 'upload cancelled' || err.message === 'download cancelled')
+  );
+}
+
 /** Called when the BFF itself rejects the session (401 {error:'bff_unauthenticated'}).
  * Registered once by AuthProvider. Instance 401s never trigger this. */
 let onBffUnauthorized: (() => void) | null = null;

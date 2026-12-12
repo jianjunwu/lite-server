@@ -56,7 +56,14 @@ export function VersionDetailPage() {
   const neutrals = useNeutrals();
   const merged = useMergedVersions(instanceId, name);
   const info = merged.versions.find((v) => v.version === version);
-  const isLoaded = info?.loaded !== false;
+  // An unknown/stale deep link has no version info; treat it as unloaded and
+  // as not found once the merge settles. `info?.loaded !== false` alone would
+  // mark `undefined` as loaded and poll every version endpoint forever.
+  const settled = !merged.isLoading;
+  const isLoaded = info !== undefined && info.loaded !== false;
+  // Wait for an instance pin too: before the layout defaults `?i=`, every
+  // lookup is empty and a not-found flash would be wrong.
+  const notFound = instanceId !== null && settled && info === undefined;
   const readyQuery = useModelReady(instanceId, name, version, isLoaded);
   const healthQuery = useModelHealth(instanceId, name, version, isLoaded);
   // null selects every worker of the version.
@@ -69,7 +76,10 @@ export function VersionDetailPage() {
   const timelineQuery = useTimeline(instanceId, name, version, 5_000, isLoaded);
   // Editing pauses the config poll so a refresh can't clobber the draft.
   const [configEditing, setConfigEditing] = useState(false);
-  const configQuery = useModelConfig(instanceId, name, version, { pausePolling: configEditing });
+  const configQuery = useModelConfig(instanceId, name, version, {
+    pausePolling: configEditing,
+    active: settled && info !== undefined,
+  });
 
   const snapshots = timelineQuery.data ? [timelineQuery.data] : [];
   // Latest timeline point drives the header StatNum row.
@@ -87,6 +97,30 @@ export function VersionDetailPage() {
           .filter(Boolean)
           .join(' · ')
       : `${name} · ${instanceId}`;
+
+  if (notFound) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[5] }}>
+        <PageHeader
+          breadcrumb={
+            instanceId
+              ? [
+                  { title: instName ?? instanceId, href: ilink(`/instances/${encodeURIComponent(instanceId)}`) },
+                  { title: t('models.title'), href: ilink('/models') },
+                  { title: name, href: ilink(`/models/${encodeURIComponent(name)}`) },
+                  { title: version },
+                ]
+              : undefined
+          }
+          onBack={() => navigate(ilink(`/models/${encodeURIComponent(name)}`))}
+          title={version}
+        />
+        <Card size="small">
+          <Empty description={t('versions.notFound')} />
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[5] }}>

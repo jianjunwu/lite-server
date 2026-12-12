@@ -18,34 +18,60 @@ let mockWorkerLogs: {
   isLoading: boolean;
 } = { data: undefined, isLoading: false };
 
+const loadedVersions = {
+  versions: [
+    {
+      version: 'v1',
+      status: 'ready',
+      active: true,
+      weight: 100,
+      workers: { ready: 1, total: 2 },
+      loaded_at: null,
+      loaded: true,
+    },
+  ],
+  activeVersion: 'v1',
+  isLoading: false,
+  inRepo: true,
+  hasLoaded: true,
+};
+let mockMergedVersions: Omit<typeof loadedVersions, 'activeVersion'> & {
+  activeVersion: string | null;
+} = loadedVersions;
+
+const readyArgs: unknown[][] = [];
+const healthArgs: unknown[][] = [];
+const logsArgs: unknown[][] = [];
+const timelineArgs: unknown[][] = [];
+const configArgs: unknown[][] = [];
+
 vi.mock('../api/hooks', () => ({
   useInstanceName: () => 'Prod',
-  useMergedVersions: () => ({
-    versions: [
-      {
-        version: 'v1',
-        status: 'ready',
-        active: true,
-        weight: 100,
-        workers: { ready: 1, total: 2 },
-        loaded_at: null,
-        loaded: true,
-      },
-    ],
-    activeVersion: 'v1',
-    isLoading: false,
-    inRepo: true,
-    hasLoaded: true,
-  }),
-  useModelReady: () => ({ data: { ready: true } }),
-  useModelHealth: () => ({ data: { healthy_workers: 1, total_workers: 2, workers: [] }, isLoading: false }),
+  useMergedVersions: () => mockMergedVersions,
+  useModelReady: (...args: unknown[]) => {
+    readyArgs.push(args);
+    return { data: { ready: true } };
+  },
+  useModelHealth: (...args: unknown[]) => {
+    healthArgs.push(args);
+    return { data: { healthy_workers: 1, total_workers: 2, workers: [] }, isLoading: false };
+  },
   useHealthSummary: () => ({ data: mockHealthSummary, isLoading: false }),
-  useTimeline: () => mockTimeline,
-  useWorkerLogs: () => mockWorkerLogs,
+  useTimeline: (...args: unknown[]) => {
+    timelineArgs.push(args);
+    return mockTimeline;
+  },
+  useWorkerLogs: (...args: unknown[]) => {
+    logsArgs.push(args);
+    return mockWorkerLogs;
+  },
 }));
 
 vi.mock('../api/config', () => ({
-  useModelConfig: () => ({ data: { config: {}, sources: {}, redacted: [] }, isLoading: false, isError: false }),
+  useModelConfig: (...args: unknown[]) => {
+    configArgs.push(args);
+    return { data: { config: {}, sources: {}, redacted: [] }, isLoading: false, isError: false };
+  },
 }));
 
 vi.mock('../context/InstanceContext', () => ({
@@ -85,6 +111,12 @@ afterEach(() => {
   mockTimeline = { data: undefined, isLoading: false, error: null };
   mockHealthSummary = undefined;
   mockWorkerLogs = { data: undefined, isLoading: false };
+  mockMergedVersions = loadedVersions;
+  readyArgs.length = 0;
+  healthArgs.length = 0;
+  logsArgs.length = 0;
+  timelineArgs.length = 0;
+  configArgs.length = 0;
 });
 
 describe('VersionDetailPage stat row', () => {
@@ -112,6 +144,28 @@ describe('VersionDetailPage stat row', () => {
   it('should_render_dashes_when_no_timeline_point_is_available', () => {
     renderPage();
     expect(screen.getAllByText('-').length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('VersionDetailPage unknown version', () => {
+  it('should_render_not_found_and_disable_version_scoped_polls', () => {
+    mockMergedVersions = {
+      versions: [],
+      activeVersion: null,
+      isLoading: false,
+      inRepo: false,
+      hasLoaded: false,
+    };
+    renderPage();
+
+    expect(screen.getByText('Version not found in the repository')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Playground/ })).toBeNull();
+    // Version-scoped hooks must not poll a version that does not exist.
+    expect(readyArgs.at(-1)?.at(-1)).toBe(false);
+    expect(healthArgs.at(-1)?.at(-1)).toBe(false);
+    expect(logsArgs.at(-1)?.at(-1)).toBe(false);
+    expect(timelineArgs.at(-1)?.at(-1)).toBe(false);
+    expect((configArgs.at(-1)?.[3] as { active?: boolean } | undefined)?.active).toBe(false);
   });
 });
 

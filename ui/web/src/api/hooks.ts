@@ -63,7 +63,7 @@ export function useModels(instanceId: string | null) {
   });
 }
 
-export function useVersions(instanceId: string | null, model: string) {
+export function useVersions(instanceId: string | null, model: string, active = true) {
   return useQuery({
     queryKey: [instanceId, 'versions', model],
     queryFn: async (): Promise<VersionsResponse | null> => {
@@ -75,8 +75,10 @@ export function useVersions(instanceId: string | null, model: string) {
         throw err;
       }
     },
-    // An empty model would poll /v2/models//versions (404) forever.
-    enabled: instanceId !== null && model !== '',
+    // An empty model would poll /v2/models//versions (404) forever. `active`
+    // lets the models page skip the runtime probe for collapsed/unloaded
+    // cards (the repository scan already supplies their rows).
+    enabled: instanceId !== null && model !== '' && active,
     refetchInterval: 10_000,
   });
 }
@@ -140,10 +142,16 @@ export interface MergedVersionsResult extends MergedVersions {
   hasLoaded: boolean;
 }
 
-/** One model's versions: registry state overlaid on the repository scan. */
-export function useMergedVersions(instanceId: string | null, model: string): MergedVersionsResult {
+/** One model's versions: registry state overlaid on the repository scan.
+ * `active=false` keeps repository rows but stops polling the runtime
+ * /versions endpoint (unloaded cards would 404 forever). */
+export function useMergedVersions(
+  instanceId: string | null,
+  model: string,
+  active = true,
+): MergedVersionsResult {
   const repoQuery = useRepoIndex(instanceId);
-  const versionsQuery = useVersions(instanceId, model);
+  const versionsQuery = useVersions(instanceId, model, active);
   const merged = useMemo(
     () =>
       mergeVersionList(

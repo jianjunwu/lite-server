@@ -9,6 +9,8 @@ interface WriteRec {
 interface PickerOptions {
   /** Size of the file already on disk; the resume paths read this first. */
   fileSize?: number;
+  /** Existing file content when the resume check needs to read the prefix. */
+  fileContent?: string;
   /** Fail the first write, as a disk fault would. */
   writeError?: Error;
 }
@@ -39,6 +41,7 @@ function installPicker(opts: PickerOptions = {}) {
   };
   const getFile = vi.fn(async () => {
     order.push('getFile');
+    if (opts.fileContent !== undefined) return new File([opts.fileContent], 'partial');
     return { size: opts.fileSize ?? 0 } as File;
   });
   const picker = vi.fn(async (_opts?: { suggestedName?: string }) => {
@@ -347,13 +350,137 @@ describe('downloadModelPackage', () => {
   });
 
   it('should_fall_back_to_anchor_navigation_without_fs_access_api', async () => {
-    // No showSaveFilePicker installed.
+    // No showSaveFilePicker installed; the URL is preflighted first.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(null, { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
       .mockImplementation(() => {});
     const handle = downloadModelPackage('prod', 'm', '1');
     await handle.promise;
     expect(click).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('HEAD');
+    // A plain anchor cannot be cancelled; do not advertise one.
+    expect(handle.cancellable).toBe(false);
     click.mockRestore();
+  });
+
+  it('should_fail_the_fallback_without_navigating_when_the_preflight_rejects', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: 'not found' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toThrow('HTTP 404');
+    expect(click).not.toHaveBeenCalled();
+    click.mockRestore();
+  });
+
+  it('should_preflight_with_a_ranged_get_when_head_is_unsupported', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null, { status: 405 });
+      return new Response(new Uint8Array([0]), { status: 206 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const ranged = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(ranged.range).toBe('bytes=0-0');
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+});
+
+describe('download resume fingerprint', () => {
+  // SHA-256("01234")
+  const HASH_01234 = 'c565fe03ca9b6242e01dfddefe9bba3d98b270e19cd02fd85ceaf75e2b25bf12';
+
+  it('should_restart_when_a_same_size_file_has_a_different_prefix', async () => {
+    // The stored resume state expects the partial file to start with
+    // "01234"; the user picked a different 5-byte file ("xxxxx"). Size alone
+    // would accept it and splice two artifacts together.
+    const { writes, state, order } = installPicker({ fileContent: 'xxxxx' });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma', prefixHash: HASH_01234 }),
+    );
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(order).toEqual(['pick', 'getFile', 'fetch']);
+    const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect('range' in reqHeaders).toBe(false);
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
+    expect(writes.map((w) => w.position)).toEqual([0]);
+    expect(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))).toBeNull();
+  });
+
+  it('should_resume_when_the_existing_prefix_matches_the_fingerprint', async () => {
+    const { writes, state, order } = installPicker({ fileContent: '01234' });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma', prefixHash: HASH_01234 }),
+    );
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['56789'], {
+        status: 206,
+        headers: { etag: '"e1"', 'content-range': 'bytes 5-9/10', 'content-length': '5' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(reqHeaders['range']).toBe('bytes=5-');
+    expect(state.writableOpts).toEqual([{ keepExistingData: true }]);
+    expect(writes.map((w) => w.position)).toEqual([5]);
+  });
+
+  it('should_persist_the_prefix_fingerprint_when_a_download_pauses', async () => {
+    installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new TextEncoder().encode('01234'));
+            } else {
+              controller.error(new Error('connection reset'));
+            }
+          },
+        }),
+        { headers: { etag: '"e1"', 'content-length': '10' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(downloadModelPackage('prod', 'm', '1').promise).rejects.toThrow();
+
+    const stored = JSON.parse(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))!);
+    expect(stored.offset).toBe(5);
+    expect(stored.prefixHash).toBe(HASH_01234);
   });
 });
