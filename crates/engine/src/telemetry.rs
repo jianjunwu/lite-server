@@ -673,53 +673,8 @@ mod otel {
 pub use otel::{flush, init, shutdown};
 
 #[cfg(all(test, feature = "telemetry"))]
-pub(crate) mod test_support {
-    //! Test-only restoration of the process-global OTel propagator and meter
-    //! provider. Production `init`/`shutdown` intentionally leave the global
-    //! handles installed; unit tests that install them must restore the prior
-    //! state so parallel no-op-propagator tests stay isolated.
-    use opentelemetry::metrics::{Meter, MeterProvider};
-    use opentelemetry::trace::noop::NoopTextMapPropagator;
-    use std::sync::Arc;
-
-    struct SharedMeterProvider(Arc<dyn MeterProvider + Send + Sync>);
-
-    impl MeterProvider for SharedMeterProvider {
-        fn meter_with_scope(&self, scope: opentelemetry::InstrumentationScope) -> Meter {
-            self.0.meter_with_scope(scope)
-        }
-    }
-
-    pub(crate) struct OtelGlobalsGuard {
-        previous_meter: Arc<dyn MeterProvider + Send + Sync>,
-    }
-
-    impl OtelGlobalsGuard {
-        pub(crate) fn capture() -> Self {
-            let previous_meter = opentelemetry::global::meter_provider();
-            Self { previous_meter }
-        }
-    }
-
-    #[cfg(feature = "telemetry")]
-    fn clear_slot<T>(slot: &std::sync::RwLock<Option<T>>) {
-        *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    impl Drop for OtelGlobalsGuard {
-        fn drop(&mut self) {
-            opentelemetry::global::set_text_map_propagator(NoopTextMapPropagator::new());
-            opentelemetry::global::set_meter_provider(SharedMeterProvider(
-                self.previous_meter.clone(),
-            ));
-            #[cfg(feature = "telemetry")]
-            {
-                clear_slot(&super::otel::TRACER_PROVIDER);
-                clear_slot(&super::otel::METER_PROVIDER);
-            }
-        }
-    }
-}
+#[path = "telemetry_test_support.rs"]
+pub(crate) mod test_support;
 
 /// OTel streaming mirror recording — no-op safe (without an SDK or with
 /// telemetry off, the global meter is a no-op, so calls cost nothing). Same
@@ -978,81 +933,7 @@ mod tests {
         super::otel::shutdown().await;
     }
 
-    /// A serve() that ends in the same process as a later serve() must NOT
-    /// shut the provider down: the installed subscriber keeps the OTel layer
-    /// bound to that provider's tracer. `flush` exports what is buffered and
-    /// leaves the provider installed; only `shutdown` clears the slots.
-    #[cfg(feature = "telemetry")]
-    #[tokio::test]
-    #[serial_test::serial(otel)]
-    async fn flush_keeps_the_providers_installed() {
-        let _otel = test_support::OtelGlobalsGuard::capture();
-        let cfg = crate::config::TelemetryConfig {
-            enabled: true,
-            // Never actually dialed: the exporter builds lazily.
-            otlp_endpoint: "http://127.0.0.1:1".to_string(),
-            metrics_enabled: true,
-            ..Default::default()
-        };
-        let _layer = super::otel::init(&cfg);
-        assert!(
-            super::otel::TRACER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-            "init installs the tracer provider"
-        );
-        assert!(
-            super::otel::METER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-            "init installs the meter provider"
-        );
-
-        super::otel::flush().await;
-        assert!(
-            super::otel::TRACER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-            "flush must leave the tracer provider installed for the next serve"
-        );
-        assert!(
-            super::otel::METER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
-            "flush must leave the meter provider installed"
-        );
-
-        super::otel::shutdown().await;
-        assert!(
-            super::otel::TRACER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none(),
-            "shutdown still clears the tracer provider"
-        );
-        assert!(
-            super::otel::METER_PROVIDER
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none(),
-            "shutdown still clears the meter provider"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(otel)]
-    fn extract_returns_empty_context_without_propagator() {
-        use opentelemetry::trace::TraceContextExt;
-        let mut h = http::HeaderMap::new();
-        h.insert("traceparent", "00-..".parse().unwrap());
-        let cx = extract(&h);
-        // No propagator → no active span extracted.
-        assert!(!cx.span().span_context().is_valid());
-    }
+    include!("telemetry_provider_tests.rs");
 
     #[test]
     #[serial_test::serial(otel)]

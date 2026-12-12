@@ -22,7 +22,7 @@
     },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
-      "lines": 3305,
+      "lines": 3257,
       "owner": "E7"
     },
     "crates/engine/src/worker/lifecycle.rs": {
@@ -42,7 +42,7 @@
     },
     "crates/transport-grpc/src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3135,
+      "lines": 3117,
       "owner": "H15"
     },
     "crates/transport-http/src/http/handlers/admin.rs": {
