@@ -476,3 +476,10 @@ cargo build --release --features telemetry
 # 4. Send a request with a traceparent; observe the `http.server` → `inference`
 #    span chain in Jaeger/Tempo, correlated by trace_id with server logs.
 ```
+
+## Bundled examples
+
+A self-contained Prometheus + Grafana starter bundle lives in
+[examples/observability/](examples/observability/): a scrape config, recording
+and alert rules, a Grafana dashboard, and a Compose stack. It uses the metric
+names documented above.

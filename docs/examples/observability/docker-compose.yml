@@ -1,0 +1,72 @@
+# Self-contained Prometheus + Grafana stack for lite-server.
+#
+# Host port expectations:
+#   - lite-server dedicated metrics listener: 8002 (server.metrics_port)
+#   - Prometheus UI: 9090
+#   - Grafana UI:    3000
+#
+# Prometheus scrapes `host.docker.internal:8002`. On Linux the extra_hosts
+# mapping below resolves that name to the Docker host. If lite-server runs in
+# this Compose project instead, change the target in prometheus.yml to
+# `lite-server:8002` and attach it to the same network.
+#
+# The metrics listener is plaintext and unauthenticated by design. Do not
+# publish 8002 beyond a trusted network; bind metrics.host to a private
+# interface and restrict access with a firewall or security group.
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana-dashboard.json:/var/lib/grafana/dashboards/lite-server-observability.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  # Optional: OTLP collector for the opt-in telemetry pipeline. Build the
+  # server with `--features telemetry` and set `telemetry.enabled: true` plus
+  # `telemetry.otlp_endpoint: http://otel-collector:4317`.
+  #
+  # otel-collector:
+  #   image: otel/opentelemetry-collector-contrib:0.111.0
+  #   command: ["--config=/etc/otelcol/config.yaml"]
+  #   volumes:
+  #     - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+  #   ports:
+  #     - "4317:4317"
+  #
+  # Optional: Loki for logs. Point an OTel logs pipeline or Promtail at it.
+  #
+  # loki:
+  #   image: grafana/loki:3.2.1
+  #   ports:
+  #     - "3100:3100"
+
+volumes:
+  prometheus-data:
+  grafana-data:

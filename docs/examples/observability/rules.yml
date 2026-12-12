@@ -1,0 +1,277 @@
+# Recording and alerting rules for lite-server.
+#
+# Every series here is emitted by lite-server's Prometheus registry. The
+# `liteserver:` prefix marks recording rules (a Prometheus convention), not a
+# metric emitted by the server.
+#
+# Thresholds are deliberately conservative starting points. The availability
+# SLO is 99.9% (0.1% error budget) over 30 days; burn-rate alerts use the
+# standard 14.4x (1h/5m) fast and 6x (6h/30m) slow multi-window pairs.
+# Adjust the `0.001` budget factor and the latency/queue/RSS thresholds to the
+# service tier before production use.
+
+groups:
+  - name: lite-server-recording
+    interval: 15s
+    rules:
+      # Request throughput and error ratio. `5xx` is the availability SLO
+      # error class; `4xx` traffic (including 429 overload rejections) is
+      # tracked separately in the dashboard.
+      - record: liteserver:requests:rate5m
+        expr: sum(rate(liteserver_requests_total[5m]))
+
+      - record: liteserver:requests:rate1h
+        expr: sum(rate(liteserver_requests_total[1h]))
+
+      - record: liteserver:errors:ratio5m
+        expr: |
+          sum(rate(liteserver_requests_total{status="5xx"}[5m]))
+          /
+          clamp_min(sum(rate(liteserver_requests_total[5m])), 1e-9)
+
+      - record: liteserver:errors:ratio30m
+        expr: |
+          sum(rate(liteserver_requests_total{status="5xx"}[30m]))
+          /
+          clamp_min(sum(rate(liteserver_requests_total[30m])), 1e-9)
+
+      - record: liteserver:errors:ratio1h
+        expr: |
+          sum(rate(liteserver_requests_total{status="5xx"}[1h]))
+          /
+          clamp_min(sum(rate(liteserver_requests_total[1h])), 1e-9)
+
+      - record: liteserver:errors:ratio6h
+        expr: |
+          sum(rate(liteserver_requests_total{status="5xx"}[6h]))
+          /
+          clamp_min(sum(rate(liteserver_requests_total[6h])), 1e-9)
+
+      # End-to-end request latency. Note that streaming requests are recorded
+      # here at close, so long streams dominate the tail; use the TTFT/TBT
+      # rules for stream responsiveness.
+      - record: liteserver:latency_p95_5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(liteserver_request_duration_seconds_bucket[5m])))
+
+      - record: liteserver:latency_p99_5m
+        expr: histogram_quantile(0.99, sum by (le) (rate(liteserver_request_duration_seconds_bucket[5m])))
+
+      # Queue and concurrency signals.
+      - record: liteserver:queue_depth:sum
+        expr: sum(liteserver_queue_depth)
+
+      # GIE/EPP-compatible mirror of queue depth. The namespace is
+      # metrics.metric_namespace (default `liteserver`); update this rule if
+      # the namespace is reconfigured.
+      - record: liteserver:total_queued_requests:sum
+        expr: sum(liteserver:total_queued_requests)
+
+      - record: liteserver:in_flight:sum
+        expr: sum(liteserver_in_flight_requests)
+
+      - record: liteserver:worker_saturation:max
+        expr: max(liteserver_worker_saturation)
+
+      - record: liteserver:active_workers:sum
+        expr: sum(liteserver_active_workers)
+
+      # Streaming responsiveness.
+      - record: liteserver:ttft_p99_5m
+        expr: histogram_quantile(0.99, sum by (le) (rate(liteserver_streaming_ttft_seconds_bucket[5m])))
+
+      - record: liteserver:tbt_p99_5m
+        expr: histogram_quantile(0.99, sum by (le) (rate(liteserver_streaming_tbt_seconds_bucket[5m])))
+
+      # Retry, ejection, and respawn activity.
+      - record: liteserver:retries:rate5m
+        expr: sum(rate(liteserver_retries_total[5m]))
+
+      - record: liteserver:ejections:rate5m
+        expr: sum(rate(liteserver_worker_ejections_total[5m]))
+
+      - record: liteserver:respawns:rate5m
+        expr: sum(rate(liteserver_worker_respawns_total[5m]))
+
+      - record: liteserver:respawn_failures:rate5m
+        expr: sum(rate(liteserver_worker_respawn_failures_total[5m]))
+
+      - record: liteserver:warmup_failures:rate15m
+        expr: sum(rate(liteserver_model_warmup_total{status=~"failure|timeout"}[15m]))
+
+      # Worker memory (live workers only; dead workers are dropped at scrape).
+      - record: liteserver:worker_rss_bytes:sum
+        expr: sum(liteserver_workers_resident_memory_bytes)
+
+      # Number of loaded versions that are not serving. A failed version is
+      # reported as 0 by liteserver_model_ready and is not purged, so it stays
+      # visible here.
+      - record: liteserver:models_not_ready
+        expr: count(max by (model, version) (liteserver_model_ready) == 0)
+
+  - name: lite-server-availability
+    rules:
+      - alert: LiteServerScrapeDown
+        expr: up{job="lite-server"} == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server metrics target is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for 3m. Check the server process, metrics listener bind address, and network reachability."
+
+      - alert: LiteServerMetricsMissing
+        expr: absent(liteserver_info) and on() (up{job="lite-server"} == 1)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server is reachable but emits no metrics"
+          description: "The target is up but liteserver_info is absent. The registry may be empty or the endpoint is not serving the expected Prometheus text format."
+
+      - alert: LiteServerAvailabilityBurnRateFast
+        expr: |
+          liteserver:errors:ratio1h > (14.4 * 0.001)
+          and
+          liteserver:errors:ratio5m > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server is burning its 99.9% error budget fast"
+          description: "5xx ratio is {{ $value | humanizePercentage }} (1h window), above the 14.4x fast-burn threshold for a 99.9% SLO. Two windows must both breach before firing."
+
+      - alert: LiteServerAvailabilityBurnRateSlow
+        expr: |
+          liteserver:errors:ratio6h > (6 * 0.001)
+          and
+          liteserver:errors:ratio30m > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server is burning its 99.9% error budget slowly"
+          description: "5xx ratio is {{ $value | humanizePercentage }} (6h window), above the 6x slow-burn threshold for a 99.9% SLO. The 30m window must also breach."
+
+  - name: lite-server-latency
+    rules:
+      - alert: LiteServerLatencyP99High
+        expr: liteserver:latency_p99_5m > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server p99 request latency is above 2s"
+          description: "p99 end-to-end latency is {{ $value | humanizeDuration }} over 5m. Streaming requests close into the same histogram, so investigate both unary and stream tails."
+
+      - alert: LiteServerStreamingTTFTP99High
+        expr: liteserver:ttft_p99_5m > 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server streaming TTFT p99 is above 5s"
+          description: "Time to first token p99 is {{ $value | humanizeDuration }}. Check model load state, cold starts, and worker/GPU contention."
+
+      - alert: LiteServerStreamingTBTP99High
+        expr: liteserver:tbt_p99_5m > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server streaming TBT p99 is above 1s"
+          description: "Time between tokens p99 is {{ $value | humanizeDuration }}. Sustained slow decode usually indicates capacity pressure or downstream backpressure."
+
+  - name: lite-server-capacity
+    rules:
+      - alert: LiteServerQueueBacklog
+        expr: liteserver:queue_depth:sum > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server queue backlog is above 100"
+          description: "Aggregate queue depth is {{ $value }} for 10m. Compare with alerts.queue_depth_warning (default 100) and scale workers or reduce load."
+
+      - alert: LiteServerQueueBacklogCritical
+        expr: liteserver:queue_depth:sum > 500
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server queue backlog is above 500"
+          description: "Aggregate queue depth is {{ $value }} for 5m, at the default alerts.queue_depth_critical threshold. Requests are likely timing out or rejecting soon."
+
+      - alert: LiteServerWorkerSaturation
+        expr: liteserver:worker_saturation:max >= 1 and liteserver:queue_depth:sum > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server workers are saturated while a backlog exists"
+          description: "The hottest worker has {{ $value }} concurrent batches and the queue is non-empty for 10m. Add workers or reduce batch pressure."
+
+      - alert: LiteServerNoActiveWorkers
+        expr: liteserver:active_workers:sum == 0 and liteserver:requests:rate5m > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server has no active workers while receiving traffic"
+          description: "All inference workers are gone but request rate is non-zero. Check worker crashes, respawn failures, and model state."
+
+  - name: lite-server-resilience
+    rules:
+      - alert: LiteServerRetryRateHigh
+        expr: |
+          (liteserver:retries:rate5m / clamp_min(liteserver:requests:rate5m, 1e-9)) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server retry ratio is above 5%"
+          description: "Retries are {{ $value | humanizePercentage }} of requests for 10m. A high retry ratio amplifies load and often precedes ejection."
+
+      - alert: LiteServerWorkerEjections
+        expr: liteserver:ejections:rate5m > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server is ejecting workers"
+          description: "Worker ejections are occurring ({{ $value }} per second) for 5m. Inspect worker errors and the ejection backoff."
+
+      - alert: LiteServerWorkerRespawnFailures
+        expr: liteserver:respawn_failures:rate5m > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lite-server worker respawns are failing"
+          description: "Failed respawn attempts are occurring ({{ $value }} per second) for 5m. A slot that cannot come back stays out of the pool; check worker startup logs and resource limits."
+
+      - alert: LiteServerWarmupFailures
+        expr: liteserver:warmup_failures:rate15m > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server warmup runs are failing or timing out"
+          description: "Warmup failures/timeouts are occurring for 5m. A failed load-time warmup leaves the version not ready; a failed respawn re-warm force-ejects the slot."
+
+      - alert: LiteServerModelNotReady
+        expr: max by (model, version) (liteserver_model_ready) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server model {{ $labels.model }} version {{ $labels.version }} is not ready"
+          description: "liteserver_model_ready has been 0 for 15m. The version is Pending/Loading/WarmingUp/Failed/Unloading; a stuck warmup or failed load is the usual cause."
+
+      - alert: LiteServerWorkerRSSHigh
+        expr: liteserver:worker_rss_bytes:sum > 8e9
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "lite-server aggregate worker RSS is above 8 GiB"
+          description: "Summed live-worker RSS is {{ $value | humanizeBytes }} for 15m. This threshold is illustrative; set it from host/GPU memory headroom."
