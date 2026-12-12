@@ -561,6 +561,14 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
     # per-session resources (on_close is exception-isolated).
     for sid, entry in list(active_streams.items()):
         if isinstance(entry, _BidiSession):
+            # The snapshot predates the awaits below: a grace timer may have
+            # terminalized this session (and fired its hooks) while an earlier
+            # session was being swept. Re-check ownership and claim the hooks
+            # synchronously before the first await; otherwise both paths fire
+            # on_close / on_stream_close for one stream.
+            if active_streams.get(sid) is not entry or not _claim_bidi_terminal(entry):
+                active_streams.pop(sid, None)
+                continue
             entry.closed = True
             await _close_bidi_quietly(entry.on_close, entry.ctx, sid, log)
             # Mirror decoupled/uni shutdown: the stream is terminal, so the
@@ -570,6 +578,12 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
             active_streams.pop(sid, None)
         elif isinstance(entry, _DecoupledSession):
+            # A background push may have closed/cancelled the session (and
+            # fired "done"/"cancel") while an earlier session was being
+            # swept. Its terminal paths pop the session, so a missing entry
+            # means it already terminated; do not fire the hook again.
+            if active_streams.get(sid) is not entry:
+                continue
             # Signal the decoupled sender so the model's push loop can
             # release resources (cooperative cancel, no StreamDone).
             entry.sender.cancel()
@@ -917,6 +931,7 @@ from lite_server.worker.dispatch import (  # noqa: E402,F401
 from lite_server.worker.cb_loop import CBLoop, run_cb_loop  # noqa: E402,F401
 from lite_server.worker.streaming import (  # noqa: E402,F401
     _BidiSession,
+    _claim_bidi_terminal,
     _close_bidi_quietly,
     _consume_stream,
     _DecoupledSession,

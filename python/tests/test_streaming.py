@@ -20,6 +20,7 @@ from lite_server.proto import (
     Request,
     Response,
     RequestMeta as ProtoMeta,
+    StopRequest,
     StreamCancel,
     StreamClose,
     StreamOpen,
@@ -1711,6 +1712,167 @@ class TestBidiGraceCancel:
         assert calls == ["done"], (
             "the deferred hard close fired after the session ended normally")
         assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_shutdown_sweep_does_not_double_fire_grace_session(self):
+        """The shutdown sweep must not re-fire hooks for a grace-window
+        session whose timer already took over while the sweep was awaiting
+        an earlier session.
+
+        The sweep snapshots ``active_streams`` and awaits each entry in turn.
+        While it awaits session A, B's grace timer fires, terminalizes B and
+        schedules the deferred hard close. The sweep must notice B was
+        claimed (not trust the stale snapshot) or B's on_close /
+        on_stream_close fire twice.
+        """
+        calls = []
+        closed = {"a": 0, "b": 0}
+        b_hooks_fired = asyncio.Event()
+
+        class SlowCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            async def on_close(self):
+                closed["a"] += 1
+                # Hold the sweep until B's grace timer has terminalized B.
+                await asyncio.wait_for(b_hooks_fired.wait(), 5)
+
+        class FastCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            def on_close(self):
+                closed["b"] += 1
+                b_hooks_fired.set()
+
+        handlers = iter([SlowCloseH(), FastCloseH()])
+
+        class TwoSessionAPI(EchoAPI):
+            def bidi_stream(self):
+                return next(handlers)
+
+        api = TwoSessionAPI()
+
+        async def recorder(ctx, reason):
+            calls.append((ctx.meta.request_id, reason))
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+
+        def _open_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        sock = _LoopSocket([
+            _open_with_meta("a", "a"),
+            _open_with_meta("b", "b"),
+            Request(stream=StreamRequest(
+                stream_id="b",
+                cancel=StreamCancel(reason="recycle", grace_ms=50),
+            )).SerializeToString(),
+            Request(stop=StopRequest()).SerializeToString(),
+        ])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert closed == {"a": 1, "b": 1}
+        assert [reason for rid, reason in calls if rid == "b"] == ["cancel"]
+        assert [reason for rid, reason in calls if rid == "a"] == ["cancel"]
+        # A cancel is terminal without a Done/Error frame for either session.
+        assert not any(
+            _is_done(r, sid) or _is_error(r, sid)
+            for r in sock.sent for sid in ("a", "b")
+        )
+
+    @pytest.mark.asyncio
+    async def test_shutdown_sweep_does_not_reclose_decoupled_session(self):
+        """A decoupled session that finishes (sender.close) while the sweep
+        awaits an earlier session must not be swept again: its close already
+        sent Done and fired on_stream_close("done")."""
+        calls = []
+        a_entered = asyncio.Event()
+        b_closed = asyncio.Event()
+
+        class SlowCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            async def on_close(self):
+                # Yield to the decoupled push task and wait for its close.
+                a_entered.set()
+                await asyncio.wait_for(b_closed.wait(), 5)
+
+        class BidiAPI(EchoAPI):
+            def bidi_stream(self):
+                return SlowCloseH()
+
+        class DecoupledAPI(BidiAPI):
+            async def predict_decoupled(self, data, sender):
+                async def _push():
+                    await a_entered.wait()
+                    await sender.close()
+                    b_closed.set()
+
+                asyncio.create_task(_push())
+
+        api = DecoupledAPI()
+
+        async def recorder(ctx, reason):
+            calls.append((ctx.meta.request_id, reason))
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+
+        def _open_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        def _decoupled_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        decoupled=True,
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        sock = _LoopSocket([
+            _open_with_meta("a", "a"),
+            _decoupled_with_meta("b", "b"),
+            Request(stop=StopRequest()).SerializeToString(),
+        ])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert [reason for rid, reason in calls if rid == "b"] == ["done"]
+        assert [reason for rid, reason in calls if rid == "a"] == ["cancel"]
+        assert sum(1 for r in sock.sent if _is_done(r, "b")) == 1
 
 
 # ---------------------------------------------------------------------------

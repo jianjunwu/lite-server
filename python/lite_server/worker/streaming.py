@@ -265,7 +265,10 @@ class _BidiSession:
     sending frames, re-running on_close, or re-firing on_stream_close.
     """
 
-    __slots__ = ("handler", "on_chunk", "on_close", "ctx", "closed", "chunk_count", "scope")
+    __slots__ = (
+        "handler", "on_chunk", "on_close", "ctx", "closed", "chunk_count",
+        "scope", "grace_handle", "hooks_fired",
+    )
 
     def __init__(self, handler, on_chunk, on_close, ctx: RequestContext,
                  scope: "_MetricScope | None" = None):
@@ -274,6 +277,12 @@ class _BidiSession:
         self.on_close = on_close
         self.ctx = ctx
         self.closed = False
+        # Pending hard-cancel timer while the session sits in a grace window.
+        self.grace_handle: asyncio.TimerHandle | None = None
+        # One-shot ownership of the terminal hooks (on_close +
+        # on_stream_close). The shutdown sweep and the grace timer can both
+        # reach the same session, so the first claim wins.
+        self.hooks_fired = False
         # Per-stream output chunk count (on_chunk outputs + final chunk,
         # reported at close).
         self.chunk_count = 0
@@ -483,6 +492,26 @@ async def _close_bidi_quietly(on_close, ctx, stream_id, log) -> Any:
         return None
 
 
+def _claim_bidi_terminal(session: _BidiSession) -> bool:
+    """Atomically claim a bidi session's terminal hooks.
+
+    Returns True for the first caller and False for every later one. The
+    claim must run synchronously before the caller's first await: the
+    shutdown sweep awaits each session's hooks while grace timers keep
+    firing, so a membership check alone cannot prevent the timer and the
+    sweep from both terminalizing the same session. Claiming also disarms a
+    pending grace timer, since the winner now owns the terminal transition.
+    """
+    if session.hooks_fired:
+        return False
+    session.hooks_fired = True
+    handle = session.grace_handle
+    if handle is not None:
+        handle.cancel()
+        session.grace_handle = None
+    return True
+
+
 async def _finish_bidi_cancel(pipe, session: _BidiSession, stream_id: str,
                               log: logging.Logger) -> None:
     """Complete a deferred hard cancel: balance on_close, then the
@@ -647,6 +676,8 @@ async def _handle_stream_async(
                 if isinstance(entry, _DecoupledSession):
                     entry.sender.cancel(reason=reason, grace_ms=grace_ms)
                 elif isinstance(entry, _BidiSession):
+                    if entry.grace_handle is not None:
+                        return  # already inside a grace window
                     # A bidi session has no sender to flag; mark it closed so
                     # a chunk/postprocess that resumes from an await drops its
                     # late output instead of writing to a recycled stream.
@@ -661,13 +692,19 @@ async def _handle_stream_async(
                         # then the hard close must not fire a second hook.
                         if active_streams.get(sid) is not session:
                             return
+                        # The shutdown sweep may have claimed this session
+                        # while awaiting another one; only one owner fires.
+                        if not _claim_bidi_terminal(session):
+                            active_streams.pop(sid, None)
+                            return
                         active_streams.pop(sid, None)
                         _schedule_stream_close(
                             _finish_bidi_cancel(pipeline, session, sid, log),
                             log, sid, "grace cancel",
                         )
 
-                    loop.call_later(grace_ms / 1000, _deferred_bidi_cancel)
+                    entry.grace_handle = loop.call_later(
+                        grace_ms / 1000, _deferred_bidi_cancel)
                     log.info("bidi stream %s grace-cancel (%s, %dms)",
                              stream_id, reason, grace_ms)
                 elif isinstance(entry, asyncio.Task):
@@ -682,6 +719,10 @@ async def _handle_stream_async(
             pipe = _get_pipeline(lit_api)
             if isinstance(entry, _BidiSession):
                 entry.closed = True  # terminal flag: in-flight chunk processing stops
+                # A grace timer may still be armed; the first terminal owner
+                # fires the hooks, and claiming disarms that timer.
+                if not _claim_bidi_terminal(entry):
+                    return
                 with _scope_ctx(entry.scope):
                     on_close_output = await _close_bidi_quietly(
                         entry.on_close, entry.ctx, stream_id, log
