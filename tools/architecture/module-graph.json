@@ -602,6 +602,10 @@
       "engine::metrics"
     ],
     [
+      "engine::telemetry_provider_tests",
+      "engine::config"
+    ],
+    [
       "engine::transport",
       "engine::error"
     ],
