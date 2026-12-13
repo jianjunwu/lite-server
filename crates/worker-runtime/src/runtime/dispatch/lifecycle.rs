@@ -64,6 +64,19 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::not_implemented("continuous batching"),
             ));
         };
+        // A duplicate uid would overwrite the map entry and drop the prior
+        // CbSequence, orphaning whatever the backend prefilled for it (there
+        // is no per-sequence backend teardown). Reject the duplicate so the
+        // live sequence and its backend state stay consistent.
+        if cb.active.contains_key(&uid) {
+            return Outcome::Reply(error_response(
+                uid,
+                &BackendError::bad_request(
+                    "a continuous-batching sequence with this uid is already active",
+                )
+                .with_code("duplicate_sequence"),
+            ));
+        }
         let seq = SequenceId::new(cb.next_seq);
         cb.next_seq += 1;
         let mut sequence = CbSequence {

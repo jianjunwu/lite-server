@@ -486,6 +486,46 @@ async fn cb_add_prefill_error_replies_once_and_leaves_no_sequence() {
 }
 
 #[tokio::test]
+async fn cb_add_duplicate_uid_is_rejected_and_keeps_the_live_sequence() {
+    let (state, _outbound, _rx) = cb_prefill_fault_harness();
+
+    let first = state
+        .handle_cb_add(
+            "cb-dup".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 1}"#),
+            },
+        )
+        .await;
+    assert!(matches!(first, Outcome::Consumed), "first add registers");
+
+    // A second add for the same uid must not replace the live sequence: the
+    // overwrite would drop its backend prefill state with no teardown path.
+    let outcome = state
+        .handle_cb_add(
+            "cb-dup".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 2}"#),
+            },
+        )
+        .await;
+    let single = cb_single_of(outcome);
+    assert_eq!(single.status_code, 400);
+    let body: Value = serde_json::from_slice(&single.data).expect("error body JSON");
+    assert_eq!(body["error"]["code"], "duplicate_sequence");
+
+    let guard = state.cb.lock().await;
+    let cb = guard.as_ref().expect("cb state");
+    assert_eq!(cb.active.len(), 1, "the live sequence must survive");
+    assert!(
+        cb.active.get("cb-dup").expect("live sequence").prefilled,
+        "the surviving sequence keeps its prefilled state"
+    );
+}
+
+#[tokio::test]
 async fn file_changed_busy_backend_falls_back_without_waiting() {
     let h = cb_harness(None);
     // Uni-streams retain this guard for their whole lifetime. The reload

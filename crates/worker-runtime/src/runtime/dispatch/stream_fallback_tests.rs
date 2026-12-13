@@ -39,6 +39,11 @@ impl Backend for UnaryOnlyProbe {
         if input.get("fail").and_then(Value::as_bool).unwrap_or(false) {
             return Err(BackendError::model_error(422, "predict rejected").with_code("rejected"));
         }
+        // Park so a request deadline must abort the inline fallback; only the
+        // deadline tests send `slow`, so the other fallback tests stay fast.
+        if input.get("slow").and_then(Value::as_bool).unwrap_or(false) {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
         let value = input.get("input").and_then(Value::as_i64).unwrap_or(0);
         Ok(StageOutcome::Value(json!({ "output": value * 2 })))
     }
@@ -208,17 +213,37 @@ async fn open_raw_and_collect<B: Backend>(
     stream_id: &str,
     data: &[u8],
 ) -> Vec<pb::Response> {
+    open_raw_with_meta_and_collect(h, stream_id, data, pb::RequestMeta::default()).await
+}
+
+/// Spawn an open carrying explicit meta (for example a deadline) and collect
+/// frames through the terminal one. Spawned so a fallback whose predict runs
+/// until the deadline cannot block the collector.
+async fn open_raw_with_meta_and_collect<B: Backend>(
+    h: &FallbackHarness<B>,
+    stream_id: &str,
+    data: &[u8],
+    meta: pb::RequestMeta,
+) -> Vec<pb::Response> {
     let state = h.state.clone();
     let outbound = h.outbound.clone();
     let action = pb::stream_request::Action::Open(pb::StreamOpen {
         data: Bytes::copy_from_slice(data),
-        meta: Some(pb::RequestMeta::default()),
+        meta: Some(meta),
         decoupled: None,
         bidi: None,
     });
     let request = stream_request(stream_id, action);
-    state.handle_stream(request, &outbound).await;
+    tokio::spawn(async move {
+        state.handle_stream(request, &outbound).await;
+    });
+    collect_frames_until_terminal(h).await
+}
 
+/// Poll the harness channel until a Done or Error terminal frame arrives.
+async fn collect_frames_until_terminal<B: Backend>(
+    h: &FallbackHarness<B>,
+) -> Vec<pb::Response> {
     let mut frames = Vec::new();
     loop {
         // The open is fully handled once the terminal frame arrived; poll
@@ -405,5 +430,202 @@ async fn declared_stream_with_the_default_impl_surfaces_the_error() {
             .unwrap_or_default()
             .contains("stream"),
         "the unsupported stream failure surfaces: {body}"
+    );
+}
+
+#[tokio::test]
+async fn decoupled_open_without_the_capability_errors_and_closes_once() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = fallback_harness(
+        UnaryOnlyProbe,
+        vec![Arc::new(FallbackProbe {
+            events: Arc::clone(&events),
+            override_body: None,
+        })],
+    );
+
+    // UnaryOnlyProbe does not declare decoupled: the core should not route
+    // these opens to it, but when one arrives the runtime must answer with one
+    // terminal error and one close hook, never a silent Done.
+    let state = h.state.clone();
+    let outbound = h.outbound.clone();
+    let action = pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::from_static(br#"{"input": 1}"#),
+        meta: Some(pb::RequestMeta::default()),
+        decoupled: Some(true),
+        bidi: None,
+    });
+    tokio::spawn(async move {
+        state
+            .handle_stream(stream_request("s-no-decoupled", action), &outbound)
+            .await;
+    });
+
+    let frames = collect_frames_until_terminal(&h).await;
+    assert_eq!(frames.len(), 1, "one terminal error frame: {frames:?}");
+    let body = stream_error_body(&frames[0]);
+    assert_eq!(body["error"]["type"], "not_implemented");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["on_error", "close:Error"],
+        "the open failure drives on_error and on_stream_close exactly once"
+    );
+}
+
+/// Declares `decoupled` but keeps the default (unsupported)
+/// `predict_decoupled`: the runtime must surface that error, not turn the
+/// sender drop into a silent Done.
+struct AdvertisedDecoupledProbe;
+
+impl Backend for AdvertisedDecoupledProbe {
+    type Input = Value;
+    type Output = Value;
+    type BatchedInput = ();
+    type BatchedOutput = ();
+    const CAPABILITIES: CapabilitySet = CapabilitySet {
+        unary: true,
+        decoupled: true,
+        ..CapabilitySet::none()
+    };
+
+    async fn decode_request(
+        &self,
+        request: InboundRequest,
+        _ctx: &RequestContext,
+    ) -> Result<StageOutcome<Self::Input>, BackendError> {
+        Ok(StageOutcome::Value(match request.payload {
+            InboundPayload::Json(value) => value,
+            _ => Value::Null,
+        }))
+    }
+
+    async fn predict(
+        &self,
+        input: Self::Input,
+        _ctx: &RequestContext,
+    ) -> Result<StageOutcome<Self::Output>, BackendError> {
+        Ok(StageOutcome::Value(input))
+    }
+
+    async fn encode_response(
+        &self,
+        output: Self::Output,
+        _ctx: &RequestContext,
+    ) -> Result<WorkerResponse, BackendError> {
+        WorkerResponse::json(&output).map_err(|error| BackendError::internal(error.to_string()))
+    }
+}
+
+/// Records the close reason for [`AdvertisedDecoupledProbe`].
+struct DecoupledCloseRecorder(Arc<Mutex<Vec<StreamCloseReason>>>);
+
+#[async_trait::async_trait]
+impl Callback<AdvertisedDecoupledProbe> for DecoupledCloseRecorder {
+    async fn on_stream_close(&self, _ctx: &RequestContext, reason: StreamCloseReason) {
+        self.0.lock().unwrap().push(reason);
+    }
+}
+
+#[tokio::test]
+async fn advertised_decoupled_without_an_impl_errors_instead_of_done() {
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let h = fallback_harness(
+        AdvertisedDecoupledProbe,
+        vec![Arc::new(DecoupledCloseRecorder(Arc::clone(&closes)))],
+    );
+
+    let state = h.state.clone();
+    let outbound = h.outbound.clone();
+    let action = pb::stream_request::Action::Open(pb::StreamOpen {
+        data: Bytes::from_static(br#"{"input": 1}"#),
+        meta: Some(pb::RequestMeta::default()),
+        decoupled: Some(true),
+        bidi: None,
+    });
+    tokio::spawn(async move {
+        state
+            .handle_stream(stream_request("s-bad-decoupled", action), &outbound)
+            .await;
+    });
+
+    let frames = collect_frames_until_terminal(&h).await;
+    assert_eq!(frames.len(), 1, "one terminal error frame: {frames:?}");
+    let body = stream_error_body(&frames[0]);
+    assert_eq!(body["error"]["type"], "not_implemented");
+    assert_eq!(
+        *closes.lock().unwrap(),
+        vec![StreamCloseReason::Error],
+        "the unsupported impl closes with Error exactly once"
+    );
+}
+
+#[tokio::test]
+async fn fallback_open_with_a_spent_deadline_cuts_before_predict() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = fallback_harness(
+        UnaryOnlyProbe,
+        vec![Arc::new(FallbackProbe {
+            events: Arc::clone(&events),
+            override_body: None,
+        })],
+    );
+
+    let frames = open_raw_with_meta_and_collect(
+        &h,
+        "s-fallback-past",
+        br#"{"slow": true}"#,
+        pb::RequestMeta {
+            deadline_unix_ns: Some(now_ns() - 1_000_000),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert_eq!(frames.len(), 1, "only the deadline terminal: {frames:?}");
+    let body = stream_error_body(&frames[0]);
+    assert_eq!(body["error"]["type"], "deadline_exceeded");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["close:Deadline"],
+        "the close hook observes the deadline cut exactly once"
+    );
+}
+
+#[tokio::test]
+async fn fallback_open_cuts_a_running_predict_at_the_deadline() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let h = fallback_harness(
+        UnaryOnlyProbe,
+        vec![Arc::new(FallbackProbe {
+            events: Arc::clone(&events),
+            override_body: None,
+        })],
+    );
+
+    let started = std::time::Instant::now();
+    let frames = open_raw_with_meta_and_collect(
+        &h,
+        "s-fallback-deadline",
+        br#"{"slow": true}"#,
+        pb::RequestMeta {
+            // Long enough that startup overhead under load cannot spend it
+            // before decode, short enough that the sleeping predict is cut.
+            deadline_unix_ns: Some(now_ns() + 300_000_000),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the inline predict must be aborted at the deadline, not run to completion"
+    );
+    assert_eq!(frames.len(), 1, "only the deadline terminal: {frames:?}");
+    let body = stream_error_body(&frames[0]);
+    assert_eq!(body["error"]["type"], "deadline_exceeded");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["before_decode_request", "after_decode_request", "close:Deadline"],
+        "the deadline cut drops the predict and closes exactly once"
     );
 }

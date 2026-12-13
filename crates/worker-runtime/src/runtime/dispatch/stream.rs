@@ -309,6 +309,28 @@ impl<B: Backend> RuntimeState<B> {
             self.take_pending_commands(&stream_id);
         }
         if open.decoupled.unwrap_or(false) {
+            // Python parity (`not pipe.has_predict_decoupled`): a model that
+            // does not implement the decoupled push API answers the open with
+            // one explicit terminal error. Routing it through the shared
+            // open-failure tail (rather than the backend's default
+            // `predict_decoupled` error, whose event can lose a race against
+            // the sender drop) guarantees the error frame and exactly one
+            // `on_stream_close("error")`. A cancel that beat the open still
+            // wins and stays silent.
+            if !B::CAPABILITIES.decoupled {
+                if matches!(self.take_opening(&stream_id), Some(OpeningMark::Cancelled)) {
+                    return;
+                }
+                self.fail_stream_open(
+                    &stream_id,
+                    request.meta,
+                    &BackendError::not_implemented("predict_decoupled"),
+                    false,
+                    outbound,
+                )
+                .await;
+                return;
+            }
             self.open_decoupled(stream_id, request, outbound).await;
             return;
         }
@@ -479,10 +501,13 @@ impl<B: Backend> RuntimeState<B> {
     /// (Python `stream_predict` fallback parity): the full unary pipeline
     /// runs once, the response ships as a single `is_final` chunk, and Done
     /// follows. The stream never registers as active — Python runs the
-    /// fallback inline in the open handler, so a cancel finds nothing to
-    /// reclaim and no mid-predict cancellation or deadline cut applies. A
-    /// `on_error`-overridden response still ships chunk + Done, but close
-    /// hooks observe `Error` (Python `ctx.error_overridden`).
+    /// fallback inline in the open handler — but the request deadline still
+    /// applies: a spent deadline cuts before any backend work, and a deadline
+    /// that elapses mid-predict drops the inline future to abort it. Either
+    /// cut emits the same terminal deadline frame as the uni/typed shapes and
+    /// fires the Deadline close hook exactly once. A `on_error`-overridden
+    /// response still ships chunk + Done, but close hooks observe `Error`
+    /// (Python `ctx.error_overridden`).
     pub(super) async fn open_predict_fallback(
         &self,
         stream_id: String,
@@ -493,9 +518,38 @@ impl<B: Backend> RuntimeState<B> {
         // Python parity: the predict fallback tags its ctx `mode="stream"`,
         // so per-chunk output hooks treat it like any other stream.
         ctx.mode = RequestMode::Stream;
+        // Clone the meta: the inline pipeline holds `&mut ctx`, so the
+        // deadline wait cannot borrow it concurrently.
+        let meta = ctx.meta.clone();
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-        match pipeline.run_unary_tracked(request, &mut ctx).await {
+
+        if deadline_passed(&meta) {
+            outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
+            pipeline
+                .notify_stream_close(&ctx, StreamCloseReason::Deadline)
+                .await;
+            return;
+        }
+
+        // Boxed so dropping the future after a deadline cut ends its `&mut
+        // ctx` borrow and actually aborts the inline predict.
+        let mut run = Box::pin(pipeline.run_unary_tracked(request, &mut ctx));
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_deadline(&meta) => None,
+            result = &mut run => Some(result),
+        };
+        drop(run);
+
+        let Some(outcome) = outcome else {
+            outbound.send(stream_deadline_error_frame(&stream_id).encode_to_vec());
+            pipeline
+                .notify_stream_close(&ctx, StreamCloseReason::Deadline)
+                .await;
+            return;
+        };
+        match outcome {
             Ok(outcome) => {
                 let (response, reason) = match outcome {
                     UnaryOutcome::Clean(response) => (response, StreamCloseReason::Done),
@@ -893,6 +947,30 @@ impl<B: Backend> RuntimeState<B> {
                                         // stream emits no terminal frame.
                                         if cancellation.is_cancelled() {
                                             reason = StreamCloseReason::Cancel;
+                                            break;
+                                        }
+                                        // The sender drop races the predict task's
+                                        // completion. Join a task that has already
+                                        // finished so a returned error surfaces as
+                                        // the terminal error frame instead of a
+                                        // spurious Done (the order is otherwise
+                                        // random in `select!`).
+                                        if !predict_done && predict.is_finished() {
+                                            match (&mut predict).await {
+                                                Ok(Err(predict_error)) => {
+                                                    error = Some(predict_error);
+                                                    reason = StreamCloseReason::Error;
+                                                }
+                                                Ok(Ok(())) => {}
+                                                Err(join_error) => {
+                                                    error = Some(BackendError::internal(
+                                                        format!(
+                                                            "predict_decoupled task failed: {join_error}"
+                                                        ),
+                                                    ));
+                                                    reason = StreamCloseReason::Error;
+                                                }
+                                            }
                                         }
                                         break;
                                     }
