@@ -7,7 +7,8 @@
 //! restarts from zero). Browsers without the API fall back to plain anchor
 //! navigation — the old behavior, no resume.
 
-import { ApiError, getAdminKey, notifyBffUnauthorized } from './client';
+import { ApiError, notifyBffUnauthorized } from './client';
+import { resolveAdminKeyForTransfer } from './mutations';
 
 // Not yet in the TS dom lib version this project pins.
 declare global {
@@ -134,9 +135,12 @@ export function downloadModelPackage(
     // is stored the package is fetched with the header and saved from a Blob.
     // Without a key the browser-owned anchor download stays the cheapest path.
     const promise = (async (): Promise<{ fileName: string }> => {
+      // A download stream cannot be retried after a 401 without restarting
+      // the transfer, so prompt for the key before the first request.
+      const adminKey = await resolveAdminKeyForTransfer(instanceId);
+      if (adminKey === null) throw new ApiError(0, null, null, 'download cancelled');
       const fileName = suggestedName(model, version);
       const headers: Record<string, string> = { 'x-requested-with': 'lite-ui' };
-      const adminKey = getAdminKey(instanceId);
       if (adminKey) headers['x-admin-key'] = adminKey;
       const request = async (init: RequestInit): Promise<Response> => {
         try {
@@ -192,6 +196,13 @@ export function downloadModelPackage(
   const key = storageKey(instanceId, model, version);
 
   const promise = (async (): Promise<{ fileName: string }> => {
+    // Same as the anchor fallback: the stream cannot be replayed, so resolve
+    // the admin key before opening the picker or issuing any request.
+    const adminKey = await resolveAdminKeyForTransfer(instanceId);
+    if (controller.signal.aborted || adminKey === null) {
+      throw new ApiError(0, null, null, 'download cancelled');
+    }
+
     const stored = loadState(key);
     const fileName = stored?.fileName ?? suggestedName(model, version);
     let handle: FileSystemFileHandle | null = null;
@@ -277,7 +288,6 @@ export function downloadModelPackage(
       // `range` as a no-cors-forbidden name and silently drops it, which
       // would turn every resume into a full re-download.
       const headers: Record<string, string> = { 'x-requested-with': 'lite-ui' };
-      const adminKey = getAdminKey(instanceId);
       if (adminKey) headers['x-admin-key'] = adminKey;
       if (resumeFrom > 0) {
         headers['range'] = `bytes=${resumeFrom}-`;

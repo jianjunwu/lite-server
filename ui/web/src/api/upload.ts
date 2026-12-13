@@ -8,7 +8,12 @@
 //! one round trip beats four when there is nothing to resume.
 
 import { ApiError, apiFetch } from './client';
-import { uploadModelFiles, type UploadHandle, type UploadResult } from './mutations';
+import {
+  resolveAdminKeyForTransfer,
+  uploadModelFiles,
+  type UploadHandle,
+  type UploadResult,
+} from './mutations';
 
 const enc = encodeURIComponent;
 
@@ -145,6 +150,11 @@ export function uploadModelChunked(
   };
 
   const promise = (async (): Promise<UploadResult> => {
+    // Chunk PUTs are idempotent, but prompting after a 401 would still send
+    // the first chunk without a key; resolve the key before session init.
+    const adminKey = await resolveAdminKeyForTransfer(instanceId);
+    if (aborted() || adminKey === null) throw cancelled();
+
     // 1. Resolve the session: reuse a stored one when the file selection is
     // unchanged and the server still has it; otherwise init fresh.
     const fingerprints = files.map(fingerprint);

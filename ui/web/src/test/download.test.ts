@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadModelPackage, __test__ } from '../api/download';
 import { ApiError, setAdminKey } from '../api/client';
+import { setKeyRequester } from '../api/mutations';
 
 interface WriteRec {
   position: number;
@@ -82,6 +83,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setKeyRequester(null);
   delete (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
 });
 
@@ -487,6 +489,61 @@ describe('authenticated anchor fallback', () => {
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('HEAD');
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+});
+
+describe('download admin key prompt', () => {
+  it('should_prompt_for_the_key_and_send_it_before_the_first_request', async () => {
+    const prompt = vi.fn(async () => 'typed-key');
+    setKeyRequester(prompt);
+    installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await downloadModelPackage('prod', 'm', '1').promise;
+
+    expect(prompt).toHaveBeenCalledWith('prod');
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['x-admin-key']).toBe('typed-key');
+  });
+
+  it('should_abort_without_a_request_when_the_key_prompt_is_cancelled', async () => {
+    setKeyRequester(async () => null);
+    const { picker } = installPicker();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+
+    await expect(handle.promise).rejects.toThrow('download cancelled');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(picker).not.toHaveBeenCalled();
+  });
+
+  it('should_prompt_for_a_key_in_the_anchor_fallback_when_none_is_stored', async () => {
+    setKeyRequester(async () => 'typed-key');
+    const payload = new Blob(['package-bytes']);
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(payload, {
+          status: 200,
+          headers: { etag: '"e1"', 'content-length': String(payload.size) },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:mock'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await downloadModelPackage('prod', 'm', '1').promise;
+
+    // The prompted key turns the header-less anchor navigation into an
+    // authenticated fetch, exactly as a stored key already does.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['x-admin-key']).toBe('typed-key');
     click.mockRestore();
   });
 });

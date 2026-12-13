@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Mock the legacy multipart path so the small-file fallback is observable.
-vi.mock('../api/mutations', () => ({
-  uploadModelFiles: vi.fn(() => ({
-    promise: Promise.resolve({ success: true, model: 'm', version: '1', files: [], loaded: true }),
-    abort: vi.fn(),
-  })),
-}));
+// Mock the legacy multipart path so the small-file fallback is observable;
+// keep the real key-prompt helpers available to the chunked path.
+vi.mock('../api/mutations', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../api/mutations')>();
+  return {
+    ...mod,
+    uploadModelFiles: vi.fn(() => ({
+      promise: Promise.resolve({ success: true, model: 'm', version: '1', files: [], loaded: true }),
+      abort: vi.fn(),
+    })),
+  };
+});
 
-import { uploadModelFiles } from '../api/mutations';
+import { setKeyRequester, uploadModelFiles } from '../api/mutations';
 import {
   isVersionExistsConflict,
   ownershipDenial,
@@ -22,6 +27,11 @@ interface RecordedReq {
   url: string;
   method: string;
   body?: Blob;
+  headers?: HeadersInit;
+}
+
+function adminKeyOf(req: RecordedReq | undefined): string | null {
+  return req?.headers ? new Headers(req.headers).get('x-admin-key') : null;
 }
 
 /** A stateful fake of the chunked-upload API, driven through global fetch. */
@@ -46,7 +56,12 @@ function makeServer(opts: {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
-    requests.push({ url, method, body: init?.body instanceof Blob ? init.body : undefined });
+    requests.push({
+      url,
+      method,
+      body: init?.body instanceof Blob ? init.body : undefined,
+      headers: init?.headers,
+    });
 
     const base = '/api/i/prod/v2/repository/models/m/versions/1/upload-sessions';
     if (url === base && method === 'POST') {
@@ -127,6 +142,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setKeyRequester(null);
 });
 
 describe('uploadModelChunked', () => {
@@ -410,6 +426,38 @@ describe('uploadModelChunked cancellation', () => {
     // The init request failed for real; the user did not cancel anything.
     expect((err as ApiError).message).toBe('Failed to fetch');
     expect(isCancelledError(err)).toBe(false);
+  });
+});
+
+describe('upload admin key prompt', () => {
+  it('should_prompt_for_the_key_and_send_it_before_the_first_request', async () => {
+    const prompt = vi.fn(async () => 'typed-key');
+    setKeyRequester(prompt);
+    const server = makeServer({ chunkSize: 8 });
+    vi.stubGlobal('fetch', server.fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await handle.promise;
+
+    expect(prompt).toHaveBeenCalledWith('prod');
+    const init = server.requests.find(
+      (r) => r.method === 'POST' && r.url.endsWith('upload-sessions'),
+    );
+    expect(adminKeyOf(init)).toBe('typed-key');
+  });
+
+  it('should_abort_without_a_request_when_the_key_prompt_is_cancelled', async () => {
+    setKeyRequester(async () => null);
+    const server = makeServer({ chunkSize: 8 });
+    vi.stubGlobal('fetch', server.fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await expect(handle.promise).rejects.toThrow('upload cancelled');
+    expect(server.requests).toHaveLength(0);
   });
 });
 
