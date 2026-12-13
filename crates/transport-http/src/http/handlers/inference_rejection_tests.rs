@@ -240,6 +240,7 @@ async fn unary_rejects_unadvertised_protocol_and_operation() {
 }
 
 include!("inference_timeout_tests.rs");
+include!("inference_unexpected_status_tests.rs");
 
 /// A worker-token request presents no client API key; the per-model
 /// `policies.auth` gate must not turn it into a 401. Anything past auth (for

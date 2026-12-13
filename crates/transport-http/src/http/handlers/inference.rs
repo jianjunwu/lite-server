@@ -13,7 +13,9 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Json, Response},
 };
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
@@ -767,32 +769,27 @@ async fn do_infer(
                         &resolved_version,
                         duration,
                     )),
-                    _ => {
+                    // A unary request answered with a streaming or unknown
+                    // status is a worker protocol violation. Rendering its data
+                    // as a successful body would fabricate a 200 `{}`; fail like
+                    // the malformed-JSON path instead.
+                    unexpected => {
                         prometheus::record_request_end(
                             &model_name,
                             &resolved_version,
-                            status_family(single.status_code),
+                            "5xx",
                             duration,
                         );
-                        let data = if single.data.is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_slice(&single.data).unwrap_or(json!({}))
-                        };
-                        let json_body = serde_json::to_string(&data).unwrap_or_default();
-                        let content_type = if single.media_type.is_empty() {
-                            "application/json; charset=utf-8"
-                        } else {
-                            &single.media_type
-                        };
-                        let mut builder = Response::builder().header("content-type", content_type);
-                        if let Some(sc) = validated_worker_status(single.status_code) {
-                            builder = builder.status(sc);
-                        }
-                        let builder = inject_response_headers(builder, &single.headers);
-                        builder
-                            .body(axum::body::Body::from(json_body))
-                            .map_err(|e| AppError::Internal(format!("build response: {}", e)))
+                        tracing::error!(
+                            model = %model_name,
+                            version = %resolved_version,
+                            status = unexpected.as_str(),
+                            "worker returned an unexpected unary response status"
+                        );
+                        Err(AppError::BadGateway(format!(
+                            "{model_name} version {resolved_version} returned an unexpected worker \
+                             status"
+                        )))
                     }
                 }
             }
