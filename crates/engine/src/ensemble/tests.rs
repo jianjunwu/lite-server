@@ -4395,7 +4395,6 @@ fn seed_head_handle(h: &ConsumerHarness, stream_id: &str) {
     h.handles.lock().unwrap().push(StreamHandle {
         stream_id: stream_id.to_string(),
         cancel_client: client,
-        abort: tokio::spawn(async {}).abort_handle(),
     });
 }
 
@@ -4495,7 +4494,6 @@ async fn cancel_chain_must_survive_a_poisoned_handle_list() {
     let chain = Arc::new(std::sync::Mutex::new(vec![StreamHandle {
         stream_id: "s-poisoned".to_string(),
         cancel_client: client.clone(),
-        abort: tokio::spawn(async {}).abort_handle(),
     }]));
 
     // Poison the mutex: a thread panics while holding the guard.

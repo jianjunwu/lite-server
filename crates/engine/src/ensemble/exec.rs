@@ -13,6 +13,11 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "chain_consumers.rs"]
+mod chain_consumers;
+
+use chain_consumers::spawn_chain_consumers;
+
 pub(crate) use super::stream_bounds::ForwardOutcome;
 use super::stream_bounds::{forward_stream, HopBounds};
 
@@ -268,11 +273,12 @@ pub enum EnsembleOutcome {
 /// Chain-handle element: it starts with exactly the tail stream;
 /// later the chain is pushed as "tail first, then upstream". Adapter layers
 /// read only the top-level quick-access fields — the seam stays fixed.
+/// A handle identifies a worker stream to cancel; task teardown is owned by
+/// [`EnsembleStream::abort`] and the chain's consumer `JoinSet`, not here.
 #[derive(Clone)]
 pub struct StreamHandle {
     pub stream_id: String,
     pub cancel_client: Arc<crate::transport::zmq::WorkerZmqClient>,
-    pub abort: tokio::task::AbortHandle,
 }
 
 /// The streaming result handed to the adapter layers. `chain` is the single
@@ -1407,7 +1413,6 @@ pub(crate) async fn consume_stream_consumer(
                     let handle = StreamHandle {
                         stream_id: sub.stream_id.clone(),
                         cancel_client: Arc::clone(&sub.cancel_client),
-                        abort: tokio::spawn(async {}).abort_handle(),
                     };
                     if is_tail {
                         // Tail at index 0 — the top-level quick-access
@@ -1598,7 +1603,6 @@ async fn spawn_chain(
         h.push(StreamHandle {
             stream_id: head_stream.stream_id.clone(),
             cancel_client: Arc::clone(&head_stream.cancel_client),
-            abort: tokio::spawn(async {}).abort_handle(),
         });
     }
     // The first consumer drops the head's handle once the head stream
@@ -1629,74 +1633,69 @@ async fn spawn_chain(
     let snapshot_h = snapshot.clone();
     let chain_depth = nodes.len();
     crate::metrics::prometheus::record_ensemble_pipeline_chain_depth(chain_depth);
-    let root = tokio::spawn(async move {
-        // Consumer hops: hop i consumes hop i-1's output and forwards into
-        // hop i's channel (or the tail channel).
-        let mut tasks: Vec<tokio::task::JoinHandle<Result<(), AppError>>> = Vec::new();
-        let mut prev_rx = head_stream.chunk_rx;
-        // The head stream outlives spawn_chain (its chunks flow into
-        // the first consumer) — move its in-flight count into that consumer,
-        // or the count would release here while the stream is still running.
-        let mut head_inflight = Some(head_stream.inflight_guard);
-        for (i, &node) in nodes.iter().enumerate().skip(1) {
-            let is_tail = i == nodes.len() - 1;
-            let down_tx = if is_tail {
-                tail_tx_h.clone()
-            } else {
-                hop_txs[i - 1].clone()
-            };
-            let up_rx = std::mem::replace(&mut prev_rx, hop_rxs.remove(0));
-            let state = state_h.clone();
-            let plan = plan_h.clone();
-            let ctx = hop_ctxs.remove(0);
-            let req = request_id_h.clone();
-            let opts = opts_h.clone();
-            let handles = handles_h.clone();
-            let snapshot = snapshot_h.clone();
-            let prev_name = plan_h.steps[nodes[i - 1]].name.clone();
-            // Only the first consumer owns the head handle's cleanup.
-            let upstream_handle_id = if i == 1 {
-                Some(head_handle_id.clone())
-            } else {
-                None
-            };
-            // The first consumer also holds the head stream's count.
-            let upstream_inflight = if i == 1 {
-                head_inflight.take().flatten()
-            } else {
-                None
-            };
-            tasks.push(tokio::spawn(async move {
-                let _upstream_inflight = upstream_inflight;
-                consume_stream_consumer(
-                    &state,
-                    &plan,
-                    node,
-                    &prev_name,
-                    up_rx,
-                    down_tx,
-                    &ctx,
-                    &req,
-                    &opts,
-                    deadline_unix_ns,
-                    &handles,
-                    upstream_handle_id,
-                    is_tail,
-                    &snapshot,
-                )
-                .await
-            }));
-        }
-        // Drop the original inter-hop senders before joining — each
-        // consumer owns its clone; holding the originals until join keeps the
-        // channels open after the mids exit and hangs the tail's recv.
-        drop(hop_txs);
-        for t in tasks {
-            t.await
-                .map_err(|e| AppError::Internal(format!("chain task join error: {e}")))??;
-        }
-        Ok::<(), AppError>(())
-    });
+
+    // Consumer hops: hop i consumes hop i-1's output and forwards into
+    // hop i's channel (or the tail channel). A `JoinSet` owns them so that
+    // dropping it — root abort on a cancelled client stream, or an early
+    // root exit — aborts every consumer still blocked on an upstream channel
+    // or a worker open. Plain detached handles would leak those consumers
+    // until their next send failed.
+    let mut consumers: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
+    let mut prev_rx = head_stream.chunk_rx;
+    // The head stream outlives spawn_chain (its chunks flow into
+    // the first consumer) — move its in-flight count into that consumer,
+    // or the count would release here while the stream is still running.
+    let mut head_inflight = Some(head_stream.inflight_guard);
+    for (i, &node) in nodes.iter().enumerate().skip(1) {
+        let is_tail = i == nodes.len() - 1;
+        let down_tx = if is_tail {
+            tail_tx_h.clone()
+        } else {
+            hop_txs[i - 1].clone()
+        };
+        let up_rx = std::mem::replace(&mut prev_rx, hop_rxs.remove(0));
+        let state = state_h.clone();
+        let plan = plan_h.clone();
+        let ctx = hop_ctxs.remove(0);
+        let req = request_id_h.clone();
+        let opts = opts_h.clone();
+        let handles = handles_h.clone();
+        let snapshot = snapshot_h.clone();
+        let prev_name = plan_h.steps[nodes[i - 1]].name.clone();
+        // Only the first consumer owns the head handle's cleanup.
+        let upstream_handle_id = if i == 1 {
+            Some(head_handle_id.clone())
+        } else {
+            None
+        };
+        // The first consumer also holds the head stream's count.
+        let upstream_inflight = if i == 1 {
+            head_inflight.take().flatten()
+        } else {
+            None
+        };
+        consumers.spawn(async move {
+            let _upstream_inflight = upstream_inflight;
+            consume_stream_consumer(
+                &state,
+                &plan,
+                node,
+                &prev_name,
+                up_rx,
+                down_tx,
+                &ctx,
+                &req,
+                &opts,
+                deadline_unix_ns,
+                &handles,
+                upstream_handle_id,
+                is_tail,
+                &snapshot,
+            )
+            .await
+        });
+    }
+    let root = spawn_chain_consumers(consumers, hop_txs);
 
     let stream_id = format!("chain-{}", Uuid::new_v4());
 
@@ -2161,7 +2160,6 @@ async fn execute_stream_step(
     let chain = vec![StreamHandle {
         stream_id: stream_id.clone(),
         cancel_client: Arc::clone(&cancel_client),
-        abort: abort.clone(),
     }];
 
     Ok(EnsembleStream {
@@ -2404,6 +2402,10 @@ async fn repick_streaming_worker(
     }
     Ok(worker_id)
 }
+
+#[cfg(test)]
+#[path = "exec_cancel_tests.rs"]
+mod exec_cancel_tests;
 
 #[cfg(test)]
 mod audit_0822_tests {
