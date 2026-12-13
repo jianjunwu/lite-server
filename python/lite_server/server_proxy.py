@@ -62,6 +62,13 @@ _CANCEL_POLL_INTERVAL_S = 0.05
 _WORKER_TOKEN_ENV = "LITESERVER_WORKER_TOKEN"
 _WORKER_TOKEN_HEADER = "x-lite-worker-token"
 
+# The core and the worker share a host, so these calls are loopback traffic and
+# must never be sent through an environment/system HTTP proxy: a proxy turns a
+# local call into a failed round trip. ``ProxyHandler({})`` makes this dedicated
+# opener ignore ``http_proxy``/``https_proxy``/``all_proxy`` without touching
+# process-global urllib state.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def _get_infer_executor() -> ThreadPoolExecutor:
     """Return the process-global inference pool, creating it on first use."""
@@ -143,6 +150,11 @@ def _loopback_headers() -> dict[str, str]:
     return headers
 
 
+def _open_loopback(req: urllib.request.Request, timeout: float):
+    """Open a loopback request, bypassing any environment-configured proxy."""
+    return _LOOPBACK_OPENER.open(req, timeout=timeout)
+
+
 def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     """JSON GET (payload=None) or POST over stdlib urllib.
 
@@ -156,7 +168,7 @@ def _request_json(url: str, *, payload: Any = None, timeout: float) -> Any:
     if data is not None:
         req.add_header("content-type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_loopback(req, timeout) as resp:
             body = resp.read()
             try:
                 return _json.loads(body)
@@ -187,7 +199,7 @@ def _request_text(url: str, *, timeout: float) -> str:
     for key, value in _loopback_headers().items():
         req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_loopback(req, timeout) as resp:
             return resp.read().decode()
     except urllib.error.HTTPError as e:
         try:

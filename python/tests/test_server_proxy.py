@@ -318,6 +318,45 @@ class TestRegistryProxyAudit:
             srv.registry.list_loaded()
 
 
+class TestLoopbackIgnoresEnvironmentProxy:
+    """Registry and metrics calls are loopback traffic between the worker and
+    its hosting server. They must not honor ``http_proxy``/``https_proxy``:
+    routing a local call through an external proxy turns it into a failed
+    round trip. Cross-model inference already uses a raw ``http.client``
+    connection and is unaffected, so both paths must agree."""
+
+    _DEAD_PROXY = "http://127.0.0.1:1"
+
+    def _configure_dead_proxy(self, monkeypatch):
+        for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", self._DEAD_PROXY)
+        monkeypatch.setenv("https_proxy", self._DEAD_PROXY)
+        # ``urllib.request.urlopen`` caches the environment's proxy set in a
+        # process-global opener on first use. A fresh worker builds it after
+        # its environment exists, so reset it here to reproduce that state
+        # instead of inheriting whatever earlier tests already cached.
+        monkeypatch.setattr(
+            urllib.request, "_opener",
+            urllib.request.build_opener(), raising=False)
+
+    def test_registry_and_metrics_bypass_proxy(self, base_url, monkeypatch):
+        self._configure_dead_proxy(monkeypatch)
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        assert srv.registry.list_loaded() == _Handler.models
+        assert srv.metrics.query("lite_server_uptime_seconds") == 3600.5
+
+    def test_http_error_still_maps_to_server_proxy_error(
+        self, base_url, monkeypatch,
+    ):
+        self._configure_dead_proxy(monkeypatch)
+        _Handler.models_status = 503
+        srv = ServerProxy.for_model(base_url, "pets", "1")
+        with pytest.raises(ServerProxyError) as exc_info:
+            srv.registry.list_loaded()
+        assert exc_info.value.status_code == 503
+
+
 def _bound_meta(request_id: str = "req-42",
                 headers: dict[str, str] | None = None) -> RequestMeta:
     return RequestMeta(
@@ -495,7 +534,7 @@ def test_http_error_body_is_closed_before_raising(monkeypatch, call):
     def _raise(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(urllib.request, "urlopen", _raise)
+    monkeypatch.setattr(server_proxy, "_open_loopback", _raise)
     with pytest.raises(ServerProxyError) as exc_info:
         call()
     assert exc_info.value.status_code == 500
