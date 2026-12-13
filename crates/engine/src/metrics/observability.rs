@@ -28,8 +28,9 @@ lazy_static! {
     ).unwrap();
 
     // Per-route RED families. `route` is the bounded template from
-    // access_control::route_template (never a raw path), so cardinality is
-    // fixed by the router, not traffic.
+    // access_control::route_template (never a raw path) and `method` is a
+    // closed allowlist, so cardinality is fixed by the router and the HTTP
+    // method set, not traffic.
     pub static ref HTTP_ROUTE_REQUESTS_TOTAL: CounterVec = CounterVec::new(
         prometheus::Opts::new(
             "liteserver_http_requests_total",
@@ -187,10 +188,12 @@ pub fn record_request_rejection(transport: &'static str, reason: &'static str) {
         .inc();
 }
 
-/// Record HTTP route-level RED. The route is normalized to a bounded template;
-/// method and numeric status are bounded by the HTTP surface.
+/// Record HTTP route-level RED. The route is normalized to a bounded template
+/// and the method to a closed allowlist; numeric status is bounded by the HTTP
+/// surface.
 pub fn record_http_route(path: &str, method: &str, status: u16, duration_secs: f64) {
     let route = crate::access_control::route_template(path);
+    let method = bound_http_method(method);
     let status = status.to_string();
     HTTP_ROUTE_REQUESTS_TOTAL
         .with_label_values(&[route, method, &status])
@@ -198,6 +201,23 @@ pub fn record_http_route(path: &str, method: &str, status: u16, duration_secs: f
     HTTP_ROUTE_DURATION
         .with_label_values(&[route, method])
         .observe(duration_secs);
+}
+
+/// Collapse the client-supplied method onto a closed label set. `http::Method`
+/// accepts arbitrary extension tokens (`M-SEARCH`, custom verbs), so passing
+/// `as_str()` straight through would let a client mint a new Prometheus series
+/// per verb. Standard methods keep their established label values.
+fn bound_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "PATCH" => "PATCH",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "other",
+    }
 }
 
 /// Record gRPC route-level RED. `method` is the RPC name (bounded) and `code`
@@ -585,6 +605,51 @@ mod tests {
         assert!(
             register_gie_metrics("bad-name").is_err(),
             "dash must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_bound_http_method_closed_allowlist() {
+        for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
+            assert_eq!(bound_http_method(method), method);
+        }
+        for method in ["M-SEARCH", "get", "TRACE", "CONNECT", "PRI", "", "G ET"] {
+            assert_eq!(
+                bound_http_method(method),
+                "other",
+                "{method:?} must collapse to the bounded `other` label"
+            );
+        }
+    }
+
+    #[test]
+    fn test_record_http_route_bounds_custom_method_to_other() {
+        use crate::metrics::prometheus::{gather_metrics, register_metrics};
+        let _ = register_metrics();
+
+        let route = "/info";
+        let other = || HTTP_ROUTE_REQUESTS_TOTAL.with_label_values(&[route, "other", "599"]);
+        let before = other().get();
+
+        record_http_route("/info", "M-SEARCH", 599, 0.001);
+
+        let out = gather_metrics();
+        assert!(
+            !out.contains("method=\"M-SEARCH\""),
+            "a custom verb must never become a Prometheus label value: {out}"
+        );
+        assert!(
+            other().get() >= before + 1.0,
+            "custom verbs must be bucketed under the bounded `other` label"
+        );
+
+        // Standard methods keep their established label values.
+        let get = || HTTP_ROUTE_REQUESTS_TOTAL.with_label_values(&[route, "GET", "200"]);
+        let before_get = get().get();
+        record_http_route("/info", "GET", 200, 0.001);
+        assert!(
+            get().get() >= before_get + 1.0,
+            "standard methods must keep their existing label value"
         );
     }
 }
