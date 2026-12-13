@@ -22,7 +22,7 @@
 //! to paths registered on the router at call time, so a route layer around
 //! the codec-mounted routes would cover `/health` and `/v2` too.
 
-use super::inference::{run_infer, run_openai_infer};
+use super::inference::run_openai_infer;
 use super::{ApiBody, RequestBody};
 use crate::error::AppError;
 use crate::http::api_error::ProtocolError;
@@ -358,19 +358,11 @@ async fn forward_legacy(
         .await
         .map_err(|error| ProtocolError { error, protocol })
     } else {
-        run_infer(
-            state,
-            route.model,
-            None,
-            "/predict".to_string(),
-            headers,
-            body,
-            cx.inner,
-            crate::request_context::ProtocolHint::new(protocol),
-            // /v1/* is not in the worker allowlist: never a worker principal.
-            false,
-        )
-        .await
+        // A legacy model still takes the thin-forward path inside `do_infer`
+        // (the typed payload is built but the raw body is forwarded), but the
+        // envelope must carry the OpenAI endpoint path: the codec selects the
+        // request shape from it, and `/predict` is not an OpenAI endpoint.
+        run_openai_infer(state, endpoint, route.model, headers, body, cx).await
     }
 }
 
