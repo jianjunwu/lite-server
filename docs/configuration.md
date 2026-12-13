@@ -133,6 +133,11 @@ logging:
   max_size: 100                # Max log file size in MB (rotation=size)
   backup_count: 7              # Number of rotated log files to keep
   hostname_in_log_name: false  # Inject system hostname: server.log -> server-<host>.log
+  # Process-global: the tracing subscriber and its log-file writers are installed
+  # once per process. An in-process re-serve (for example a runtime restart during
+  # a config reload) reuses the first serve's logging configuration; runtime level
+  # changes still apply, but a different logging block (new files, format,
+  # rotation) takes effect only in a new process.
 
 grpc:
   enabled: true                # Enable gRPC server
@@ -603,13 +608,18 @@ max_retries: 3                 # Total dispatch attempts for a failed batch acro
                                # 2 = first attempt + 1 retry; 3 (default) = first
                                # attempt + 2 retries. With a single worker there is
                                # no other worker to retry on, so only the first
-                               # attempt happens regardless of this value.
+                               # attempt happens regardless of this value. This is
+                               # the total attempt count, not a count of retries
+                               # after the first attempt.
 ejection_error_threshold: 3    # Consecutive errors before ejecting a worker (0 = disable)
 ejection_timeout: 30.0         # Base seconds an ejected worker stays out; backoff grows
                                # ×2 per consecutive ejection (half-open probe after each
                                # backoff: one success closes, one failure re-opens longer)
 ejection_max_timeout: 300.0    # Cap for the per-worker circuit-breaker backoff (B1)
-ejection_max_percent: 50       # Max % of workers ejectable at once (1-100)
+ejection_max_percent: 50       # Max % of workers ejectable at once (1-100). An approximate
+                               # cap under concurrent ejections (the live count is a racy
+                               # snapshot), and a tiny fleet always allows at least one worker
+                               # even when the percentage rounds to zero.
 startup_timeout: 60.0          # Max seconds to wait for a worker "ready" handshake;
                                # a timed-out replacement is killed and its stderr tail is
                                # attached to the error
@@ -994,6 +1004,14 @@ request_timeout: 120.0
 For continuous-batching models the server dispatches one request per worker
 call; the worker schedules sequences internally, so `max_batch_size` does not
 drive queue-level batching (keep it at `1`).
+
+CB add bodies are JSON (the parsed request object, matching the native JSON
+contract); raw/binary payloads are not a CB path. The CB worker's inbound and
+outbound queues each hold at most 1024 entries. Inbound overflow backpressures
+the receive loop instead of dropping a request the server still awaits;
+outbound overflow drops the newest response frame rather than blocking the
+step thread, and the server's own deadline bounds the client, so the drop
+surfaces as the client's timeout rather than an indefinite wait.
 
 ### Rust backend (minimal)
 

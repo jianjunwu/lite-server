@@ -422,7 +422,15 @@ class ChatModel(LitAPI):
 
 - **`stream: true`** → SSE (`data: {json}` per chunk + `data: [DONE]`); the
   HTTP status is fixed by the first SSE response and mid-stream errors arrive
-  in later `data: {"error": {...}}` events (OpenAI SSE convention).
+  in later `data: {"error": {...}}` events (OpenAI SSE convention). A
+  mid-stream error event is terminal: the stream ends after it with no
+  further `[DONE]`, so clients must treat the error event and the following
+  EOF as the end.
+- **`stream_options.include_usage`** → a final usage-only chunk. The server
+  emits that chunk only when the backend reports token usage; it never
+  fabricates zero usage to fill it in, so a stream may end after `[DONE]`
+  with no usage chunk. Clients must handle `[DONE]` whether or not a usage
+  chunk precedes it.
 - **`stream: false`** → unary JSON (`chat.completion` shape).
 - Error mapping (OpenAI semantics): 400 invalid_request_error (missing
   `model` / malformed body), 404 model_not_found (model does not exist),
@@ -606,7 +614,7 @@ HTTP protocols, for ecosystem clients to compare against.
 | ⑤ | **Error body duality** | KServe-mode requests (`Inference-Header-Content-Length` present, or a KServe envelope body) get the flat `{"error": "<message>"}` shape for 4xx/5xx; non-KServe requests keep the OpenAI style `{"error":{type,message,code,param}}` — rendered by the `codec-*` crates and dispatched through the codec registry. |
 | ⑥ | **bare load does not trigger post-upload loading** | `POST /v2/repository/models/:m/load` aliases the active version (idempotent 200); the post-upload flow must versioned load/activate first. |
 | ⑦ | **worker metadata is worker-declared, not introspected** | `/v2/models/:m` (and the versioned form) report `inputs`/`outputs` from the tensor metadata the version's workers declared at handshake — Python `LitAPI.metadata()`, Rust `Backend::metadata()`. The registry caches the declaration per version (the versioned endpoint answers with the requested version's cache), and workers without a declaration keep the empty-list fallback (legal degradation; tritonclient does not require non-empty). The metadata is descriptive, not a validation contract: the core never rejects a request against it. |
-| ⑧ | **own SSE format vs `generate_stream`** | `/events` uses the own format (`data: chunk-N` + terminating `data: [DONE]`); `generate_stream` is the Triton-compatible channel (`data: <full JSON>` per chunk, errors carried inside events, connection closes at the end — no `[DONE]`). Both coexist; `generate_stream` rides the `streaming+sse` gate family, `/generate` (unary) is ungated. **Caveat:** the HTTP status is fixed by the first SSE response; mid-stream errors arrive in later `data:` events and clients must check per-event. |
+| ⑧ | **own SSE format vs `generate_stream`** | `/events` uses the own format (`data: chunk-N` + terminating `data: [DONE]`); `generate_stream` is the Triton-compatible channel (`data: <full JSON>` per chunk, errors carried inside events, connection closes at the end — no `[DONE]`). Both coexist; `generate_stream` rides the `streaming+sse` gate family, `/generate` (unary) is ungated. **Caveat:** the HTTP status is fixed by the first SSE response; mid-stream errors arrive in later `data:` events and clients must check per-event. A mid-stream error event is terminal: the stream ends after it without another `data: [DONE]`, so clients must treat the error event (then EOF) as the end rather than waiting for `[DONE]`. |
 | ⑧a | **built-in `generate`/`generate_stream` shadow same-named custom `@route`** | These paths are built-in routes; a model declaring a custom `@route` named `generate` / `generate_stream` no longer reaches the fallback dispatcher on those paths. Rename the custom route if you relied on it. |
 | ⑨ | **`/v1/rerank` not implemented** | Not an OpenAI API (KServe's own extension); openai-compact is exactly 5 endpoints (chat/completions/embeddings/models/models/{model}). |
 | ⑩ | **translation layer lives on the worker side** | The server thin-forwards /v1 (body parsed only for `model`/`stream` routing+demux and SSE frame encoding); chat request parsing / completion·chunk·embeddings construction live in the worker-side helper `lite_server/helpers/openai.py` (chat→tensor is model semantics; the server cannot translate generically). |

@@ -390,7 +390,13 @@ class ChatModel(LitAPI):
 
 - **`stream: true`** → SSE（每个 chunk 一条 `data: {json}` + `data: [DONE]`）；
   HTTP 状态由首个 SSE 响应固定，流中错误以随后的
-  `data: {"error": {...}}` 事件到达（OpenAI SSE 约定）。
+  `data: {"error": {...}}` 事件到达（OpenAI SSE 约定）。流中错误事件是终止
+  事件：其后的流直接结束，不会再发 `[DONE]`，客户端应把该错误事件及其后的
+  EOF 视为结束。
+- **`stream_options.include_usage`** → 末尾的 usage-only chunk。服务器只在
+  backend 上报 token usage 时才发出该 chunk；绝不会伪造零 usage 补齐，因此
+  一个流可能在 `[DONE]` 后结束而没有 usage chunk。无论之前是否收到 usage
+  chunk，客户端都必须处理 `[DONE]`。
 - **`stream: false`** → unary JSON（`chat.completion` 形状）。
 - 错误映射（OpenAI 语义）：400 invalid_request_error（缺少 `model` / 畸形
   body），404 model_not_found（模型不存在），429/503 沿用既有语义。
@@ -553,7 +559,7 @@ Triton 兼容的按模型推理统计（tritonclient 统计调用所指向的路
 | ⑤ | **错误体二态** | KServe 模式请求（存在 `Inference-Header-Content-Length`，或 body 为 KServe 信封）对 4xx/5xx 使用扁平的 `{"error": "<message>"}` 形状；非 KServe 请求保持 OpenAI 风格 `{"error":{type,message,code,param}}`——由 `codec-*` crate 渲染，并经 codec registry 分发。 |
 | ⑥ | **裸 load 不触发上传后加载** | `POST /v2/repository/models/:m/load` 是活跃版本的别名（幂等 200）；上传后流程必须先做带版本 load/activate。 |
 | ⑦ | **worker 元数据由 worker 声明，而非内省** | `/v2/models/:m`（以及带版本形式）的 `inputs`/`outputs` 来自该版本 worker 在握手时声明的 tensor 元数据——Python `LitAPI.metadata()`、Rust `Backend::metadata()`。注册表按版本缓存该声明（带版本端点用所请求版本的缓存作答），未声明的 worker 保持空列表回退（合法降级；tritonclient 不要求非空）。元数据是描述性的，不是校验契约：内核从不据此拒绝请求。 |
-| ⑧ | **自有 SSE 格式 vs `generate_stream`** | `/events` 使用自有格式（`data: chunk-N` + 终止 `data: [DONE]`）；`generate_stream` 是 Triton 兼容通道（每 chunk `data: <full JSON>`，错误在事件内携带，结束时关闭连接——没有 `[DONE]`）。两者共存；`generate_stream` 走 `streaming+sse` 门控族，`/generate`（unary）不受门控。**注意：** HTTP 状态由首个 SSE 响应固定；流中错误在随后的 `data:` 事件中到达，客户端必须逐事件检查。 |
+| ⑧ | **自有 SSE 格式 vs `generate_stream`** | `/events` 使用自有格式（`data: chunk-N` + 终止 `data: [DONE]`）；`generate_stream` 是 Triton 兼容通道（每 chunk `data: <full JSON>`，错误在事件内携带，结束时关闭连接——没有 `[DONE]`）。两者共存；`generate_stream` 走 `streaming+sse` 门控族，`/generate`（unary）不受门控。**注意：** HTTP 状态由首个 SSE 响应固定；流中错误在随后的 `data:` 事件中到达，客户端必须逐事件检查。流中错误事件是终止事件：其后的流直接结束，不会再发 `data: [DONE]`，客户端应把该错误事件（及其后的 EOF）视为结束，而不是继续等待 `[DONE]`。 |
 | ⑧a | **内置 `generate`/`generate_stream` 遮蔽同名自定义 `@route`** | 这些路径是内置路由；声明名为 `generate` / `generate_stream` 的自定义 `@route` 的模型，在这些路径上不再进入回退分发器。若你依赖过它，请重命名自定义路由。 |
 | ⑨ | **未实现 `/v1/rerank`** | 不是 OpenAI API（是 KServe 自己的扩展）；openai-compact 恰好是 5 个端点（chat/completions/embeddings/models/models/{model}）。 |
 | ⑩ | **翻译层位于 worker 侧** | 服务器对 /v1 做薄转发（body 只解析 `model`/`stream` 用于路由+解复用，以及 SSE 帧编码）；chat 请求解析 / completion·chunk·embeddings 构造位于 worker 侧 helper `lite_server/helpers/openai.py`（chat→tensor 属于模型语义；服务器无法通用地翻译）。 |

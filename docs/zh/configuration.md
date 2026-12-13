@@ -106,6 +106,9 @@ logging:
   max_size: 100                # 最大日志文件大小（MB），rotation=size 时生效
   backup_count: 7              # 保留的轮转日志文件数
   hostname_in_log_name: false  # 注入系统主机名到文件名:server.log -> server-<host>.log
+  # 进程级：tracing subscriber 及其日志文件 writer 每个进程只安装一次。进程内重新
+  # serve（例如配置 reload 时的运行时重启）会复用首次 serve 的日志配置；运行时级别
+  # 调整仍然生效，但不同的 logging 块（新文件、格式、轮转）只有在新进程中才会生效。
 
 grpc:
   enabled: true                # 启用 gRPC 服务
@@ -462,12 +465,15 @@ health_check_interval: 15.0    # 主动健康检查间隔（秒），0 = 禁用
 max_retries: 3                 # 失败 batch 的跨 worker 总尝试次数：首次尝试 + 换其它
                                # worker 重试。0 或 1 = 仅首次尝试（不重试）；2 = 首次
                                # +1 次重试；3（默认）= 首次 +2 次重试。单 worker 时没有
-                               # 其它 worker 可换，无论该值多少都只执行首次尝试。
+                               # 其它 worker 可换，无论该值多少都只执行首次尝试。这是
+                               # 总尝试次数，不是首次尝试之后的重试次数。
 ejection_error_threshold: 3    # 连续错误达到此次数后剔除 worker（0 = 禁用剔除）
 ejection_timeout: 30.0         # 熔断基础退避秒数；连续熔断按 ×2 指数增长
                                #（每次退避期满进入半开：一次成功即闭合，一次失败即更久重熔断）
 ejection_max_timeout: 300.0    # per-worker 熔断器退避上限（B1）
-ejection_max_percent: 50       # 同时最多剔除的 worker 比例（1-100）
+ejection_max_percent: 50       # 同时最多剔除的 worker 比例（1-100）。并发剔除时只是
+                               # 近似上限（实时计数是竞态快照）；小规模 worker 池即使
+                               # 比例向下取整为 0 也始终允许剔除至少一个。
 startup_timeout: 60.0          # 等待 worker "ready" 握手的最大秒数；超时的替补进程会被杀掉，
                                # 其 stderr 尾部随错误一并上报
 respawn_max_retries: 2         # respawn 失败（超时/崩溃/spawn 错误）后的重试次数，之后该 slot
@@ -747,6 +753,12 @@ request_timeout: 120.0
 
 continuous batching 模型下，服务器每次 worker 调用只下发一个请求；worker
 内部自行调度序列，因此 `max_batch_size` 不控制队列级批处理（保持为 `1`）。
+
+CB add 的 body 是 JSON（解析后的请求对象，符合原生 JSON 契约），不走 raw/binary
+载荷。CB worker 的 inbound 与 outbound 队列各最多容纳 1024 项：inbound 满时对接收
+循环施加背压，而不是丢弃服务器仍在等待结果的请求；outbound 满时丢弃最新的响应帧
+而不是阻塞 step 线程，客户端最终由服务器自身的 deadline 兜底，因此该丢弃表现为
+客户端超时，而不是无限等待。
 
 ### Rust backend（最小配置）
 
