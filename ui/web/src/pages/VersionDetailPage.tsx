@@ -15,12 +15,14 @@ import {
   useWorkerLogs,
 } from '../api/hooks';
 import { useModelConfig } from '../api/config';
+import { ApiError } from '../api/client';
 import { ConfigEditor } from '../components/config/ConfigEditor';
 import { StatusBadge } from '../components/StatusBadge';
 import { WorkerMatrix } from '../components/WorkerMatrix';
 import { ChartCard } from '../components/ChartCard';
 import { EChart } from '../components/EChart';
 import { PageHeader } from '../components/PageHeader';
+import { QueryError } from '../components/QueryError';
 import { Reveal } from '../components/PageHero';
 import { StatNum } from '../components/StatNum';
 import { VersionActions } from '../components/VersionActions';
@@ -64,6 +66,8 @@ export function VersionDetailPage() {
   // Wait for an instance pin too: before the layout defaults `?i=`, every
   // lookup is empty and a not-found flash would be wrong.
   const notFound = instanceId !== null && settled && info === undefined;
+  // A failed repository/versions query cannot prove absence.
+  const loadError = instanceId !== null && settled && merged.isError && info === undefined;
   const readyQuery = useModelReady(instanceId, name, version, isLoaded);
   const healthQuery = useModelHealth(instanceId, name, version, isLoaded);
   // null selects every worker of the version.
@@ -97,6 +101,30 @@ export function VersionDetailPage() {
           .filter(Boolean)
           .join(' · ')
       : `${name} · ${instanceId}`;
+
+  if (loadError) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[5] }}>
+        <PageHeader
+          breadcrumb={
+            instanceId
+              ? [
+                  { title: instName ?? instanceId, href: ilink(`/instances/${encodeURIComponent(instanceId)}`) },
+                  { title: t('models.title'), href: ilink('/models') },
+                  { title: name, href: ilink(`/models/${encodeURIComponent(name)}`) },
+                  { title: version },
+                ]
+              : undefined
+          }
+          onBack={() => navigate(ilink(`/models/${encodeURIComponent(name)}`))}
+          title={version}
+        />
+        <Card size="small">
+          <QueryError error={merged.error} onRetry={merged.refetch} />
+        </Card>
+      </div>
+    );
+  }
 
   if (notFound) {
     return (
@@ -205,7 +233,9 @@ export function VersionDetailPage() {
       </Card>
 
       <Card size="small" title={t('versions.lastFailure')} loading={summaryQuery.isLoading}>
-        {lastFailure ? (
+        {summaryQuery.isError ? (
+          <QueryError error={summaryQuery.error} onRetry={() => summaryQuery.refetch()} />
+        ) : lastFailure ? (
           <Typography.Text type="danger" style={{ wordBreak: 'break-word' }}>
             {lastFailure}
           </Typography.Text>
@@ -218,7 +248,11 @@ export function VersionDetailPage() {
           too (review the file before loading). */}
       <Card size="small" title={t('modelConfig.title')} loading={configQuery.isLoading}>
         {configQuery.isError ? (
-          <Typography.Text type="secondary">{t('modelConfig.unsupported')}</Typography.Text>
+          configQuery.error instanceof ApiError && configQuery.error.status === 404 ? (
+            <Typography.Text type="secondary">{t('modelConfig.unsupported')}</Typography.Text>
+          ) : (
+            <QueryError error={configQuery.error} onRetry={() => configQuery.refetch()} />
+          )
         ) : (
           configQuery.data &&
           instanceId && (
@@ -263,7 +297,9 @@ export function VersionDetailPage() {
               />
             }
           >
-            {logsQuery.data && logsQuery.data.lines.length > 0 ? (
+            {logsQuery.isError ? (
+              <QueryError error={logsQuery.error} onRetry={() => logsQuery.refetch()} />
+            ) : logsQuery.data && logsQuery.data.lines.length > 0 ? (
               <div
                 style={{
                   display: 'flex',

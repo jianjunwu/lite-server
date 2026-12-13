@@ -23,6 +23,7 @@
     "loading": "加载中",
     "empty": "暂无数据",
     "retry": "重试",
+    "loadError": "无法加载数据",
     "language": "语言",
     "status": "状态",
     "workers": "Worker",
@@ -60,6 +61,7 @@
     "acrossInstances": "共 {{count}} 个实例",
     "unreachableCount": "{{count}} 个不可达",
     "fleetP99": "P99 延迟",
+    "partialUnavailable": "部分实例指标无法加载",
     "versions": "版本",
     "workers": "Worker"
   },
@@ -197,6 +199,7 @@
     "notifyDenied": "浏览器拒绝了通知权限",
     "notifyUnsupported": "当前浏览器不支持通知",
     "stmtNone": "无告警触发",
+    "stmtError": "告警不可用",
     "stmtFiring": "{{count}} 条告警触发中"
   },
   "search": {

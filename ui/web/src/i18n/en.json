@@ -23,6 +23,7 @@
     "loading": "Loading",
     "empty": "No data",
     "retry": "Retry",
+    "loadError": "Could not load this data",
     "language": "Language",
     "status": "Status",
     "workers": "Workers",
@@ -64,6 +65,7 @@
     "unreachableCount_one": "{{count}} unreachable",
     "unreachableCount_other": "{{count}} unreachable",
     "fleetP99": "P99 latency",
+    "partialUnavailable": "Some instance metrics could not be loaded",
     "versions": "Versions",
     "workers": "Workers"
   },
@@ -201,6 +203,7 @@
     "notifyDenied": "Notification permission denied by the browser",
     "notifyUnsupported": "This browser does not support notifications",
     "stmtNone": "No alerts firing",
+    "stmtError": "Alerts unavailable",
     "stmtFiring_one": "{{count}} alert firing",
     "stmtFiring_other": "{{count}} alerts firing"
   },

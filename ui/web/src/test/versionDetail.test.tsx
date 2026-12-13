@@ -16,7 +16,12 @@ let mockHealthSummary: HealthSummary | undefined;
 let mockWorkerLogs: {
   data: { model: string; version: string; worker_id: number | null; lines: Record<string, unknown>[] } | undefined;
   isLoading: boolean;
-} = { data: undefined, isLoading: false };
+  isError?: boolean;
+  error?: Error | null;
+  refetch?: () => void;
+} = { data: undefined, isLoading: false, isError: false, error: null };
+let mockSummaryError: Error | null = null;
+let mockConfigError: Error | null = null;
 
 const loadedVersions = {
   versions: [
@@ -34,6 +39,9 @@ const loadedVersions = {
   isLoading: false,
   inRepo: true,
   hasLoaded: true,
+  isError: false,
+  error: null as Error | null,
+  refetch: vi.fn(),
 };
 let mockMergedVersions: Omit<typeof loadedVersions, 'activeVersion'> & {
   activeVersion: string | null;
@@ -56,7 +64,13 @@ vi.mock('../api/hooks', () => ({
     healthArgs.push(args);
     return { data: { healthy_workers: 1, total_workers: 2, workers: [] }, isLoading: false };
   },
-  useHealthSummary: () => ({ data: mockHealthSummary, isLoading: false }),
+  useHealthSummary: () => ({
+    data: mockHealthSummary,
+    isLoading: false,
+    isError: mockSummaryError !== null,
+    error: mockSummaryError,
+    refetch: vi.fn(),
+  }),
   useTimeline: (...args: unknown[]) => {
     timelineArgs.push(args);
     return mockTimeline;
@@ -70,7 +84,13 @@ vi.mock('../api/hooks', () => ({
 vi.mock('../api/config', () => ({
   useModelConfig: (...args: unknown[]) => {
     configArgs.push(args);
-    return { data: { config: {}, sources: {}, redacted: [] }, isLoading: false, isError: false };
+    return {
+      data: mockConfigError ? undefined : { config: {}, sources: {}, redacted: [] },
+      isLoading: false,
+      isError: mockConfigError !== null,
+      error: mockConfigError,
+      refetch: vi.fn(),
+    };
   },
 }));
 
@@ -110,7 +130,9 @@ function renderPage() {
 afterEach(() => {
   mockTimeline = { data: undefined, isLoading: false, error: null };
   mockHealthSummary = undefined;
-  mockWorkerLogs = { data: undefined, isLoading: false };
+  mockSummaryError = null;
+  mockConfigError = null;
+  mockWorkerLogs = { data: undefined, isLoading: false, isError: false, error: null };
   mockMergedVersions = loadedVersions;
   readyArgs.length = 0;
   healthArgs.length = 0;
@@ -155,6 +177,9 @@ describe('VersionDetailPage unknown version', () => {
       isLoading: false,
       inRepo: false,
       hasLoaded: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
     };
     renderPage();
 
@@ -192,6 +217,58 @@ describe('VersionDetailPage last failure', () => {
     mockHealthSummary = healthWith(null);
     renderPage();
     expect(screen.getByText('No recorded failure')).toBeTruthy();
+  });
+});
+
+describe('VersionDetailPage query errors', () => {
+  it('should_show_an_error_panel_instead_of_not_found_when_the_repository_scan_fails', () => {
+    mockMergedVersions = {
+      versions: [],
+      activeVersion: null,
+      isLoading: false,
+      inRepo: false,
+      hasLoaded: false,
+      isError: true,
+      error: new Error('repository index unavailable'),
+      refetch: vi.fn(),
+    };
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('repository index unavailable')).toBeTruthy();
+    expect(screen.queryByText('Version not found in the repository')).toBeNull();
+  });
+
+  it('should_show_a_summary_error_instead_of_no_recorded_failure', () => {
+    mockSummaryError = new Error('health summary unavailable');
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('health summary unavailable')).toBeTruthy();
+    expect(screen.queryByText('No recorded failure')).toBeNull();
+  });
+
+  it('should_show_a_config_error_instead_of_unsupported', () => {
+    mockConfigError = new Error('config request failed');
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('config request failed')).toBeTruthy();
+    expect(screen.queryByText('Not available (instance unreachable or predates this feature)')).toBeNull();
+  });
+
+  it('should_show_a_logs_error_instead_of_an_empty_log_card', () => {
+    mockWorkerLogs = {
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new Error('worker logs unavailable'),
+    };
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('worker logs unavailable')).toBeTruthy();
+    expect(screen.queryByText('No worker logs yet')).toBeNull();
   });
 });
 

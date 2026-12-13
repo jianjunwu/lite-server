@@ -9,6 +9,7 @@ import type { HealthSummary, InstanceInfo, ServerInfo } from '../api/types';
 import { InstanceForm } from '../components/InstanceForm';
 import { InstanceCard } from '../components/InstanceCard';
 import { PageHeader } from '../components/PageHeader';
+import { QueryError } from '../components/QueryError';
 import { useAuth } from '../context/AuthContext';
 import { SPACE } from '../tokens';
 
@@ -84,7 +85,9 @@ export function InstancesPage() {
         }
       />
 
-      {!instancesQuery.isLoading && instances.length === 0 ? (
+      {instancesQuery.isError && !instancesQuery.isLoading ? (
+        <QueryError error={instancesQuery.error} onRetry={() => instancesQuery.refetch()} />
+      ) : !instancesQuery.isLoading && instances.length === 0 ? (
         // Empty state is an action invitation, same button name as the page's.
         <Empty
           description={

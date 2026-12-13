@@ -21,6 +21,7 @@ import { StatusBadge, statusKind } from '../components/StatusBadge';
 import { StatNum } from '../components/StatNum';
 import { VersionCard } from '../components/VersionCard';
 import { PageHeader } from '../components/PageHeader';
+import { QueryError } from '../components/QueryError';
 import { Reveal } from '../components/PageHero';
 import { TrafficRiver } from '../components/TrafficRiver';
 import { RoutingEditor } from '../components/RoutingEditor';
@@ -245,6 +246,30 @@ export function ModelDetailPage() {
     setLoadOpen(false);
     setLoadVersion('');
   };
+
+  // A failed repository/versions query says nothing about existence — show
+  // the failure instead of the not-found page.
+  if (!merged.isLoading && merged.isError && !merged.hasLoaded) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: SPACE[5] }}>
+        <PageHeader
+          title={name}
+          breadcrumb={
+            instanceId
+              ? [
+                  { title: instName ?? instanceId, href: ilink(`/instances/${encodeURIComponent(instanceId)}`) },
+                  { title: t('models.title'), href: ilink('/models') },
+                  { title: name },
+                ]
+              : undefined
+          }
+        />
+        <Card size="small">
+          <QueryError error={merged.error} onRetry={merged.refetch} />
+        </Card>
+      </div>
+    );
+  }
 
   // Neither in the repository nor in the registry — a genuinely unknown model.
   if (!merged.isLoading && !merged.inRepo && !merged.hasLoaded) {

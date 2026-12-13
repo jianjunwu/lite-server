@@ -8,12 +8,16 @@ import { ModelDetailPage } from '../pages/ModelDetailPage';
 import type { MergedVersionsResult } from '../api/hooks';
 import type { HealthSummary } from '../api/types';
 
+const mockMergedRefetch = vi.fn();
 const mockMerged: MergedVersionsResult = {
   versions: [],
   activeVersion: null,
   isLoading: false,
   inRepo: true,
   hasLoaded: false,
+  isError: false,
+  error: null,
+  refetch: mockMergedRefetch,
 };
 
 const mockModelsList = {
@@ -167,6 +171,9 @@ afterEach(() => {
   mockMerged.isLoading = false;
   mockMerged.inRepo = true;
   mockMerged.hasLoaded = false;
+  mockMerged.isError = false;
+  mockMerged.error = null;
+  mockMergedRefetch.mockClear();
   mockHealth.data = undefined;
   mockTimelineAll.data = undefined;
   mockTimelineAll.isLoading = false;
@@ -269,6 +276,19 @@ describe('ModelDetailPage unloaded model', () => {
     renderPage('nope');
     expect(screen.getByText(/not found/i)).toBeTruthy();
     expect(screen.getByRole('link', { name: /Models/ })).toBeTruthy();
+  });
+
+  it('should_show_an_error_panel_instead_of_not_found_when_the_repository_scan_fails', () => {
+    mockMerged.inRepo = false;
+    mockMerged.isError = true;
+    mockMerged.error = new Error('repository index unavailable');
+    renderPage('echo');
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('repository index unavailable')).toBeTruthy();
+    expect(screen.queryByText(/not found/i)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(mockMergedRefetch).toHaveBeenCalled();
   });
 
   it('should_list_model_grants_in_the_access_tab_for_instance_admins', async () => {

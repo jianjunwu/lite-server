@@ -24,6 +24,7 @@ import type { TimelineEntry } from '../api/types';
 import { StatusBadge } from '../components/StatusBadge';
 import { VersionCard } from '../components/VersionCard';
 import { PageHeader } from '../components/PageHeader';
+import { QueryError } from '../components/QueryError';
 import { Reveal } from '../components/PageHero';
 import { TrafficRiver } from '../components/TrafficRiver';
 import { UploadDrawer } from '../components/UploadDrawer';
@@ -423,7 +424,11 @@ export function ModelsPage() {
           {t('models.noneLoaded', { count: rows.length })}
         </Typography.Text>
       )}
-      {!merged.isLoading && rows.length === 0 ? (
+      {!merged.isLoading && merged.isError && merged.data.length === 0 ? (
+        <Card>
+          <QueryError error={merged.error} onRetry={merged.refetch} />
+        </Card>
+      ) : !merged.isLoading && rows.length === 0 ? (
         <Card>
           <Empty description={t('models.emptyGuide')}>
             {can('operator') && (

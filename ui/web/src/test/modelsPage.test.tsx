@@ -8,10 +8,21 @@ import { ModelsPage } from '../pages/ModelsPage';
 import type { MergedModel } from '../api/merge';
 import type { MergedVersionsResult } from '../api/hooks';
 
-const mockList: { data: MergedModel[]; isLoading: boolean; repoUnavailable: boolean } = {
+const mockRefetch = vi.fn();
+const mockList: {
+  data: MergedModel[];
+  isLoading: boolean;
+  repoUnavailable: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
+} = {
   data: [],
   isLoading: false,
   repoUnavailable: false,
+  isError: false,
+  error: null,
+  refetch: mockRefetch,
 };
 const mockVersions: Record<string, MergedVersionsResult> = {};
 let mockTimelineSnapshots: { model: string; version: string; entries: unknown[] }[] = [];
@@ -90,6 +101,9 @@ function renderPage() {
 afterEach(() => {
   vi.unstubAllGlobals();
   mockList.data = [];
+  mockList.isError = false;
+  mockList.error = null;
+  mockRefetch.mockClear();
   mockCanInstance = true;
   runLifecycle.mockClear();
   mockTimelineSnapshots = [];
@@ -160,6 +174,19 @@ describe('ModelsPage repository view', () => {
     expect(screen.getByText(/Upload a model or run an example/)).toBeTruthy();
   });
 
+  it('should_show_an_error_panel_instead_of_upload_guidance_when_the_list_fails', () => {
+    mockList.data = [];
+    mockList.isError = true;
+    mockList.error = new Error('model list unavailable');
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('model list unavailable')).toBeTruthy();
+    expect(screen.queryByText(/Upload a model or run an example/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(mockRefetch).toHaveBeenCalled();
+  });
+
   it('should_delete_a_model_after_typing_its_name', async () => {
     const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(() =>
       Promise.resolve(
@@ -202,6 +229,9 @@ describe('ModelsPage repository view', () => {
       isLoading: false,
       inRepo: true,
       hasLoaded: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
     };
     renderPage();
     // Collapsed by default: the card stays a summary until asked.
@@ -264,6 +294,9 @@ describe('ModelsPage repository view', () => {
       isLoading: false,
       inRepo: true,
       hasLoaded: true,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
     };
     renderPage();
     // Singular: one version, one worker (label is the rail's own text node).
@@ -295,6 +328,9 @@ describe('ModelsPage live chips', () => {
       isLoading: false,
       inRepo: true,
       hasLoaded: true,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
     };
     // One page-level poll fans out to every card.
     mockTimelineSnapshots = [

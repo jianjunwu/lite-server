@@ -117,6 +117,11 @@ export interface MergedModelsResult {
   /** True on older servers without /v2/repository/index — the list then
    * degrades to the loaded-only view. */
   repoUnavailable: boolean;
+  /** A source query settled in error. Callers must render an error state
+   * instead of an empty/not-found state. */
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
 }
 
 /** Models page data: every model in the repository plus runtime state. */
@@ -131,6 +136,12 @@ export function useMergedModels(instanceId: string | null): MergedModelsResult {
     data,
     isLoading: modelsQuery.isLoading || repoQuery.isLoading,
     repoUnavailable: repoQuery.isError,
+    isError: modelsQuery.isError || repoQuery.isError,
+    error: modelsQuery.error ?? repoQuery.error,
+    refetch: () => {
+      void modelsQuery.refetch();
+      void repoQuery.refetch();
+    },
   };
 }
 
@@ -140,6 +151,11 @@ export interface MergedVersionsResult extends MergedVersions {
   inRepo: boolean;
   /** At least one version is currently loaded. */
   hasLoaded: boolean;
+  /** A source query settled in error. Callers must render an error state
+   * instead of an empty/not-found state. */
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
 }
 
 /** One model's versions: registry state overlaid on the repository scan.
@@ -165,6 +181,12 @@ export function useMergedVersions(
     isLoading: versionsQuery.isLoading || repoQuery.isLoading,
     inRepo: (repoQuery.data?.models ?? []).some((e) => e.name === model),
     hasLoaded: merged.versions.some((v) => v.loaded),
+    isError: versionsQuery.isError || repoQuery.isError,
+    error: versionsQuery.error ?? repoQuery.error,
+    refetch: () => {
+      void versionsQuery.refetch();
+      void repoQuery.refetch();
+    },
   };
 }
 

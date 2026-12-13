@@ -173,4 +173,16 @@ describe('InstancesPage empty state', () => {
     expect(await screen.findByText('No instances configured')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /Add instance$/ })).toHaveLength(2);
   });
+
+  it('should_show_an_error_panel_instead_of_the_empty_cta_when_the_request_fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(new Response('bad gateway', { status: 502 }))),
+    );
+    renderPage();
+
+    expect(await screen.findByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(screen.queryByText('No instances configured')).toBeNull();
+  });
 });

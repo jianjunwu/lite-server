@@ -5,15 +5,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { OverviewPage } from '../pages/OverviewPage';
 
+const prodInstances = {
+  instances: [
+    { id: 'prod', name: 'Prod', base_url: 'http://backend:8000', has_admin_key: false, readonly: false, effective_role: 'admin' },
+  ],
+};
+
+const mockInstancesRefetch = vi.fn();
+const mockInstancesQuery: {
+  data: typeof prodInstances | undefined;
+  isLoading: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
+} = { data: prodInstances, isLoading: false, isError: false, error: null, refetch: mockInstancesRefetch };
+
 vi.mock('../api/hooks', () => ({
-  useInstances: () => ({
-    data: {
-      instances: [
-        { id: 'prod', name: 'Prod', base_url: 'http://backend:8000', has_admin_key: false, readonly: false, effective_role: 'admin' },
-      ],
-    },
-    isLoading: false,
-  }),
+  useInstances: () => mockInstancesQuery,
 }));
 
 vi.mock('../components/EChart', () => ({ EChart: () => null }));
@@ -54,6 +62,11 @@ function stubInstanceApis() {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  mockInstancesQuery.data = prodInstances;
+  mockInstancesQuery.isLoading = false;
+  mockInstancesQuery.isError = false;
+  mockInstancesQuery.error = null;
+  mockInstancesRefetch.mockClear();
 });
 
 describe('OverviewPage scale group and instance cards', () => {
@@ -196,6 +209,53 @@ describe('OverviewPage scale group and instance cards', () => {
     expect(screen.queryByRole('link', { name: 'echo' })).toBeNull();
     const card = screen.getByText('Prod').closest('.ant-card') as HTMLElement;
     expect(card.closest('a')).toHaveAttribute('href', '/instances/prod?i=prod');
+  });
+});
+
+describe('OverviewPage query errors', () => {
+  function renderPage() {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <MemoryRouter initialEntries={['/overview?i=prod']}>
+        <QueryClientProvider client={queryClient}>
+          <OverviewPage />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  const statValue = (label: string) =>
+    screen.getByText(label).previousElementSibling?.textContent;
+
+  it('should_show_an_error_panel_instead_of_the_no_instances_state_when_the_list_fails', () => {
+    mockInstancesQuery.data = undefined;
+    mockInstancesQuery.isError = true;
+    mockInstancesQuery.error = new Error('instances unavailable');
+    renderPage();
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('instances unavailable')).toBeTruthy();
+    expect(screen.queryByText('No instances configured')).toBeNull();
+  });
+
+  it('should_mark_live_stats_unavailable_instead_of_reporting_zero_when_a_poll_fails', async () => {
+    stubInstanceApis();
+    const okFetch = vi.mocked(fetch);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/metrics/timeline') || url.includes('/metrics/alerts')) {
+          return Promise.resolve(new Response('bad gateway', { status: 502 }));
+        }
+        return okFetch(input);
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByText('Some instance metrics could not be loaded')).toBeTruthy();
+    expect(statValue('Fleet QPS')).toBe('-');
+    expect(statValue('Active alerts')).toBe('-');
   });
 });
 
