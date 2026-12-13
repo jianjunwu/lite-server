@@ -300,6 +300,9 @@ impl WorkerZmqClient {
                     error!("{}", msg);
                     let _ = bound_tx.send(Some(Err(msg.clone())));
                     *fatal_in_actor.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    // Same ordering rule as the shutdown branch: the exit
+                    // signal must not outrun the receiver's drop.
+                    drop(cmd_rx);
                     return;
                 }};
             }
@@ -392,6 +395,12 @@ impl WorkerZmqClient {
                     drain_commands(&mut cmd_rx, &socket, &mut pending, &mut stream_routes),
                     DrainOutcome::Shutdown
                 ) {
+                    // Close the command channel BEFORE the exit signal fires:
+                    // `ExitGuard` (and therefore `shutdown()`'s return) must
+                    // never be observed while a `send_chunk` can still enqueue
+                    // into a receiver that is about to be dropped — that send
+                    // would report success and the frame would vanish.
+                    drop(cmd_rx);
                     info!("ZMQ command channel closed, draining pending and shutting down");
                     for (uid, tx) in pending.drain() {
                         let _ = tx.send(error_response(&uid, "Worker shutting down"));
