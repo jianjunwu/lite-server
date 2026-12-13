@@ -68,12 +68,22 @@ fn d30_element_payload(
 /// the status message (numeric-in-message convention, worker parity: 4xx
 /// passthrough / 5xx 500 / queue 503 / deadline 504 / load 503 / validation
 /// 400, via `AppError::http_status`).
+///
+/// The message body comes from the unary mapper, so an unexpected/internal/
+/// worker/transport detail (endpoint, pid, path) never reaches the element —
+/// only the sanitized public message does, with the original logged. A
+/// client-class 4xx keeps its authored detail, matching the direct batch path.
 fn d30_element_error(e: &AppError) -> pb::InferResponse {
+    let http_status = e.http_status().as_u16();
+    if !(400..500).contains(&http_status) {
+        tracing::error!(error = %e, "ensemble batch element error");
+    }
+    let message = app_error_to_grpc_status(e).message().to_string();
     pb::InferResponse {
         data: bytes::Bytes::new(),
         status: Some(pb::Status {
             code: "Error".to_string(),
-            message: format!("{} {}", e.http_status().as_u16(), e),
+            message: format!("{} {}", http_status, message),
         }),
         metrics: None,
         // This path's own status rides Status.message (above); no
@@ -690,6 +700,53 @@ mod tests {
                 .message
                 .starts_with("504"),
             "step timeout → 504"
+        );
+    }
+
+    /// A worker crash carries an internal detail (pid, path). The ensemble
+    /// element error must keep the 500-class row but replace the detail with
+    /// the static public message — the direct batch path already does this.
+    #[test]
+    fn d30_element_error_sanitizes_worker_crash_detail() {
+        let e = crate::error::AppError::WorkerCrashed(
+            "worker pid 123 crashed at /internal/path".to_string(),
+        );
+        let resp = d30_element_error(&e);
+        let status = resp.status.as_ref().unwrap();
+        assert!(
+            status.message.starts_with("500"),
+            "worker crash → 500, got {}",
+            status.message
+        );
+        assert!(
+            !status.message.contains("pid 123"),
+            "worker pid must stay server-side, got {}",
+            status.message
+        );
+        assert!(
+            !status.message.contains("/internal/path"),
+            "internal path must stay server-side, got {}",
+            status.message
+        );
+        assert_eq!(status.message, "500 service temporarily unavailable");
+    }
+
+    /// Client-class 4xx detail describes the client's own element and stays
+    /// verbatim.
+    #[test]
+    fn d30_element_error_preserves_client_class_detail() {
+        let e = crate::error::AppError::InvalidRequestBody("element is not valid JSON".to_string());
+        let resp = d30_element_error(&e);
+        let status = resp.status.as_ref().unwrap();
+        assert!(
+            status.message.starts_with("400"),
+            "invalid body → 400, got {}",
+            status.message
+        );
+        assert!(
+            status.message.contains("element is not valid JSON"),
+            "client-class detail must be preserved, got {}",
+            status.message
         );
     }
 
