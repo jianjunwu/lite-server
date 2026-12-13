@@ -27,7 +27,7 @@
     },
     "crates/engine/src/worker/lifecycle.rs": {
       "expires": "0.10.0",
-      "lines": 4069,
+      "lines": 4065,
       "owner": "W10"
     },
     "crates/engine/src/worker/process.rs": {

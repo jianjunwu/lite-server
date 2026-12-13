@@ -2021,6 +2021,31 @@ impl WorkerManager {
                     let _ = tx.send(());
                 }
             }
+            // Wait for the monitor to reap each killed worker before deleting
+            // its socket path. A live worker can still re-create the IPC
+            // socket, and a replacement binding the same path would race the
+            // delete; the monitor resolves `done_rx` only after the waitpid
+            // completes. Bounded by `kill_timeout` so a wedged monitor cannot
+            // hold the delete hostage.
+            for proc in procs.iter_mut() {
+                let Some(done_rx) = proc.done_rx.take() else {
+                    continue;
+                };
+                if proc.kill_timeout.is_zero() {
+                    continue;
+                }
+                if tokio::time::timeout(proc.kill_timeout, done_rx)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        model = %model_name, version = %version,
+                        worker_id = proc.worker_id,
+                        "force-unloaded worker was not reaped within kill_timeout; \
+                         removing its socket path anyway"
+                    );
+                }
+            }
             // Clean up ZMQ socket files (Unix only).
             #[cfg(unix)]
             for proc in procs.iter() {
@@ -2937,31 +2962,6 @@ class TestAPI(LitAPI):
         assert!(
             registry.get("m", Some("1")).is_some(),
             "active version must never be evicted"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_enforce_max_loaded_versions_no_limit_is_noop() {
-        let registry = Arc::new(ModelRegistry::new());
-        registry.set_strategy("m", &lru_strategy(None)).unwrap();
-        for v in ["1", "2", "3"] {
-            registry
-                .register(
-                    "m",
-                    v,
-                    ModelConfig::default(),
-                    ModelType::LitAPI,
-                    std::path::PathBuf::new(),
-                )
-                .unwrap();
-        }
-
-        let wm = lru_test_manager(&registry);
-        wm.enforce_max_loaded_versions("m").await.unwrap();
-        assert_eq!(
-            registry.list_versions("m").len(),
-            3,
-            "no limit → nothing evicted"
         );
     }
 

@@ -314,3 +314,100 @@ async fn shutdown_reclaims_ensemble_status_coordinator_and_registry_entry() {
         };
         assert_eq!(warmup_fallback_budget(&large), Duration::from_secs(600));
     }
+
+#[tokio::test]
+async fn test_enforce_max_loaded_versions_no_limit_is_noop() {
+    let registry = Arc::new(ModelRegistry::new());
+    registry.set_strategy("m", &lru_strategy(None)).unwrap();
+    for v in ["1", "2", "3"] {
+        registry
+            .register(
+                "m",
+                v,
+                ModelConfig::default(),
+                ModelType::LitAPI,
+                std::path::PathBuf::new(),
+            )
+            .unwrap();
+    }
+
+    let wm = lru_test_manager(&registry);
+    wm.enforce_max_loaded_versions("m").await.unwrap();
+    assert_eq!(
+        registry.list_versions("m").len(),
+        3,
+        "no limit → nothing evicted"
+    );
+}
+
+/// The force path deletes the worker's ZMQ socket file. It must first let
+/// the monitor reap the process: a live worker can re-create the IPC path,
+/// so deleting it eagerly races a reload that binds the same socket.
+/// Observable ordering: the path survives until the reap channel resolves.
+#[cfg(unix)]
+#[tokio::test]
+async fn force_unload_waits_for_the_reap_before_removing_the_socket() {
+    let tag = "fur";
+    let dir = std::env::temp_dir().join(format!("lite-server-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("worker.sock");
+    std::fs::write(&socket, b"stale").unwrap();
+
+    let registry = Arc::new(ModelRegistry::new());
+    registry
+        .register(
+            tag,
+            "1",
+            ModelConfig::default(),
+            crate::registry::types::ModelType::LitAPI,
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+    let wm = Arc::new(WorkerManager::new(
+        registry,
+        std::env::temp_dir(),
+        Arc::new(InferenceQueue::new()),
+        "error".to_string(),
+        Arc::new(CallbackRunner::new()),
+    ));
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    wm.workers.write().await.insert(
+        model_version_key(tag, "1"),
+        vec![WorkerProcess {
+            worker_id: 0,
+            endpoint: format!("ipc://{}", socket.display()),
+            server_token: String::new(),
+            shutdown_tx: Some(shutdown_tx),
+            done_rx: Some(done_rx),
+            kill_timeout: Duration::from_secs(5),
+        }],
+    );
+
+    let unload = {
+        let wm = wm.clone();
+        tokio::spawn(async move { wm.force_unload_version(tag, "1").await })
+    };
+
+    // Force-unload signals the monitor first; the reap is still pending.
+    shutdown_rx
+        .await
+        .expect("the force path must signal the worker to die");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        socket.exists(),
+        "the socket path must survive until the monitor has reaped the worker"
+    );
+
+    let _ = done_tx.send(());
+    unload
+        .await
+        .expect("unload task must not panic")
+        .expect("force unload must succeed");
+    assert!(
+        !socket.exists(),
+        "the socket is removed once the monitor's reap resolves"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
