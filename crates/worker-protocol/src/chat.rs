@@ -172,7 +172,9 @@ impl ChatUsage {
         Self {
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
+            // The wire fields are u32; a backend reporting extreme counts must
+            // not panic the typed usage chunk. Saturate instead.
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
         }
     }
 }
@@ -370,6 +372,16 @@ mod tests {
                 total_tokens: 8,
             }
         );
+    }
+
+    #[test]
+    fn usage_total_saturates_instead_of_panicking() {
+        assert_eq!(ChatUsage::new(u32::MAX, 1).total_tokens, u32::MAX);
+        assert_eq!(ChatUsage::new(1, u32::MAX).total_tokens, u32::MAX);
+        assert_eq!(ChatUsage::new(u32::MAX, u32::MAX).total_tokens, u32::MAX);
+        // Serializing the saturated chunk must not panic either.
+        let value = serde_json::to_value(ChatUsage::new(u32::MAX, u32::MAX)).unwrap();
+        assert_eq!(value["total_tokens"], u32::MAX);
     }
 
     #[test]
