@@ -262,14 +262,14 @@ impl WorkerStreamHandle for DirectStreamHandle {
         &self.stream_id
     }
 
-    async fn send_chunk(&self, data: bytes::Bytes) {
+    async fn send_chunk(&self, data: bytes::Bytes) -> Result<(), AppError> {
         let chunk_req = streaming::build_stream_chunk(self.stream_id.clone(), data);
-        let _ = self.client.send_raw(chunk_req).await;
+        self.client.send_raw(chunk_req).await
     }
 
-    async fn close(&self) {
+    async fn close(&self) -> Result<(), AppError> {
         let close_req = streaming::build_stream_close(self.stream_id.clone());
-        let _ = self.client.send_raw(close_req).await;
+        self.client.send_raw(close_req).await
     }
 
     async fn cancel(&self) {
@@ -432,6 +432,43 @@ mod tests {
         assert_eq!(open.bidi, Some(true), "bidi open must set the bidi flag");
         assert_eq!(open.decoupled, None);
         assert_eq!(open.data.as_ref(), b"{}");
+    }
+
+    /// A closed worker client must surface on the input side: silently
+    /// returning `()` let a chunk (or the half-close) vanish while the
+    /// request still looked successful.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_chunk_and_close_report_a_closed_worker_client() {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry,
+            PathBuf::new(),
+            queue,
+            "warn".to_string(),
+            Arc::new(CallbackRunner::new()),
+        ));
+        let client = Arc::new(WorkerZmqClient::new(ipc_endpoint("closed-client")));
+        // Stop the actor: every later enqueue observes a closed command
+        // channel, exactly like a worker whose transport has gone away.
+        client.shutdown().await;
+
+        let handle = DirectStreamHandle {
+            stream_id: StreamId::try_new("closed-handle").unwrap(),
+            client,
+            model: "closed".to_string(),
+            version: "1".to_string(),
+            worker_manager,
+        };
+
+        assert!(
+            handle.send_chunk(Bytes::from_static(b"x")).await.is_err(),
+            "a rejected chunk send must not be swallowed"
+        );
+        assert!(
+            handle.close().await.is_err(),
+            "a rejected half-close must not be swallowed"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

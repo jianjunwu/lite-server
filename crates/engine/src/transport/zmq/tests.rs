@@ -2,6 +2,7 @@ use super::*;
 
 mod cancel;
 mod fail_all;
+mod input_tests;
 
 /// A wedged actor must not park the caller before the response timeout
 /// starts: enqueueing itself is bounded.

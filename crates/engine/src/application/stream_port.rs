@@ -81,10 +81,22 @@ pub trait WorkerStreamHandle: crate::sealed::Sealed + Send + Sync {
     fn stream_id(&self) -> &StreamId;
 
     /// Forward one client chunk to the worker (WS bidirectional input).
-    async fn send_chunk(&self, data: Bytes);
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error when the command queue is closed/full or
+    /// the worker actor rejects the send. A failed chunk delivery truncates
+    /// the client's input, so the caller must terminate the session with a
+    /// terminal error instead of continuing.
+    async fn send_chunk(&self, data: Bytes) -> Result<(), AppError>;
 
     /// Gracefully end the worker's input side (WS app-level close).
-    async fn close(&self);
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_chunk`]. A lost half-close leaves the worker waiting
+    /// for input it will never receive, so the caller must surface it.
+    async fn close(&self) -> Result<(), AppError>;
 
     /// Cancel on the worker that owns the stream (targeted).
     async fn cancel(&self);

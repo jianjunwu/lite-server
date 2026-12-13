@@ -356,6 +356,11 @@ async fn h2_bidi_entry_impl(
     // Set by the direct-worker branch so the request span can carry the
     // selected worker once the stream is open.
     let mut opened_worker_id: Option<u32> = None;
+    // Reader→forwarder signal for a failed client-input send. `send_chunk`/
+    // `close` only fail when the worker send is rejected; the forwarder must
+    // then emit a terminal error frame instead of letting the truncated input
+    // read as a clean worker EOF.
+    let (input_err_tx, mut input_err_rx) = mpsc::channel::<AppError>(1);
     let (mut source, cancel, incoming_task, inflight_guard) = if is_ensemble {
         let max_body = state
             .config
@@ -579,6 +584,7 @@ async fn h2_bidi_entry_impl(
         // Open (full-duplex).
         let incoming_handle = Arc::clone(&handle);
         let stream_id_inc = stream_id.clone();
+        let input_err_tx = input_err_tx.clone();
         let incoming_task = tokio::spawn(async move {
             let mut buf = remainder_buf;
             let mut body_stream = body_stream;
@@ -588,10 +594,16 @@ async fn h2_bidi_entry_impl(
                     Ok(Some(chunk)) => {
                         match chunk.payload {
                             Some(pb::bidi_chunk::Payload::Data(data)) => {
-                                incoming_handle.send_chunk(data.data).await;
+                                if let Err(e) = incoming_handle.send_chunk(data.data).await {
+                                    let _ = input_err_tx.send(e).await;
+                                    return;
+                                }
                             }
                             Some(pb::bidi_chunk::Payload::Close(_)) => {
-                                incoming_handle.close().await;
+                                if let Err(e) = incoming_handle.close().await {
+                                    let _ = input_err_tx.send(e).await;
+                                    return;
+                                }
                                 close_sent = true;
                                 break; // graceful close
                             }
@@ -621,9 +633,12 @@ async fn h2_bidi_entry_impl(
             }
             // Body EOF (or transport error) without an explicit Close frame →
             // gracefully end worker input (same half-close semantics as gRPC
-            // bidi).
+            // bidi). A failed half-close leaves the worker waiting for input,
+            // so it must surface as a terminal session error.
             if !close_sent {
-                incoming_handle.close().await;
+                if let Err(e) = incoming_handle.close().await {
+                    let _ = input_err_tx.send(e).await;
+                }
             }
         });
         // The in-flight guard rides inside the session (dropped with it at
@@ -785,6 +800,10 @@ async fn h2_bidi_entry_impl(
                         Some(codec) => codec,
                         None => &crate::protocol::native::NATIVE_CODEC,
                     };
+                    // Keep the primary sender alive for the forwarder's
+                    // lifetime: the channel only ever carries a failure, so a
+                    // dropped sender must not read as one.
+                    let _input_err_keepalive = input_err_tx;
                     // Outgoing loop: worker chunks → LPM frames → tx.
                     let open_time = std::time::Instant::now();
                     let mut first_chunk = true;
@@ -822,6 +841,36 @@ async fn h2_bidi_entry_impl(
                             // the next frame send / idle deadline.
                             _ = tx.closed() => {
                                 reason = prometheus::StreamCloseReason::Cancel;
+                                break;
+                            }
+                            // The client's input could not reach the worker
+                            // (command queue closed/full, or the actor dropped
+                            // the frame): emit the terminal error frame so the
+                            // truncation is visible, then stop.
+                            maybe_input_err = input_err_rx.recv() => {
+                                if let Some(e) = maybe_input_err {
+                                    tracing::warn!(
+                                        stream_id = %stream_id_out,
+                                        error = %e,
+                                        "bidi client input forward failed"
+                                    );
+                                }
+                                reason = prometheus::StreamCloseReason::Error;
+                                let frame = h2_error_frame(
+                                    &stream_id_out,
+                                    "failed to forward client input to worker",
+                                    "",
+                                );
+                                let _ = send_frame_bounded(
+                                    &tx,
+                                    frame,
+                                    None,
+                                    Some(streaming::TERMINAL_SEND_TIMEOUT),
+                                )
+                                .await;
+                                crate::callback::fire_inference_response(
+                                    &cb_runner, &req_ctx, open_time,
+                                );
                                 break;
                             }
                             received = source.recv(
@@ -1187,6 +1236,7 @@ mod tests {
     include!("bidi_extra_tests.rs");
     include!("bidi_disconnect_tests.rs");
     include!("bidi_security_tests.rs");
+    include!("bidi_ratchet_tests.rs");
 
     use super::*;
     use crate::callback::CallbackRunner;
@@ -2046,88 +2096,4 @@ mod tests {
         .await;
     }
 
-    // ===== Malformed-frame input close ======================================
-    // A malformed LPM frame after Open must still end the worker's input: the
-    // incoming task's `Err(_) => return` path would otherwise skip the body-EOF
-    // Close, so the worker's generator never learns the input ended and waits
-    // until its own timeout; the client gets no error frame either. The worker
-    // must observe StreamRequest::Close after the bad frame.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_f09_bad_frame_must_close_worker_input() {
-        let model = "bidi_f09";
-        let endpoint = ipc_endpoint(model);
-        let (_w, actions) = spawn_recording_worker(endpoint.clone());
-        let state = ready_state(model, endpoint).await;
-        state.registry.activate_version(model, "1").unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        let (body_tx, resp) = start_bidi_session(model, state).await;
-        tokio::spawn(async move {
-            let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
-        });
-
-        assert_eq!(
-            actions
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .as_deref(),
-            Ok("open"),
-            "worker must see StreamOpen"
-        );
-
-        // A malformed LPM frame (non-zero flag byte → LpmError::BadFlag).
-        body_tx
-            .send(Ok(Bytes::from_static(&[0xff, 0x00, 0x00, 0x00, 0x00])))
-            .await
-            .expect("send bad frame");
-
-        assert_eq!(
-            actions
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .as_deref(),
-            Ok("close"),
-            "a decode error in the incoming task must still deliver the \
-             half-close (StreamRequest::Close) so the worker's generator \
-             sees the input end; the current `Err(_) => return` skips it and \
-             the worker waits until its own timeout"
-        );
-    }
-
-    /// A full response channel with a stalled reader must give up at the
-    /// request's OWN deadline — not wait out the (much longer) chunk-idle
-    /// budget. Without the overall deadline the helper would wait out the idle
-    /// budget, so a short `x-lite-timeout` request would keep the admission /
-    /// in-flight / ensemble guards for the whole idle-cap overshoot.
-    #[tokio::test]
-    async fn send_frame_bounded_honours_the_overall_deadline() {
-        // Capacity 1, pre-filled: the next send blocks until the bound fires.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        tx.send(Bytes::from_static(b"fill"))
-            .await
-            .expect("first frame fills the slot");
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-        // An idle budget far longer than the deadline: an idle-only bound
-        // would block here for the whole 30s.
-        let idle = Some(std::time::Duration::from_secs(30));
-
-        let start = std::time::Instant::now();
-        let delivered =
-            send_frame_bounded(&tx, Bytes::from_static(b"chunk"), Some(deadline), idle).await;
-        let elapsed = start.elapsed();
-
-        assert!(!delivered, "a stalled reader must not receive the frame");
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "the send must be bounded by the overall deadline (~150ms), not the \
-             30s idle budget; took {elapsed:?}"
-        );
-        assert!(
-            elapsed >= std::time::Duration::from_millis(100),
-            "the send must wait out the deadline rather than fail instantly; took {elapsed:?}"
-        );
-
-        // The filler is still queued — nothing was delivered.
-        let first = rx.recv().await.expect("filler frame");
-        assert_eq!(first.as_ref(), b"fill");
-    }
 }

@@ -1241,7 +1241,7 @@ mod request_metrics_tests {
 
     include!("security_regression_tests.rs");
 
-    include!("disconnect_tests.rs");
+    include!("disconnect_tests.rs"); include!("bidi_input_tests.rs");
 
     // --- handler-level metric recording ---
 

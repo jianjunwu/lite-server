@@ -2576,12 +2576,20 @@ async fn handle_ws_stream(
         );
     }
 
-    // gone_tx: carries an optional error message from the reader to the writer.
-    // None = no signal (writer keeps running); Some("") = client disconnect
-    // (writer breaks); Some("msg") = protocol error (writer sends msg then breaks).
-    // The main task holds the primary sender so the watch channel stays alive
-    // after the reader exits (preventing spurious wake-ups on drop).
-    let (gone_tx, mut gone_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+    // gone_tx: reader→writer termination signal.
+    // None = no signal (writer keeps running); Disconnect = client gone
+    // (writer breaks silently); Protocol(msg) = protocol violation (1003
+    // error frame); WorkerInput = the client's input could not be delivered
+    // to the worker (server-side error frame, so truncation is not a clean
+    // EOF). The main task holds the primary sender so the watch channel stays
+    // alive after the reader exits (preventing spurious wake-ups on drop).
+    #[derive(Clone)]
+    enum ReaderSignal {
+        Disconnect,
+        Protocol(String),
+        WorkerInput,
+    }
+    let (gone_tx, mut gone_rx) = tokio::sync::watch::channel::<Option<ReaderSignal>>(None);
     let gone_tx_reader = gone_tx.clone();
 
     // Reader task: C→S frames. Forwards binary chunks and close to worker
@@ -2621,19 +2629,19 @@ async fn handle_ws_stream(
                             &reader_client,
                         )
                         .await;
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     Ok(Message::Text(t)) if is_close_frame(&t) => return,
                     Ok(Message::Text(_)) | Ok(Message::Binary(_)) => {
-                        let _ = gone_tx_reader.send(Some(
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
                             "frames after the aggregation trigger are rejected (multi-round)"
                                 .to_string(),
-                        ));
+                        )));
                         break;
                     }
                     Ok(Message::Close(_)) | Err(_) => {
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     _ => {} // Ping/Pong ignored
@@ -2645,38 +2653,60 @@ async fn handle_ws_stream(
             StreamCancel::Direct(handle) => Arc::clone(handle),
             StreamCancel::Ensemble { .. } => unreachable!("non-ensemble selects the direct cancel"),
         };
+        let stream_id_for_reader = stream_id.clone();
         tokio::spawn(async move {
             while let Some(msg) = ws_stream.next().await {
                 match msg {
                     // Decoupled stream accepts no data frames after the first.
                     Ok(Message::Binary(_bin)) if decoupled => {
-                        let _ = gone_tx_reader
-                            .send(Some("decoupled stream accepts no data frames".to_string()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
+                            "decoupled stream accepts no data frames".to_string(),
+                        )));
                         break;
                     }
-                    // Coupled: forward Binary as stream chunk (existing behavior).
+                    // Coupled: forward Binary as stream chunk. A rejected send
+                    // truncates the input; surface it as a terminal error.
                     Ok(Message::Binary(bin)) => {
-                        reader_handle.send_chunk(bin).await;
+                        if let Err(e) = reader_handle.send_chunk(bin).await {
+                            tracing::warn!(
+                                stream_id = %stream_id_for_reader,
+                                error = %e,
+                                "ws client input forward failed"
+                            );
+                            let _ = gone_tx_reader.send(Some(ReaderSignal::WorkerInput));
+                            break;
+                        }
                     }
                     // Decoupled cancel/close are aliases → cancel worker, signal gone.
                     Ok(Message::Text(t)) if decoupled && is_cancel_or_close_frame(&t) => {
                         reader_handle.cancel().await;
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
-                    // Coupled: app-level close → send close to worker (existing).
+                    // Coupled: app-level close → send close to worker. A lost
+                    // half-close leaves the worker waiting for input, so it
+                    // must surface as a terminal error.
                     Ok(Message::Text(t)) if !decoupled && is_close_frame(&t) => {
-                        reader_handle.close().await;
-                        return; // graceful: don't signal gone, writer continues
+                        if let Err(e) = reader_handle.close().await {
+                            tracing::warn!(
+                                stream_id = %stream_id_for_reader,
+                                error = %e,
+                                "ws client half-close forward failed"
+                            );
+                            let _ = gone_tx_reader.send(Some(ReaderSignal::WorkerInput));
+                        }
+                        return; // graceful: writer continues until it ends
                     }
                     Ok(Message::Close(_)) | Err(_) => {
                         // Client disconnect → signal writer to terminate.
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     Ok(Message::Text(_)) => {
                         // Unknown control frame → protocol error.
-                        let _ = gone_tx_reader.send(Some("unknown control frame".to_string()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
+                            "unknown control frame".to_string(),
+                        )));
                         break;
                     }
                     _ => {} // Ping/Pong ignored
@@ -2770,27 +2800,33 @@ async fn handle_ws_stream(
                     }
                 }
                 _ = gone_rx.changed() => {
-                    // Reader signalled: send error (if any) to client, then break.
-                    // gone=Some(msg) → protocol violation; gone=Some("")/None →
-                    // client disconnected (cancel).
-                    let err_msg = match &*gone_rx.borrow() {
-                        Some(msg) if !msg.is_empty() => Some(msg.clone()),
-                        _ => None,
-                    };
-                    reason = if err_msg.is_some() {
-                        prometheus::StreamCloseReason::Protocol
-                    } else {
-                        prometheus::StreamCloseReason::Cancel
-                    };
-                    drop(gone_rx.borrow());
-                    if let Some(msg) = err_msg {
-                        // A protocol violation (multi-round frames
-                        // after the aggregation trigger / data on a
-                        // decoupled stream) closes with 1003 +
-                        // {error:{code,message}} — same contract as every
-                        // other WS error, via ws_terminal::send_error.
-                        let e = AppError::InvalidRequestBody(msg);
-                        ws_terminal::send_error(&mut ws_sink, &e).await;
+                    // Reader signalled: send the matching terminal frame (if
+                    // any) to the client, then break.
+                    let signal = gone_rx.borrow().clone();
+                    match signal {
+                        Some(ReaderSignal::Protocol(msg)) => {
+                            reason = prometheus::StreamCloseReason::Protocol;
+                            // A protocol violation (multi-round frames
+                            // after the aggregation trigger / data on a
+                            // decoupled stream) closes with 1003 +
+                            // {error:{code,message}} — same contract as every
+                            // other WS error, via ws_terminal::send_error.
+                            let e = AppError::InvalidRequestBody(msg);
+                            ws_terminal::send_error(&mut ws_sink, &e).await;
+                        }
+                        Some(ReaderSignal::WorkerInput) => {
+                            reason = prometheus::StreamCloseReason::Error;
+                            // The worker rejected the client's input; the
+                            // session is truncated. Surface a server-side
+                            // terminal error rather than a clean EOF.
+                            let e = AppError::Transport(
+                                "failed to forward client input to worker".to_string(),
+                            );
+                            ws_terminal::send_error(&mut ws_sink, &e).await;
+                        }
+                        Some(ReaderSignal::Disconnect) | None => {
+                            reason = prometheus::StreamCloseReason::Cancel;
+                        }
                     }
                     break;
                 }
@@ -3035,6 +3071,7 @@ mod tests {
 
     include!("stream_extra_tests.rs");
     include!("stream_security_tests.rs");
+    include!("stream_ratchet_tests.rs");
 
     use super::test_support::ready_state_with_budgets;
     use super::*;
@@ -5857,76 +5894,4 @@ mod tests {
         let _ = ws.close(None).await;
     }
 
-    /// server.timeout<=0 must not leave the WS first-frame wait unbounded (h2
-    /// bidi parity): fall back to decoupled_idle_timeout_secs — a
-    /// client that upgrades but never sends a first frame is reclaimed within
-    /// ~idle instead of pinning the handler forever.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ws_first_frame_wait_bounded_when_server_timeout_disabled() {
-        use futures::StreamExt;
-        let model = "ws_first_frame_idle";
-        let endpoint = ipc_endpoint(model);
-        let (_w, _actions) = spawn_recording_worker(endpoint.clone());
-        let state = ready_state_with_idle_and_server_timeout(
-            model,
-            endpoint,
-            Arc::new(CallbackRunner::new()),
-            0.3,
-            0.0,
-        )
-        .await;
-        state.registry.activate_version(model, "1").unwrap();
-        let base = spawn_ws_server(state).await;
-
-        let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "4xx"]);
-        let before = counter.get();
-        let (ws, _) = tokio_tungstenite::connect_async(format!("{}/{}/stream", base, model))
-            .await
-            .expect("WS connect failed");
-        // Never send a first frame: the server must close within ~idle (0.3s),
-        // not hold the upgrade open indefinitely.
-        let (_write, mut read) = ws.split();
-        let terminated = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while let Some(_msg) = read.next().await {}
-        })
-        .await;
-        assert!(
-            terminated.is_ok(),
-            "WS first-frame wait unbounded with server.timeout=0 — must fall \
-             back to decoupled_idle_timeout_secs"
-        );
-        wait_for(|| counter.get() >= before + 1.0, "ws first-frame idle 4xx").await;
-    }
-
-    /// The ensemble text path feeds `Event::data` with `ensemble_chunk_utf8`
-    /// output verbatim — no CR normalization — while the direct path normalizes
-    /// `\r\n` -> `\n` and bare `\r` -> `\n` specifically because axum's SSE
-    /// `field()` asserts no `\r` in a field value (axum-core sse.rs) and PANICS
-    /// on it. A model emitting CR/LF text would therefore panic the SSE forward
-    /// task; the spawn handle is dropped, so the panic path never cancels the
-    /// worker nor records the stream terminal (contrast the WS send_task.await
-    /// Err arm).
-    ///
-    /// `ensemble_chunk_utf8` must normalize CR like the direct path.
-    #[test]
-    fn m2_ensemble_chunk_utf8_normalizes_cr_like_direct_path() {
-        // Sanity: the direct path turns "a\r\nb\rc" into LF form with no CR
-        // bytes.
-        let mut pending = Vec::new();
-        let direct = direct_chunk_utf8(&mut pending, b"a\r\nb\rc");
-        assert_eq!(direct.as_deref(), Some("a\nb\nc"));
-
-        // The ensemble path must do the same: CR passed through would reach
-        // Event::data, which panics (axum-core sse.rs).
-        let mut pending = Vec::new();
-        let out = ensemble_chunk_utf8(&mut pending, b"a\r\nb\rc")
-            .expect("text input must be text")
-            .expect("complete chunk must emit");
-        assert!(
-            !out.contains('\r'),
-            "ensemble_chunk_utf8 must normalize \\r like direct_chunk_utf8 \
-             ({out:?}) — Event::data panics on a \\r, killing the forward task \
-             without cancelling the worker"
-        );
-    }
 }

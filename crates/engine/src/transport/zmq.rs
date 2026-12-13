@@ -1035,10 +1035,24 @@ fn drain_commands(
                 // (Python _ResponseSender.cancel: "No StreamDone is sent"), so
                 // without reclaiming here the route (mpsc::Sender + up to 64
                 // buffered chunks) leaks until the worker restarts.
+                //
+                // Chunk/Close frames are the client's input side: capture the
+                // stream id so a failed socket send can be reported to the
+                // registered route below. Fire-and-forget callers already saw
+                // `Ok` at enqueue time, so this is the only place the drop is
+                // observable.
+                let mut input_stream_id: Option<String> = None;
                 if let Some(pb::request::Payload::Stream(ref st)) = request.payload {
-                    if matches!(st.action, Some(pb::stream_request::Action::Cancel(_))) {
-                        stream_routes.remove(&st.stream_id);
-                        pending.remove(&st.stream_id);
+                    match st.action {
+                        Some(pb::stream_request::Action::Cancel(_)) => {
+                            stream_routes.remove(&st.stream_id);
+                            pending.remove(&st.stream_id);
+                        }
+                        Some(pb::stream_request::Action::Chunk(_))
+                        | Some(pb::stream_request::Action::Close(_)) => {
+                            input_stream_id = Some(st.stream_id.clone());
+                        }
+                        _ => {}
                     }
                 }
                 let bytes = request.encode_to_vec();
@@ -1053,6 +1067,25 @@ fn drain_commands(
                         warn!("ZMQ stop send failed (worker already gone): {}", e);
                     } else {
                         error!("ZMQ raw send error: {}", e);
+                    }
+                    // A dropped Chunk/Close silently truncates the client's
+                    // input (or loses the half-close, leaving the worker
+                    // waiting forever). Deliver a terminal Error frame on the
+                    // stream's registered route — never a clean EOF — so the
+                    // adapter can surface the truncation. No StreamDone: the
+                    // stream did not complete.
+                    if let Some(stream_id) = input_stream_id {
+                        if let Some(chunk_tx) = stream_routes.remove(&stream_id) {
+                            let term = pb::StreamResponse {
+                                stream_id,
+                                payload: Some(pb::stream_response::Payload::Error(
+                                    pb::StreamError {
+                                        message: format!("ZMQ send: {}", e),
+                                    },
+                                )),
+                            };
+                            let _ = chunk_tx.try_send(term);
+                        }
                     }
                 }
             }

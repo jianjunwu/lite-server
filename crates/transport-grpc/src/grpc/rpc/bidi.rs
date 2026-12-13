@@ -5,6 +5,7 @@
 
 use super::worker_request_meta;
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
+use crate::error::AppError;
 use crate::grpc::auth::{
     enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc, require_model_version_grpc,
 };
@@ -650,6 +651,12 @@ impl GrpcService {
             // lifetime (the wrapper acquired it before open; early open
             // failures dropped it back).
             let _admission_guard = admission;
+            // Reader→forwarder signal for a failed client-input send. The
+            // enqueue call returns Ok even when the actor later drops the
+            // frame, so the adapter must end the session itself when the send
+            // is rejected: a truncated input otherwise looks like a clean
+            // worker EOF.
+            let (input_err_tx, mut input_err_rx) = mpsc::channel::<AppError>(1);
             // Non-ensemble: forward incoming bidi chunks to the worker as
             // StreamRequest::Chunk (fire-and-forget — each chunk's response
             // comes back through the stream channel registered at open, so
@@ -659,6 +666,7 @@ impl GrpcService {
             // already ended input); log + ignore.
             let incoming_task = if let Some(worker_client) = &worker_client {
                 let worker_client = worker_client.clone();
+                let input_err_tx = input_err_tx.clone();
                 tokio::spawn(async move {
                 let mut close_sent = false;
                 while let Some(Ok(chunk)) = stream.message().await.transpose() {
@@ -668,11 +676,17 @@ impl GrpcService {
                                 stream_id_for_incoming.clone(),
                                 data.data,
                             );
-                            let _ = worker_client.send_raw(chunk_req).await;
+                            if let Err(e) = worker_client.send_raw(chunk_req).await {
+                                let _ = input_err_tx.send(e).await;
+                                return;
+                            }
                         }
                         Some(pb::bidi_chunk::Payload::Close(_)) => {
                             let close_req = streaming::build_stream_close(stream_id_for_incoming.clone());
-                            let _ = worker_client.send_raw(close_req).await;
+                            if let Err(e) = worker_client.send_raw(close_req).await {
+                                let _ = input_err_tx.send(e).await;
+                                return;
+                            }
                             close_sent = true;
                             break;
                         }
@@ -681,10 +695,13 @@ impl GrpcService {
                 }
                 // Client half-close (transport-level input end without an
                 // explicit BidiClose) → gracefully end worker input. Also covers
-                // the stream-error path (Some(Err(_))). Fire-and-forget — harmless
-                // when the worker already stopped.
+                // the stream-error path (Some(Err(_))). A failed half-close is
+                // NOT harmless: the worker would wait forever for input, so it
+                // must surface as a terminal session error.
                 if !close_sent {
-                    let _ = worker_client.send_raw(streaming::build_stream_close(stream_id_for_incoming)).await;
+                    if let Err(e) = worker_client.send_raw(streaming::build_stream_close(stream_id_for_incoming)).await {
+                        let _ = input_err_tx.send(e).await;
+                    }
                 }
                 })
             } else {
@@ -714,6 +731,10 @@ impl GrpcService {
             };
 
             *incoming_slot_body.lock().await = Some(incoming_task);
+            // Keep the primary sender alive for the forwarder's lifetime: the
+            // only value the channel ever carries is a failure, so a dropped
+            // sender must not be mistaken for one.
+            let _input_err_keepalive = input_err_tx;
 
             // Forward worker chunks -> gRPC
             let open_time = std::time::Instant::now();
@@ -752,6 +773,31 @@ impl GrpcService {
                     _ = tx.closed() => {
                         reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
                         route_code = "CANCELLED";
+                        break;
+                    }
+                    // The client's input could not reach the worker (command
+                    // queue closed/full, or the actor dropped the frame).
+                    // Terminate with a non-OK status instead of letting the
+                    // truncated input look like a clean worker EOF.
+                    maybe_input_err = input_err_rx.recv() => {
+                        if let Some(e) = maybe_input_err {
+                            tracing::warn!(
+                                stream_id = %stream_id,
+                                error = %e,
+                                "bidi client input forward failed"
+                            );
+                        }
+                        reason = crate::metrics::prometheus::StreamCloseReason::Error;
+                        stream_family = "5xx";
+                        route_code = "UNAVAILABLE";
+                        let _ = tokio::time::timeout(
+                            streaming::TERMINAL_SEND_TIMEOUT,
+                            tx.send(Err(Status::unavailable(
+                                "failed to forward client input to worker",
+                            ))),
+                        )
+                        .await;
+                        crate::callback::fire_inference_response(&cb_runner, &req_ctx, start);
                         break;
                     }
                     received = streaming::recv_chunk(
