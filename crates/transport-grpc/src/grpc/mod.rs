@@ -3418,6 +3418,20 @@ mod request_metrics_tests {
         endpoint: String,
         idle: Option<Duration>,
     ) -> GrpcService {
+        ready_service_with_worker_idle_and_channel(model, endpoint, idle, None).await
+    }
+
+    /// As [`ready_service_with_worker_idle`], with an optional per-stream
+    /// engine chunk-channel depth. A burst larger than the default depth can
+    /// hit the engine's consumer-too-slow overflow truncation before the
+    /// handler's send-side idle, so tests that pin the send-side path need a
+    /// channel deep enough to hold the burst.
+    async fn ready_service_with_worker_idle_and_channel(
+        model: &str,
+        endpoint: String,
+        idle: Option<Duration>,
+        stream_channel_size: Option<usize>,
+    ) -> GrpcService {
         let registry = Arc::new(ModelRegistry::new());
         registry
             .register(
@@ -3430,7 +3444,10 @@ mod request_metrics_tests {
             .unwrap();
         registry.mark_ready(model, "1").unwrap();
         let queue = Arc::new(InferenceQueue::new());
-        let client = Arc::new(WorkerZmqClient::new(endpoint));
+        let client = Arc::new(match stream_channel_size {
+            Some(size) => WorkerZmqClient::new_with_channel_size(endpoint, false, size),
+            None => WorkerZmqClient::new(endpoint),
+        });
         queue.register_model(
             model,
             "1",

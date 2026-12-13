@@ -139,8 +139,17 @@
         // More chunks than the outbound channel depth, so the forwarder
         // blocks behind the absent reader.
         let _worker = spawn_burst_stream_worker(endpoint.clone(), 200);
-        let service =
-            ready_service_with_worker_idle(model, endpoint, Some(Duration::from_millis(100))).await;
+        // Keep the engine's per-stream channel deep enough for the burst:
+        // at the default depth (64) the engine's consumer-too-slow overflow
+        // truncation can reach the handler before the send-side idle does,
+        // turning the expected idle status into a sanitized worker error.
+        let service = ready_service_with_worker_idle_and_channel(
+            model,
+            endpoint,
+            Some(Duration::from_millis(100)),
+            Some(512),
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Keep the request body sender alive so the incoming forwarder stays
