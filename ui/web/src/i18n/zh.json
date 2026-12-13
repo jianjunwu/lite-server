@@ -239,6 +239,7 @@
       "reload": "{{model}} {{version}} 已重新加载并就绪",
       "activate": "{{model}} {{version}} 已激活"
     },
+    "taskFailed": "「{{model}}」{{version}} 失败：{{status}}",
     "taskTimeout": "超过 {{minutes}} 分钟仍未生效，请检查服务端状态",
     "deleteModel": "删除模型",
     "deleteModelTitle": "删除模型 {{model}}",

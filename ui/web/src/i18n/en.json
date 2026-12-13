@@ -244,6 +244,7 @@
       "reload": "{{model}} {{version}} reloaded and ready",
       "activate": "{{model}} {{version}} is now active"
     },
+    "taskFailed": "{{model}} {{version}} failed: {{status}}",
     "taskTimeout": "Still not settled after {{minutes}} min — check the server",
     "deleteModel": "Delete model",
     "deleteModelTitle": "Delete model {{model}}",

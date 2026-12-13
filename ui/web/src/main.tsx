@@ -7,7 +7,7 @@ import { App } from './App';
 import { getThemeConfig } from './theme';
 import { AdminKeyProvider } from './context/AdminKeyContext';
 import { AuthProvider } from './context/AuthContext';
-import { TaskProvider } from './context/TaskContext';
+import { TaskProvider, TaskSessionReset } from './context/TaskContext';
 import { ThemeModeProvider, useThemeMode } from './context/ThemeModeContext';
 import './tokens.css';
 import './i18n';
@@ -31,6 +31,7 @@ function ThemedApp() {
           <AdminKeyProvider>
             <BrowserRouter>
               <AuthProvider>
+                <TaskSessionReset />
                 <App />
               </AuthProvider>
             </BrowserRouter>

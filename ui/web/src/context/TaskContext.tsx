@@ -1,4 +1,14 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { useAuth } from './AuthContext';
 
 export type TaskStatus = 'running' | 'success' | 'error';
 
@@ -21,6 +31,8 @@ interface TaskContextValue {
   updateTask: (id: string, patch: Partial<Omit<UiTask, 'id'>>) => void;
   dismissTask: (id: string) => void;
   clearFinished: () => void;
+  /** Drops every task, e.g. when the authenticated user changes. */
+  resetTasks: () => void;
 }
 
 const TaskContext = createContext<TaskContextValue | null>(null);
@@ -51,12 +63,35 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     setTasks((prev) => prev.filter((t) => t.status === 'running'));
   }, []);
 
+  const resetTasks = useCallback(() => {
+    setTasks([]);
+  }, []);
+
   const value = useMemo(
-    () => ({ tasks, addTask, updateTask, dismissTask, clearFinished }),
-    [tasks, addTask, updateTask, dismissTask, clearFinished],
+    () => ({ tasks, addTask, updateTask, dismissTask, clearFinished, resetTasks }),
+    [tasks, addTask, updateTask, dismissTask, clearFinished, resetTasks],
   );
 
   return <TaskContext.Provider value={value}>{children}</TaskContext.Provider>;
+}
+
+/**
+ * Task state lives at the app root, outside the session. Reset it whenever the
+ * authenticated user changes so a previous session's notifications and
+ * progress do not bleed into the next login.
+ */
+export function TaskSessionReset() {
+  const { user } = useAuth();
+  const { resetTasks } = useTasks();
+  const userKey = user?.username ?? null;
+  const previousUser = useRef(userKey);
+  useEffect(() => {
+    if (previousUser.current !== userKey) {
+      resetTasks();
+      previousUser.current = userKey;
+    }
+  }, [userKey, resetTasks]);
+  return null;
 }
 
 export function useTasks(): TaskContextValue {

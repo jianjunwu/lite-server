@@ -104,6 +104,21 @@ describe('isSettled', () => {
     // 404 (nothing loaded at all) also means gone.
     expect(isSettled('unload', null, '2')).toBe(true);
   });
+
+  it('should_settle_load_and_reload_when_the_version_fails', () => {
+    const failed = resp([version({ status: 'failed' })], null);
+    expect(isSettled('load', failed, '2')).toBe(true);
+    expect(isSettled('reload', failed, '2')).toBe(true);
+  });
+
+  it('should_settle_unload_when_the_version_stays_present_in_an_error_state', () => {
+    const failed = resp([version({ status: 'failed' })], null);
+    // A version that stays in the registry and has failed is terminal: the
+    // unload can never complete. A transient loading state is not.
+    expect(isSettled('unload', failed, '2')).toBe(true);
+    expect(isSettled('unload', resp([version({ status: 'loading' })], null), '2')).toBe(false);
+    expect(isSettled('unload', resp([version({ status: 'unloading' })], null), '2')).toBe(false);
+  });
 });
 
 describe('useLifecycleOp', () => {
@@ -147,6 +162,78 @@ describe('useLifecycleOp', () => {
       await vi.advanceTimersByTimeAsync(LIFECYCLE_POLL_MS);
     });
     expect(updateTask).toHaveBeenCalledWith('task-1', expect.objectContaining({ status: 'success' }));
+  });
+
+  it('should_fail_the_task_immediately_when_the_version_enters_an_error_state', async () => {
+    const fetchMock = stubVersionsQueue([
+      { status: 200, body: { versions: [version({ status: 'failed' })], active_version: null } },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(() => useLifecycleOp(), { wrapper });
+
+    await act(async () => {
+      await result.current.runLifecycle('load', 'm', '2');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIFECYCLE_POLL_MS);
+    });
+
+    expect(updateTask).toHaveBeenCalledWith(
+      'task-1',
+      expect.objectContaining({ status: 'error', detail: expect.stringMatching(/failed/i) }),
+    );
+    expect(updateTask).not.toHaveBeenCalledWith('task-1', expect.objectContaining({ status: 'success' }));
+
+    // The watcher must not keep polling after the terminal failure.
+    const pollCount = fetchMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIFECYCLE_POLL_MS * 2);
+    });
+    expect(fetchMock.mock.calls.length).toBe(pollCount);
+  });
+
+  it('should_fail_an_unload_that_leaves_the_version_present_in_an_error_state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      stubVersionsQueue([
+        { status: 200, body: { versions: [version({ status: 'failed' })], active_version: null } },
+      ]),
+    );
+    const { result } = renderHook(() => useLifecycleOp(), { wrapper });
+
+    await act(async () => {
+      await result.current.runLifecycle('unload', 'm', '2');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIFECYCLE_POLL_MS);
+    });
+
+    expect(updateTask).toHaveBeenCalledWith(
+      'task-1',
+      expect.objectContaining({ status: 'error', detail: expect.stringMatching(/failed/i) }),
+    );
+  });
+
+  it('should_stop_polling_and_notifying_after_the_calling_component_unmounts', async () => {
+    const fetchMock = stubVersionsQueue([
+      { status: 200, body: { versions: [version({ status: 'loading' })], active_version: null } },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+    const { result, unmount } = renderHook(() => useLifecycleOp(), { wrapper });
+
+    await act(async () => {
+      await result.current.runLifecycle('load', 'm', '2');
+    });
+    const callsBeforeUnmount = fetchMock.mock.calls.length;
+    updateTask.mockClear();
+
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIFECYCLE_POLL_MS * 3);
+    });
+
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeUnmount);
+    expect(updateTask).not.toHaveBeenCalled();
   });
 
   it('should_fail_the_task_after_the_timeout_when_never_settled', async () => {
