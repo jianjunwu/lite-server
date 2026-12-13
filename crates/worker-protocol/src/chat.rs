@@ -160,19 +160,28 @@ impl<'de> Deserialize<'de> for ChatRequest {
 }
 
 /// Token accounting reported by the backend; the server never fabricates it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Providers extend usage with detail maps such as `prompt_tokens_details`
+/// and `completion_tokens_details`; those ride [`Self::extra`] so the typed
+/// stream does not drop them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ChatUsage {
-    pub const fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
+    pub fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
         Self {
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
+            // The wire fields are u32; a backend reporting extreme counts must
+            // not panic the typed usage chunk. Saturate instead.
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            extra: Map::new(),
         }
     }
 }
@@ -209,6 +218,10 @@ fn default_object() -> String {
 }
 
 /// Incremental content of one streamed chunk.
+///
+/// Providers add delta fields the base contract does not type (`reasoning_content`,
+/// `refusal`, `audio`, ...); they ride [`Self::extra`] so a typed stream keeps
+/// them instead of silently dropping them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,10 +230,12 @@ pub struct ChatDelta {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// One streamed choice.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatChunkChoice {
     pub index: u32,
     pub delta: ChatDelta,
@@ -228,12 +243,15 @@ pub struct ChatChunkChoice {
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// One SSE chunk of a streamed completion.
 ///
 /// `usage` is set on the usage-only chunk that follows the finish chunk when
-/// the request asked for `stream_options.include_usage`.
+/// the request asked for `stream_options.include_usage`. Top-level vendor
+/// fields (`system_fingerprint`, ...) ride [`Self::extra`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatChunk {
     pub id: String,
@@ -245,6 +263,8 @@ pub struct ChatChunk {
     pub choices: Vec<ChatChunkChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ChatUsage>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn default_chunk_object() -> String {
@@ -368,7 +388,121 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 5,
                 total_tokens: 8,
+                extra: Map::new(),
             }
+        );
+        assert!(ChatUsage::new(1, 2).extra.is_empty());
+    }
+
+    #[test]
+    fn usage_total_saturates_instead_of_panicking() {
+        assert_eq!(ChatUsage::new(u32::MAX, 1).total_tokens, u32::MAX);
+        assert_eq!(ChatUsage::new(1, u32::MAX).total_tokens, u32::MAX);
+        assert_eq!(ChatUsage::new(u32::MAX, u32::MAX).total_tokens, u32::MAX);
+        // Serializing the saturated chunk must not panic either.
+        let value = serde_json::to_value(ChatUsage::new(u32::MAX, u32::MAX)).unwrap();
+        assert_eq!(value["total_tokens"], u32::MAX);
+    }
+
+    #[test]
+    fn delta_round_trip_preserves_vendor_extension_fields() {
+        let wire = json!({
+            "role": "assistant",
+            "content": "hello",
+            "reasoning_content": "because",
+            "refusal": null,
+            "audio": {"id": "a1"}
+        });
+        let delta: ChatDelta = serde_json::from_value(wire).unwrap();
+        assert_eq!(delta.role.as_deref(), Some("assistant"));
+        assert_eq!(delta.content.as_deref(), Some("hello"));
+        assert_eq!(delta.extra["reasoning_content"], json!("because"));
+        assert_eq!(delta.extra["refusal"], Value::Null);
+        assert_eq!(delta.extra["audio"]["id"], json!("a1"));
+
+        let roundtrip = serde_json::to_value(&delta).unwrap();
+        assert_eq!(roundtrip["reasoning_content"], json!("because"));
+        assert!(roundtrip["refusal"].is_null());
+        assert_eq!(roundtrip["audio"]["id"], json!("a1"));
+        // The typed fields still serialize alongside the passthrough map.
+        assert_eq!(roundtrip["role"], json!("assistant"));
+        assert_eq!(roundtrip["content"], json!("hello"));
+    }
+
+    #[test]
+    fn usage_round_trip_preserves_token_detail_fields() {
+        let wire = json!({
+            "prompt_tokens": 3,
+            "completion_tokens": 5,
+            "total_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 4}
+        });
+        let usage: ChatUsage = serde_json::from_value(wire).unwrap();
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 8);
+        assert_eq!(
+            usage.extra["prompt_tokens_details"]["cached_tokens"],
+            json!(2)
+        );
+
+        let roundtrip = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            roundtrip["prompt_tokens_details"]["cached_tokens"],
+            json!(2)
+        );
+        assert_eq!(
+            roundtrip["completion_tokens_details"]["reasoning_tokens"],
+            json!(4)
+        );
+        assert_eq!(roundtrip["prompt_tokens"], json!(3));
+        assert_eq!(roundtrip["total_tokens"], json!(8));
+    }
+
+    #[test]
+    fn chunk_round_trip_preserves_unknown_fields_at_every_level() {
+        let wire = json!({
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "m",
+            "system_fingerprint": "fp_123",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "hi", "reasoning_content": "why"},
+                "finish_reason": "stop",
+                "service_tier": "default"
+            }],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 2,
+                "total_tokens": 3,
+                "prompt_tokens_details": {"cached_tokens": 1}
+            }
+        });
+        let chunk: ChatChunk = serde_json::from_value(wire).unwrap();
+        assert_eq!(chunk.extra["system_fingerprint"], json!("fp_123"));
+        assert_eq!(chunk.choices[0].extra["service_tier"], json!("default"));
+        assert_eq!(
+            chunk.choices[0].delta.extra["reasoning_content"],
+            json!("why")
+        );
+        assert_eq!(
+            chunk.usage.as_ref().unwrap().extra["prompt_tokens_details"]["cached_tokens"],
+            json!(1)
+        );
+
+        let roundtrip = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(roundtrip["system_fingerprint"], json!("fp_123"));
+        assert_eq!(roundtrip["choices"][0]["service_tier"], json!("default"));
+        assert_eq!(
+            roundtrip["choices"][0]["delta"]["reasoning_content"],
+            json!("why")
+        );
+        assert_eq!(
+            roundtrip["usage"]["prompt_tokens_details"]["cached_tokens"],
+            json!(1)
         );
     }
 
@@ -381,6 +515,7 @@ mod tests {
             model: "m".to_string(),
             choices: Vec::new(),
             usage: None,
+            extra: Map::new(),
         };
         let value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(value["object"], "chat.completion.chunk");

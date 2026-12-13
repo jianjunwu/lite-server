@@ -34,6 +34,11 @@ function AdminKeysTab() {
   const instancesQuery = useInstances();
   const instances = instancesQuery.data?.instances ?? [];
   const [values, setValues] = useState<Record<string, string>>({});
+  // sessionStorage is not reactive: keep the presence bits in state so the
+  // placeholder flips on Save/Clear instead of waiting for an unrelated render.
+  const [keyPresent, setKeyPresent] = useState<Record<string, boolean>>({});
+  const hasKey = (id: string) =>
+    keyPresent[id] ?? sessionStorage.getItem(`lite-ui-admin-key:${id}`) !== null;
 
   return (
     <Card size="small">
@@ -53,7 +58,7 @@ function AdminKeysTab() {
               <Input.Password
                 size="small"
                 style={{ maxWidth: 260, fontFamily: MONO_FONT }}
-                placeholder={sessionStorage.getItem(`lite-ui-admin-key:${i.id}`) ? '••••••••' : 'x-admin-key'}
+                placeholder={hasKey(i.id) ? '••••••••' : 'x-admin-key'}
                 value={values[i.id] ?? ''}
                 onChange={(e) => setValues((prev) => ({ ...prev, [i.id]: e.target.value }))}
               />
@@ -71,6 +76,7 @@ function AdminKeysTab() {
                   onClick={() => {
                     setAdminKey(i.id, values[i.id].trim());
                     setValues((prev) => ({ ...prev, [i.id]: '' }));
+                    setKeyPresent((prev) => ({ ...prev, [i.id]: true }));
                     message.success(t('settings.keys.saved', { id: i.id }));
                   }}
                 >
@@ -82,6 +88,7 @@ function AdminKeysTab() {
                   danger
                   onClick={() => {
                     setAdminKey(i.id, null);
+                    setKeyPresent((prev) => ({ ...prev, [i.id]: false }));
                     message.success(t('settings.keys.cleared', { id: i.id }));
                   }}
                 >
@@ -910,7 +917,18 @@ export function SettingsPage() {
       <PageHeader title={t('nav.settings')} />
       <Tabs
         activeKey={activeTab}
-        onChange={(key) => setSearchParams({ tab: key }, { replace: true })}
+        onChange={(key) => {
+          // Replace only `tab`: dropping `?i=` would re-default the layout to
+          // the first instance behind the user's back.
+          setSearchParams(
+            (prev) => {
+              const next = new URLSearchParams(prev);
+              next.set('tab', key);
+              return next;
+            },
+            { replace: true },
+          );
+        }}
         items={tabs}
       />
     </>

@@ -35,6 +35,8 @@
 | M24 | 0.9.0 | Rust worker 作者 API：`Backend::step` 移除 batch 级 `_ctx: &RequestContext` 参数（对齐 Python：`step` 不接收 ctx）；`ActiveSequence` 新增逐序列 `ctx`、`meta()`/`state()` 访问器与 `generated` token 历史；HTTP/gRPC/worker wire 均不变 |
 | M25 | 0.9.0 | Rust worker 作者 API 对齐 Python：`stream`→`stream_predict`、`bidi`→`bidi_stream`/`BidiStreamHandler`、`DecoupledSender`→`ResponseSender`、`ActiveSequence`→`CBSequence`、`RouteSpec`→`RouteDef`、`WorkerResponse.data`→`content`、`Headers::get_all`→`getlist`、`register`/`report`/`report_accelerator`→`*_metric(s)`；删除 `map_error`（`on_error` 返回 `Option<WorkerResponse>`）；`ctx.config` 为解析后的 YAML；模块迁至 Python 形状路径；protobuf/HTTP/gRPC schema 不变，但 Rust 404/503/501 的 wire 错误类型变化 |
 | M26 | 0.9.1 | Rust worker 作者 API：`decode_request`/`predict` 返回 `Result<StageOutcome<T>, BackendError>`（`Ok(x)` → `Ok(x.into())`）；`Early(WorkerResponse)` 跳过剩余阶段/钩子；`after_encode_response` 接收 `&mut RequestContext`，并在合并 ctx 响应头之前运行；protobuf/HTTP/gRPC schema 不变 |
+| M27 | 0.9.3 | Prometheus 指标前缀统一为 `liteserver_`（见下文 M27） |
+| M30 | 0.9.3 | Rust typed OpenAI 容器新增 flatten 的 `extra` 映射；`ChatUsage` 不再实现 `Copy`/`Eq`，`ChatUsage::new` 不再是 `const`（见下文 M30） |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -256,7 +258,7 @@ Text 帧（浏览器用 `ws.send(JSON.stringify(payload))`,tungstenite 用
 
 0.8.3 的相关新增（非破坏）:h2 bidi 在边界校验 `open.initial_data` 的
 JSON（400 取代 worker 侧报错——原始字节类 content type 跳过校验）;
-ensemble 模型接受原始字节根输入（见[原始字节 / Tensor 请求](../protocol.md)
+ensemble 模型接受原始字节根输入（见[原始字节 / Tensor 请求](protocol.md)
 的 *Ensemble 模型* 一节）。
 
 ## M11 — Ensemble 流式 + 功能增强（0.9.0）
@@ -926,3 +928,69 @@ async fn decode_request(&self, request: InboundRequest, ctx: &RequestContext)
 逐处指出）。Python 作者不受影响。
 
 **Wire 影响：** 无——worker protobuf 契约、HTTP 与 gRPC 接口均不变。
+
+## M27 — Prometheus 指标前缀统一为 `liteserver_`（0.9.3）
+
+**变更内容：** 所有原生 Prometheus 指标族现在都以 `liteserver_` 前缀开头。
+旧的 `lite_server_` 拼写已移除，且不会发出别名序列。
+
+| 旧 | 新 |
+|---|---|
+| `lite_server_http_request_body_bytes` | `liteserver_http_request_body_bytes` |
+| `lite_server_prefill_ms` | `liteserver_prefill_ms` |
+| `lite_server_decode_ms` | `liteserver_decode_ms` |
+| `lite_server_tokens_generated_total` | `liteserver_tokens_generated_total` |
+| `lite_server_tokens_input_total` | `liteserver_tokens_input_total` |
+| `lite_server_tokens_output_total` | `liteserver_tokens_output_total` |
+| `lite_server_kv_cache_utilization` | `liteserver_kv_cache_utilization` |
+| `lite_server_accelerator_utilization_percent` | `liteserver_accelerator_utilization_percent` |
+| `lite_server_accelerator_memory_used_bytes` | `liteserver_accelerator_memory_used_bytes` |
+| `lite_server_accelerator_memory_total_bytes` | `liteserver_accelerator_memory_total_bytes` |
+| `lite_server_accelerator_temperature_celsius` | `liteserver_accelerator_temperature_celsius` |
+| `ensemble_streaming_active` | `liteserver_ensemble_streaming_active` |
+| `ensemble_autoload_wait_seconds` | `liteserver_ensemble_autoload_wait_seconds` |
+| `ensemble_pipeline_chain_depth` | `liteserver_ensemble_pipeline_chain_depth` |
+| `ensemble_pipeline_channel_saturation_seconds` | `liteserver_ensemble_pipeline_channel_saturation_seconds` |
+| `ensemble_bidi_aggregate_bytes` | `liteserver_ensemble_bidi_aggregate_bytes` |
+| `ensemble_bidi_aggregate_seconds` | `liteserver_ensemble_bidi_aggregate_seconds` |
+
+Python 与 Rust SDK 两条路径上的 worker 自定义指标采用同一方案：声明为
+`<name>` 的指标导出为 `liteserver_<name>`，counter 导出为
+`liteserver_<name>_total`。`_total` 后缀现在是幂等的，声明名本身已以
+`_total` 结尾时不会重复追加——`demo_predictions_total` 导出为
+`liteserver_demo_predictions_total`（此前为
+`lite_server_demo_predictions_total_total`）。
+
+**迁移方式：** 将所有引用 `lite_server_` 前缀序列的仪表盘、Prometheus 记录
+规则、告警规则与 KEDA/扩缩容查询更新为新的 `liteserver_` 名称。GIE/EPP
+兼容命名空间 `{namespace}:...`（默认命名空间 `liteserver`）不变，不属于本次
+更名范围。不会发出别名序列，因此升级后旧查询将返回无数据。
+
+**影响人群：** 基于这些序列构建仪表盘、记录规则或告警的运维方，以及声明
+自定义指标的模型作者。
+
+**Wire 影响：** 无——HTTP、gRPC 与 protobuf 契约均不变，仅 Prometheus 序列名
+变化。
+
+## M30 — Typed OpenAI 扩展字段透传（0.9.3）
+
+typed OpenAI 容器不再丢弃厂商扩展字段。`ChatDelta`、`ChatUsage`、
+`ChatChunkChoice` 与 `ChatChunk` 新增 flatten 的 `extra: Map<String, Value>`
+（serde `#[serde(flatten)]`）；delta 的 `reasoning_content`、`refusal` 等字段
+与 usage 的 `prompt_tokens_details`、`completion_tokens_details` 现在能穿过
+typed 流式与非流式响应。Python 侧的 `ChatDelta`/`ChatUsage`/chunk dataclass
+也镜像该映射，默认空。
+
+由于 `ChatUsage` 内含 `Value` 映射，不再实现 `Copy`/`Eq`，且
+`ChatUsage::new` 不再是 `const`。Rust backend 作者需要：
+
+- 使用 `ChatUsage::new(...)` 或
+  `ChatUsage { .., ..Default::default() }` 构造；
+- 将依赖 `Copy` 的用法改为 `Clone`，依赖 `Eq` 的比较改为 `PartialEq` 或
+  逐字段比较。
+
+**影响人群：** 构造或复制这些 typed 容器的 Rust backend 作者；依赖扩展字段被
+丢弃的 typed OpenAI 客户端（现在会收到这些字段）。
+
+**Wire 影响：** 无——相关 JSON 键本就合法，本次只是停止在 typed 层丢弃它们。
+HTTP、gRPC 与 protobuf 契约均不变。

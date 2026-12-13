@@ -29,12 +29,15 @@
 //! **Ensemble continuity**: `ensemble::execute_step` creates a child span and
 //! [`inject`]s the sub-step headers so the trace does not break.
 //!
-//! **Shutdown flush**: [`shutdown`] runs explicitly in the graceful-shutdown
-//! window (after HTTP/gRPC drain), wrapping `force_flush`+`shutdown` in
-//! `spawn_blocking` with a timeout — avoiding the BSP+Tokio Drop deadlock
-//! (opentelemetry-rust #2715) and never stalling shutdown.
+//! **Teardown flush**: a serve() ends by [`flush`]ing (after HTTP/gRPC drain)
+//! without shutting the providers down, because an in-process re-serve reuses
+//! the subscriber and its OTel layer. [`shutdown`] is reserved for process
+//! exit and tests. Both wrap `force_flush` in `spawn_blocking` with a timeout —
+//! avoiding the BSP+Tokio Drop deadlock (opentelemetry-rust #2715) and never
+//! stalling teardown.
 
 pub mod genai_attrs;
+pub use genai_attrs::trace_id_str;
 
 use crate::config::TelemetryConfig;
 // Re-exported so transport adapters can name `extract_*` return types without
@@ -270,6 +273,9 @@ pub fn init(_cfg: &TelemetryConfig) -> Option<BoxedLayer> {
 #[cfg(not(feature = "telemetry"))]
 pub async fn shutdown() {}
 
+#[cfg(not(feature = "telemetry"))]
+pub async fn flush() {}
+
 #[cfg(feature = "telemetry")]
 mod otel {
     //! Concrete OTel SDK wiring (cfg-gated). Kept in a submodule so the
@@ -300,6 +306,27 @@ mod otel {
     pub(super) static METER_PROVIDER: std::sync::RwLock<
         Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
     > = std::sync::RwLock::new(None);
+
+    /// Process-lifetime runtime for OTLP exporter plumbing.
+    ///
+    /// The OTLP/tower stack binds its connection work to the ambient tokio
+    /// runtime when an exporter is built. A provider installed by one serve()
+    /// is reused by the next in-process serve(), so building it on that
+    /// serve's runtime would leave the reused provider exporting through a
+    /// dropped reactor. Build exporters on this dedicated runtime instead; it
+    /// lives for the whole process.
+    #[allow(clippy::expect_used)]
+    fn exporter_runtime() -> &'static tokio::runtime::Runtime {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .thread_name("otel-exporter")
+                .build()
+                .expect("failed to build the OTel exporter runtime")
+        })
+    }
 
     /// OTLP auth metadata built once from `telemetry.otlp_headers`.
     fn build_metadata(cfg: &TelemetryConfig) -> tonic::metadata::MetadataMap {
@@ -456,6 +483,10 @@ mod otel {
             return None;
         }
 
+        // Build both exporters inside the OTel runtime so their connection
+        // work is not bound to a serve() runtime that a later restart drops.
+        let _exporter_runtime = exporter_runtime().enter();
+
         let resource = build_resource(cfg);
 
         // ---- traces: OTLP/gRPC exporter → BatchSpanProcessor (dedicated thread) ----
@@ -603,59 +634,47 @@ mod otel {
             let _ = tokio::time::timeout(Duration::from_secs(5), stop).await;
         }
     }
+
+    /// Force an export pass without tearing the providers down.
+    ///
+    /// A serve() in a process that may serve again must not call
+    /// [`shutdown`]: the subscriber installed by the first serve keeps its OTel
+    /// layer bound to the installed provider's tracer, so taking the provider
+    /// out would leave that layer writing into a shut-down tracer. Flushing
+    /// exports buffered spans/metrics and leaves the provider installed; the
+    /// bound (5s, mirroring shutdown) keeps an unreachable collector from
+    /// stalling the teardown window. [`shutdown`] remains for process exit and
+    /// tests.
+    pub async fn flush() {
+        let tracer_provider = TRACER_PROVIDER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(provider) = tracer_provider {
+            let flush = tokio::task::spawn_blocking(move || {
+                let _ = provider.force_flush();
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), flush).await;
+        }
+        let meter_provider = METER_PROVIDER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(provider) = meter_provider {
+            let flush = tokio::task::spawn_blocking(move || {
+                let _ = provider.force_flush();
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), flush).await;
+        }
+    }
 }
 
 #[cfg(feature = "telemetry")]
-pub use otel::{init, shutdown};
+pub use otel::{flush, init, shutdown};
 
 #[cfg(all(test, feature = "telemetry"))]
-pub(crate) mod test_support {
-    //! Test-only restoration of the process-global OTel propagator and meter
-    //! provider. Production `init`/`shutdown` intentionally leave the global
-    //! handles installed; unit tests that install them must restore the prior
-    //! state so parallel no-op-propagator tests stay isolated.
-    use opentelemetry::metrics::{Meter, MeterProvider};
-    use opentelemetry::trace::noop::NoopTextMapPropagator;
-    use std::sync::Arc;
-
-    struct SharedMeterProvider(Arc<dyn MeterProvider + Send + Sync>);
-
-    impl MeterProvider for SharedMeterProvider {
-        fn meter_with_scope(&self, scope: opentelemetry::InstrumentationScope) -> Meter {
-            self.0.meter_with_scope(scope)
-        }
-    }
-
-    pub(crate) struct OtelGlobalsGuard {
-        previous_meter: Arc<dyn MeterProvider + Send + Sync>,
-    }
-
-    impl OtelGlobalsGuard {
-        pub(crate) fn capture() -> Self {
-            let previous_meter = opentelemetry::global::meter_provider();
-            Self { previous_meter }
-        }
-    }
-
-    #[cfg(feature = "telemetry")]
-    fn clear_slot<T>(slot: &std::sync::RwLock<Option<T>>) {
-        *slot.write().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    impl Drop for OtelGlobalsGuard {
-        fn drop(&mut self) {
-            opentelemetry::global::set_text_map_propagator(NoopTextMapPropagator::new());
-            opentelemetry::global::set_meter_provider(SharedMeterProvider(
-                self.previous_meter.clone(),
-            ));
-            #[cfg(feature = "telemetry")]
-            {
-                clear_slot(&super::otel::TRACER_PROVIDER);
-                clear_slot(&super::otel::METER_PROVIDER);
-            }
-        }
-    }
-}
+#[path = "telemetry_test_support.rs"]
+pub(crate) mod test_support;
 
 /// OTel streaming mirror recording — no-op safe (without an SDK or with
 /// telemetry off, the global meter is a no-op, so calls cost nothing). Same
@@ -914,16 +933,7 @@ mod tests {
         super::otel::shutdown().await;
     }
 
-    #[test]
-    #[serial_test::serial(otel)]
-    fn extract_returns_empty_context_without_propagator() {
-        use opentelemetry::trace::TraceContextExt;
-        let mut h = http::HeaderMap::new();
-        h.insert("traceparent", "00-..".parse().unwrap());
-        let cx = extract(&h);
-        // No propagator → no active span extracted.
-        assert!(!cx.span().span_context().is_valid());
-    }
+    include!("telemetry_provider_tests.rs");
 
     #[test]
     #[serial_test::serial(otel)]

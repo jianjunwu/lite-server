@@ -23,6 +23,7 @@
     "loading": "Loading",
     "empty": "No data",
     "retry": "Retry",
+    "loadError": "Could not load this data",
     "language": "Language",
     "status": "Status",
     "workers": "Workers",
@@ -64,6 +65,7 @@
     "unreachableCount_one": "{{count}} unreachable",
     "unreachableCount_other": "{{count}} unreachable",
     "fleetP99": "P99 latency",
+    "partialUnavailable": "Some instance metrics could not be loaded",
     "versions": "Versions",
     "workers": "Workers"
   },
@@ -123,7 +125,11 @@
     "detailReady_other": "{{ready}} of {{count}} versions ready",
     "detailActive": "{{version}} active",
     "detailWorkers_one": "{{count}} worker",
-    "detailWorkers_other": "{{count}} workers"
+    "detailWorkers_other": "{{count}} workers",
+    "lastFailure": {
+      "title": "Last failure",
+      "none": "No recorded failures"
+    }
   },
   "metrics": {
     "title": "Metrics",
@@ -197,6 +203,7 @@
     "notifyDenied": "Notification permission denied by the browser",
     "notifyUnsupported": "This browser does not support notifications",
     "stmtNone": "No alerts firing",
+    "stmtError": "Alerts unavailable",
     "stmtFiring_one": "{{count}} alert firing",
     "stmtFiring_other": "{{count}} alerts firing"
   },
@@ -240,6 +247,7 @@
       "reload": "{{model}} {{version}} reloaded and ready",
       "activate": "{{model}} {{version}} is now active"
     },
+    "taskFailed": "{{model}} {{version}} failed: {{status}}",
     "taskTimeout": "Still not settled after {{minutes}} min — check the server",
     "deleteModel": "Delete model",
     "deleteModelTitle": "Delete model {{model}}",
@@ -496,7 +504,16 @@
   },
   "versions": {
     "ofTraffic": "{{weight}}% of traffic",
-    "loadedSince": "loaded {{age}} ago"
+    "loadedSince": "loaded {{age}} ago",
+    "lastFailure": "Last failure",
+    "noLastFailure": "No recorded failure",
+    "notFound": "Version not found in the repository"
+  },
+  "versionLogs": {
+    "title": "Worker logs",
+    "allWorkers": "All workers",
+    "worker": "Worker {{id}}",
+    "empty": "No worker logs yet"
   },
   "modelConfig": {
     "title": "Configuration",
@@ -611,6 +628,14 @@
         "title": "Models",
         "empty": "No models loaded",
         "counts": "{{versions}} versions · {{workers}} workers"
+      },
+      "drift": {
+        "title": "Repository drift",
+        "configuredMissing": "Configured but missing on disk",
+        "onDiskUnconfigured": "On disk but unconfigured",
+        "ensembleReferenced": "in ensemble",
+        "empty": "Configuration and the on-disk repository are in sync.",
+        "unsupported": "Not available on this instance (unreachable, no admin key, or predates this feature)."
       }
     },
     "config": {

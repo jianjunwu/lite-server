@@ -257,6 +257,10 @@ pub async fn dispatch_custom_route(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled), armed at the stream open.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
+    let first_chunk_deadline = stream_first_chunk_timeout.map(|d| std::time::Instant::now() + d);
 
     let uid = format!(
         "route_{}_{}-{}",
@@ -346,6 +350,7 @@ pub async fn dispatch_custom_route(
                     chunk_rx,
                     stream_deadline,
                     stream_idle,
+                    first_chunk_deadline,
                     state.callback_runner.clone(),
                     req_ctx.clone(),
                     start,

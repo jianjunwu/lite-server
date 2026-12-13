@@ -50,11 +50,11 @@ gauge assertions, and logging initialization. Environment mutations use Drop
 guards. Download cleanup tests inject a per-test temp root in the engine rather
 than scanning the shared system temp directory.
 
-[cargo-nextest](../../../../.config/nextest.toml) uses four processes in both
-default and CI profiles, with an environment override for larger runners. CI
-retains one visible retry; default local runs do not retry. The retired
-file-level `e2e_parallel.py` wrapper has no replacement because nextest already
-provides process-level scheduling.
+The suite runs under default `cargo test` parallelism, where test bodies in
+one binary overlap in-process and the startup semaphore bounds concurrent core
+and worker startup. The bounded process-per-test runner that briefly
+complemented this model was removed; see
+[the default cargo test runner note](2026-12-12-cargo-test-default-runner.md).
 
 [The isolation gate](../../../../tools/check_e2e_isolation.py) rejects fixed
 port allocators and constants, nonzero listener YAML outside held-listener or
@@ -89,12 +89,10 @@ binaries with zero failures; four existing tests remained ignored. Telemetry
 unit and integration runs also passed, as did full clippy, rustfmt, and the
 repository gates.
 
-Nextest passed all 243 tests in the two largest real-server suites with two
-existing skips. Main integration, audit, and worker suites also passed duplicate
-concurrent invocations of the same compiled binaries. Local full nextest was not
-used as the exhaustive oracle because this macOS host serializes new process
-startup at roughly four seconds per test; CI retains the complete nextest
-matrix. This environmental cost does not affect default libtest execution.
+The two largest real-server suites also passed duplicate concurrent invocations
+of the same compiled binaries, and main integration, audit, and worker suites
+passed under the same model. CI runs the same `cargo test` command as local
+runs.
 
 The UI passed 310 tests. Python network suites passed under their default xdist
 scheduler and repeated stress runs. No test scenarios were removed; two tests

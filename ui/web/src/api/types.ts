@@ -74,6 +74,25 @@ export interface RepoIndexResponse {
   models: RepoIndexEntry[];
 }
 
+/** GET /v2/repository/drift — configured versions absent on disk. */
+export interface DriftMissingEntry {
+  model: string;
+  version: string;
+}
+
+/** On-disk versions nothing references, with retire-decision hints. */
+export interface DriftDiskEntry {
+  model: string;
+  version: string;
+  size_bytes: number;
+  ensemble_referenced: boolean;
+}
+
+export interface RepositoryDriftResponse {
+  configured_missing: DriftMissingEntry[];
+  on_disk_unconfigured: DriftDiskEntry[];
+}
+
 export interface VersionsResponse {
   name: string;
   active_version: string | null;
@@ -99,6 +118,23 @@ export interface ModelHealth {
   healthy_workers: number;
   total_workers: number;
   workers: WorkerHealth[];
+}
+
+/** One captured worker stderr line. `worker_id` is present when the request
+ * did not filter to a single worker. */
+export interface WorkerLogLine {
+  seq: number;
+  level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string;
+  text: string;
+  worker_id?: number;
+}
+
+/** GET /v2/models/{model}/versions/{version}/logs */
+export interface WorkerLogsResponse {
+  model: string;
+  version: string;
+  worker_id: number | null;
+  lines: WorkerLogLine[];
 }
 
 export interface TimelineEntry {

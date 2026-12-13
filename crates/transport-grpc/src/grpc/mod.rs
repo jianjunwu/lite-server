@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use std::{path::PathBuf, sync::Arc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{warn, Instrument};
+use tracing::Instrument;
 
 pub mod admin;
 pub mod interceptor;
@@ -231,6 +231,13 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            // Usage is recorded when the worker reports exact counts.
+            "gen_ai.operation.name" = "infer",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
             // Recorded by canary_pin when a canary pin hits.
@@ -268,6 +275,7 @@ impl LiteServer for GrpcService {
                 .map(|r| r.get_ref().status_code)
                 .unwrap_or(0);
             record_grpc_request_end(
+                "Infer",
                 &model_label,
                 &version_label,
                 registered,
@@ -323,6 +331,13 @@ impl LiteServer for GrpcService {
             model = %model_label,
             version = %span_version,
             request_id = %span_rid,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            // Usage is recorded when the worker reports exact counts.
+            "gen_ai.operation.name" = "infer",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             worker_id = tracing::field::Empty,
             attempt = tracing::field::Empty,
             // Recorded by canary_pin when a canary pin hits.
@@ -369,6 +384,7 @@ impl LiteServer for GrpcService {
                 })
                 .unwrap_or(0);
             record_grpc_request_end(
+                "BatchInfer",
                 &model_label,
                 &version_label,
                 registered,
@@ -438,6 +454,12 @@ impl LiteServer for GrpcService {
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
@@ -484,6 +506,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "StreamInfer",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -545,6 +572,12 @@ impl LiteServer for GrpcService {
             span_id = tracing::field::Empty,
             body_bytes,
             body_kind,
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_label,
+            "gen_ai.response.model" = %span_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
             // Recorded inside the forward task (one span covers open→stream→close).
             stream_id = tracing::field::Empty,
         );
@@ -591,6 +624,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "DecoupledInfer",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -653,6 +691,11 @@ impl LiteServer for GrpcService {
                 grpc_code_to_status_family(s.code()),
                 start.elapsed().as_secs_f64(),
                 crate::grpc::error::grpc_stream_reject_reason(s.code()),
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "BidiStream",
+                crate::grpc::error::grpc_code_label(s.code()),
+                start.elapsed().as_secs_f64(),
             );
         }
         echo_grpc_response_headers(result, &request_id, start)
@@ -1102,27 +1145,6 @@ fn chmod_uds(path: &str, mode: u32, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Refuse to remove a pre-existing UDS owned by another user (symlink safety).
-#[cfg(unix)]
-fn check_uds_owner(path: &str, label: &str) -> Result<(), AppError> {
-    let path = std::path::Path::new(path);
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let me = current_uid();
-        if metadata.uid() != me {
-            return Err(AppError::Config(format!(
-                "refusing to remove existing {} UDS {} owned by uid {} (current uid {}); \
-                 remove it manually or choose a different path",
-                label,
-                path.display(),
-                metadata.uid(),
-                me
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Admin UDS hardening: after bind+chmod, the socket must be owned by
 /// the current process AND have NO group/other permission bits — otherwise any
 /// local user could connect and bypass admin fail-closed.
@@ -1162,35 +1184,9 @@ fn enforce_owner_only_uds(path: &str, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Effective HTTP/2 keepalive parameters: `(interval, timeout)`.
-/// `None` when keepalive is disabled (interval unset OR 0 — the project's
-/// 0=off convention; a zero interval would reach hyper as
-/// `Duration::ZERO` and ping on every poll of an active connection).
-/// The timeout defaults to 20s when only the interval is configured; a
-/// configured 0 falls back to that default (a zero timeout would drop the
-/// connection right after the first ping). A timeout configured without an
-/// interval can never fire, so warn at startup.
-fn http2_keepalive_params(cfg: &crate::config::GrpcConfig) -> Option<(Duration, Duration)> {
-    match cfg.http2_keepalive_interval_secs {
-        Some(interval) if interval > 0 => {
-            let timeout = match cfg.http2_keepalive_timeout_secs {
-                Some(t) if t > 0 => t,
-                _ => 20,
-            };
-            Some((Duration::from_secs(interval), Duration::from_secs(timeout)))
-        }
-        _ => {
-            if cfg.http2_keepalive_timeout_secs.is_some() {
-                warn!(
-                    "grpc.http2_keepalive_timeout_secs is set but \
-                     http2_keepalive_interval_secs is not — the timeout never \
-                     takes effect without a ping interval"
-                );
-            }
-            None
-        }
-    }
-}
+mod keepalive;
+
+pub(crate) use keepalive::http2_keepalive_params;
 
 #[cfg(test)]
 mod test_workers;
@@ -1218,6 +1214,9 @@ mod request_metrics_tests {
     use tokio::sync::{mpsc, oneshot};
 
     include!("security_regression_tests.rs");
+
+    include!("disconnect_tests.rs");
+    include!("bidi_input_tests.rs");
 
     // --- handler-level metric recording ---
 
@@ -1303,7 +1302,7 @@ mod request_metrics_tests {
     }
 
     /// Registry (registered + ready) and queue (one worker client) for `model`.
-    async fn ready_service_with_worker(model: &str, endpoint: String) -> GrpcService {
+    pub(super) async fn ready_service_with_worker(model: &str, endpoint: String) -> GrpcService {
         let registry = Arc::new(ModelRegistry::new());
         registry
             .register(
@@ -2171,118 +2170,6 @@ mod request_metrics_tests {
         );
     }
 
-    // ===== handler tracing span =====
-
-    /// The handler creates an `inference` span whose fields match the HTTP
-    /// info_span! (model/version/request_id). A span-recording Layer is
-    /// set_default on a dedicated thread with its own current_thread runtime —
-    /// block_on polls on the same thread that holds the guard, so span creation
-    /// necessarily goes through that thread's scoped subscriber. tracing-test
-    /// was the suggested approach, but its attribute macro does not inject
-    /// `logs` on this toolchain, so an equivalent approach is used.
-    ///
-    /// Parallel-suite stability: tracing's callsite interest is a process-global
-    /// cache. When only ≤1 dispatch has ever been registered process-wide, the
-    /// `has_just_one` fast path applies — the first thread to execute this
-    /// callsite with NO subscriber (e.g. another parallel test's tokio worker)
-    /// caches the interest as NEVER via NoSubscriber, after which every thread's
-    /// `info_span!` macro short-circuits to `Span::none()` and the scoped
-    /// subscriber is never consulted (this previously caused ~50% false
-    /// negatives in this test). Fix: keep two live dispatches (anchor +
-    /// recorder) so the fast path is permanently disabled — any subsequent
-    /// interest rebuild then includes this test's dispatch (the default Layer
-    /// votes always, and merging differing votes yields at least SOMETIMES), and
-    /// the full rebuild triggered by `Dispatch::new` repairs a cache poisoned
-    /// before the test started. The anchor must outlive join (interest only
-    /// counts live dispatches).
-    #[test]
-    fn should_create_inference_span_with_fields() {
-        use std::sync::{Arc, Mutex};
-        use tracing::field::Visit;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-        #[derive(Default)]
-        struct FieldCollector(Vec<(String, String)>);
-        impl Visit for FieldCollector {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0
-                    .push((field.name().to_string(), format!("{:?}", value)));
-            }
-        }
-
-        type Recorded = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
-        struct SpanLayer(Recorded);
-        impl<S: tracing::Subscriber> Layer<S> for SpanLayer {
-            fn on_new_span(
-                &self,
-                attrs: &tracing::span::Attributes<'_>,
-                _id: &tracing::span::Id,
-                _ctx: Context<'_, S>,
-            ) {
-                let mut collector = FieldCollector::default();
-                attrs.record(&mut collector);
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((attrs.metadata().name().to_string(), collector.0));
-            }
-        }
-
-        let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
-        let recorded_thread = recorded.clone();
-        // See the doc comment above: both dispatches are registered before the
-        // handler runs, ensuring `has_just_one` is false and the cache has been
-        // rebuilt with this test's always vote.
-        let _anchor = tracing::Dispatch::new(
-            tracing_subscriber::registry().with(SpanLayer(Arc::new(Mutex::new(Vec::new())))),
-        );
-        let recording =
-            tracing::Dispatch::new(tracing_subscriber::registry().with(SpanLayer(recorded_thread)));
-        testkit::test_tracing::ensure_always_on_subscriber();
-        let handle = std::thread::spawn(move || {
-            let _guard = tracing::dispatcher::set_default(&recording);
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let service = build_service(
-                    Arc::new(ModelRegistry::new()),
-                    Arc::new(InferenceQueue::new()),
-                );
-                let mut req = infer_request("span_404", "");
-                req.metadata_mut()
-                    .insert("x-client-request-id", "span-rid".parse().unwrap());
-                let _ = service.infer(req).await;
-            });
-        });
-        handle.join().expect("span test thread must not panic");
-
-        let spans = recorded.lock().unwrap();
-        let inference = spans
-            .iter()
-            .find(|(name, _)| name == "inference")
-            .expect("inference span must be created");
-        let field = |key: &str| -> String {
-            inference
-                .1
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        assert!(
-            field("model").contains("span_404"),
-            "span model field: {:?}",
-            inference.1
-        );
-        assert!(
-            field("request_id").contains("span-rid"),
-            "span request_id field: {:?}",
-            inference.1
-        );
-    }
-
     // ===== gRPC worker metrics (infer / stream / decoupled / batch) =====
     //
     // HTTP already records worker metrics on the SSE/WS Done frames; the gRPC
@@ -2454,11 +2341,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_infer",version="1"} 12.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_infer",version="1"} 12.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_infer",version="1"} 3"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_infer",version="1"} 3"#),
             "tokens missing: {out}"
         );
     }
@@ -2496,11 +2383,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_stream",version="1"} 9.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_stream",version="1"} 9.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_stream",version="1"} 2"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_stream",version="1"} 2"#),
             "tokens missing: {out}"
         );
     }
@@ -2538,11 +2425,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_dec",version="1"} 5.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_dec",version="1"} 5.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_dec",version="1"} 4"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_dec",version="1"} 4"#),
             "tokens missing: {out}"
         );
     }
@@ -2574,11 +2461,11 @@ mod request_metrics_tests {
 
         let out = crate::metrics::prometheus::gather_metrics();
         assert!(
-            out.contains(r#"lite_server_prefill_ms{model="wm_batch",version="1"} 7.5"#),
+            out.contains(r#"liteserver_prefill_ms{model="wm_batch",version="1"} 7.5"#),
             "prefill missing: {out}"
         );
         assert!(
-            out.contains(r#"lite_server_tokens_generated_total{model="wm_batch",version="1"} 1"#),
+            out.contains(r#"liteserver_tokens_generated_total{model="wm_batch",version="1"} 1"#),
             "tokens missing: {out}"
         );
     }

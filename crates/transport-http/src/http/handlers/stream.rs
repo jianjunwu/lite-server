@@ -30,6 +30,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
+mod truncate;
+mod ws_terminal;
+
 /// The stream-rejection reason label for an early exit. The ensemble executor
 /// no longer records a rejection itself — one request is counted once, at this
 /// adapter layer (which owns the request-level outcome) — so the informative
@@ -58,17 +61,17 @@ impl StreamSource {
         &mut self,
         deadline: Option<std::time::Instant>,
         idle: Option<std::time::Duration>,
+        first_chunk_deadline: Option<std::time::Instant>,
     ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
         match self {
-            Self::Direct(session) => session.recv(deadline, idle).await,
-            Self::Ensemble(rx) => {
-                streaming::recv_chunk(rx, deadline, idle)
-                    .await
-                    .map_err(|elapsed| match elapsed {
-                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
-                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
-                    })
-            }
+            Self::Direct(session) => session.recv(deadline, idle, first_chunk_deadline).await,
+            Self::Ensemble(rx) => streaming::recv_chunk(rx, deadline, idle, first_chunk_deadline)
+                .await
+                .map_err(|elapsed| match elapsed {
+                    streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
+                    streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
+                    streaming::RecvElapsed::FirstChunk => StreamRecvElapsed::FirstChunk,
+                }),
         }
     }
 }
@@ -154,6 +157,7 @@ impl ChatStreamState {
             model: self.model.clone(),
             choices,
             usage,
+            extra: Default::default(),
         };
         serde_json::to_vec(&chunk).unwrap_or_default()
     }
@@ -167,10 +171,9 @@ impl ChatStreamState {
                 delta: crate::application::ir::ChatDelta {
                     role: Some("assistant".to_string()),
                     content: Some(String::new()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
-                finish_reason: None,
-                logprobs: None,
+                ..Default::default()
             }],
             None,
         )
@@ -216,7 +219,7 @@ impl ChatStreamState {
                     index: 0,
                     delta: crate::application::ir::ChatDelta::default(),
                     finish_reason: Some("stop".to_string()),
-                    logprobs: None,
+                    ..Default::default()
                 }],
                 None,
             ));
@@ -729,7 +732,7 @@ async fn sse_infer_entry_impl(
     // request that sets the binary_data_output flag gets a 400 (both conditions
     // checked so the native format cannot collide); binary streaming stays on
     // the WS/h2 bidi protocols.
-    if crate::http::kserve::request_binary_output_flag(&body) {
+    if crate::http::kserve::request_binary_output_flag(&body)? {
         return Err(AppError::Validation(
             "SSE streaming cannot return binary_data_output; binary streaming uses WS/h2 bidi"
                 .to_string(),
@@ -908,6 +911,10 @@ async fn sse_infer_impl(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
     // SSE keepalive comment interval (None = off). Shares the same knob with
     // the WS Ping ticker (stream liveness, distinct from the h1 idle reaper
     // keepalive_timeout).
@@ -1073,6 +1080,7 @@ async fn sse_infer_impl(
         let open_time = std::time::Instant::now();
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
+        let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
         // Terminal-reason enum: each break point only sets reason, and the tail
         // consumes it via record_stream_terminal (family/cancelled have a single
         // source; exactly-once is guaranteed by the single finalizer).
@@ -1083,6 +1091,11 @@ async fn sse_infer_impl(
         // Per-stream chunk count (a close-log field, reported by the single
         // finalizer; not a metric).
         let mut chunks: u64 = 0;
+        // TPOT inputs: first-chunk latency and the exact output count from the
+        // terminal Done frame (both absent until observed; the funnel derives
+        // TPOT only when both are known).
+        let mut ttft_secs: Option<f64> = None;
+        let mut output_tokens: Option<u64> = None;
         // A typed chat stream that already emitted an in-band error must not
         // append a synthesized finish chunk or `[DONE]`.
         let mut chat_failed = false;
@@ -1111,7 +1124,17 @@ async fn sse_infer_impl(
 
         loop {
             let chunk = match tokio::select! {
-                c = source.recv(stream_deadline, stream_idle) => c,
+                biased;
+                // The response body was dropped (client disconnected). Notice
+                // it immediately instead of on the next chunk send or
+                // keepalive tick: with keepalive and idle both disabled the
+                // recv arm would park forever and pin the admission slot,
+                // in-flight guard, and worker permit.
+                _ = event_tx.closed() => {
+                    reason = prometheus::StreamCloseReason::Cancel;
+                    break;
+                }
+                c = source.recv(stream_deadline, stream_idle, first_chunk_deadline) => c,
                 _ = async {
                     match &mut ka_ticker {
                         Some(t) => t.tick().await,
@@ -1134,7 +1157,12 @@ async fn sse_infer_impl(
                     }
                 }
             } {
-                Ok(Some(c)) => c,
+                Ok(Some(c)) => {
+                    // The first frame arrived; the first-chunk bound no
+                    // longer applies.
+                    first_chunk_deadline = None;
+                    c
+                }
                 Ok(None) => {
                     // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal for the client: an error frame +
@@ -1172,6 +1200,10 @@ async fn sse_infer_impl(
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
                         }
+                        StreamRecvElapsed::FirstChunk => {
+                            reason = prometheus::StreamCloseReason::FirstChunk;
+                            "stream closed: first chunk timed out"
+                        }
                     };
                     let event = sse_error_event(sse_protocol, None, msg);
                     // Bounded — on this reclaim path the client may be
@@ -1194,7 +1226,9 @@ async fn sse_infer_impl(
                     chunks += 1;
                     if stream_metrics {
                         if first_chunk {
-                            prometheus::record_stream_ttft(&model_name, &resolved_version, "sse", open_time.elapsed().as_secs_f64());
+                            let ttft = open_time.elapsed().as_secs_f64();
+                            ttft_secs = Some(ttft);
+                            prometheus::record_stream_ttft(&model_name, &resolved_version, "sse", ttft);
                             first_chunk = false;
                         } else {
                             prometheus::record_stream_tbt(&model_name, &resolved_version, "sse", last_chunk_time.elapsed().as_secs_f64());
@@ -1306,6 +1340,12 @@ async fn sse_infer_impl(
                         None
                     } else {
                         prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
+                        output_tokens = done
+                            .metrics
+                            .as_ref()
+                            .and_then(|m| m.output_tokens)
+                            .filter(|n| *n > 0)
+                            .map(|n| n as u64);
                         // Task D: terminal Done frame → InferenceResponse.
                         crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
                         // A non-empty pending tail here means the worker truncated
@@ -1348,20 +1388,17 @@ async fn sse_infer_impl(
                 // connection + worker stream past the armed deadline and defeat
                 // the recv-side idle reclaim (this send is outside the select!
                 // polling recv_chunk). Both unarmed = unbounded send.
-                match streaming::send_bounded(stream_deadline, stream_idle, event_tx.send(Ok(event))).await {
-                    streaming::SendOutcome::Sent(Ok(())) => {}
-                    streaming::SendOutcome::Sent(Err(_)) => {
-                        reason = prometheus::StreamCloseReason::Cancel;
-                        break;
-                    }
-                    streaming::SendOutcome::Deadline => {
-                        reason = prometheus::StreamCloseReason::Deadline;
-                        break;
-                    }
-                    streaming::SendOutcome::Idle => {
-                        reason = prometheus::StreamCloseReason::Idle;
-                        break;
-                    }
+                if let Some(outcome_reason) = truncate::send_sse_bounded(
+                    stream_deadline,
+                    stream_idle,
+                    sse_protocol,
+                    &event_tx,
+                    event,
+                )
+                .await
+                {
+                    reason = outcome_reason;
+                    break;
                 }
             }
             // The type-mismatch error event was already sent — close the
@@ -1407,6 +1444,8 @@ async fn sse_infer_impl(
             stream_metrics,
             output_bytes,
             chunks,
+            ttft_secs,
+            output_tokens,
         );
         // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -1438,6 +1477,8 @@ async fn sse_infer_impl(
                 stream_metrics,
                 0,
                 0,
+                None,
+                None,
             );
             panic_cancel
                 .cancel(&panic_stream_id, panic_broadcast)
@@ -1628,40 +1669,8 @@ pub async fn ws_decoupled_version_handler(
     })
 }
 
-/// WS error frame + close (the connection already upgraded — there is no
-/// HTTP status code; the error JSON is the client contract). Contractual
-/// close codes: unsupported-combination/protocol 1003, over-limit 1009,
-/// server-side 1011; the error JSON is `{error:{code,message}}`.
-async fn ws_send_error(sink: &mut futures::stream::SplitSink<WebSocket, Message>, e: &AppError) {
-    let code: u16 = match e {
-        AppError::PayloadTooLarge { .. } => 1009,
-        AppError::InvalidRequestBody(_)
-        | AppError::Validation(_)
-        | AppError::InvalidQueryParam(_)
-        | AppError::UnsupportedMediaType(_) => 1003,
-        _ => 1011,
-    };
-    // The close reason distinguishes deadline from
-    // idle — InferenceTimeout rides the literal "deadline" (its legacy
-    // error_code "timeout" collapsed the two); IdleTimeout's error_code is
-    // already "idle_timeout".
-    let reason: &str = match e {
-        AppError::InferenceTimeout(_) => "deadline",
-        _ => e.error_code(),
-    };
-    let _ = sink
-        .send(ws_coded_error_frame(e.error_code(), &e.to_string()))
-        .await;
-    let _ = sink
-        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-            code,
-            reason: reason.to_string().into(),
-        })))
-        .await;
-}
-
 /// A pre-dispatch early reject must honor the same close contract as
-/// [`ws_send_error`] — an `{error:{code,message}}`
+/// [`ws_terminal::send_error`] — an `{error:{code,message}}`
 /// frame, then a coded Close — on the not-yet-split socket. Code attribution
 /// follows the early-reject semantics: client-class causes (unknown
 /// model/version, client silence, a Close/garbage first frame, auth /
@@ -1911,6 +1920,10 @@ fn normalize_binary_first_frame_ct(headers: &mut HeaderMap, model_name: &str) {
     }
 }
 
+mod aggregation;
+
+use aggregation::{aggregation_error, recv_aggregation_frame, AggregationRecv};
+
 #[allow(clippy::too_many_arguments)] // Slot threading (same precedent as sse_infer_entry_impl)
 async fn handle_ws_stream(
     state: Arc<AppState>,
@@ -2064,8 +2077,8 @@ async fn handle_ws_stream(
             None => socket.recv().await,
         };
         match recv {
-            Some(Ok(Message::Text(text))) => FirstFrame::Json(text),
-            Some(Ok(Message::Binary(bin))) => FirstFrame::Raw(bytes::Bytes::from(bin)),
+            Some(Ok(Message::Text(text))) => FirstFrame::Json(text.to_string()),
+            Some(Ok(Message::Binary(bin))) => FirstFrame::Raw(bin),
             _ => {
                 // Invalid first frame (Close/Err frame) → 4xx.
                 prometheus::record_stream_rejected(
@@ -2165,6 +2178,10 @@ async fn handle_ws_stream(
         None
     };
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
     // Server-initiated WS Ping keepalive interval
     // (None = off). A periodic send gives stalled zero-traffic streams a
     // dead-peer check and keeps intermediaries from dropping silent streams.
@@ -2208,7 +2225,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2232,7 +2249,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2267,7 +2284,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
             if !decoupled {
@@ -2288,90 +2305,23 @@ async fn handle_ws_stream(
                 // client cannot pin the aggregation buffer past the idle budget.
                 let mut last_data_activity = std::time::Instant::now();
                 loop {
-                    // Two-stage bound: chunk-idle ALWAYS on (reclaims an
-                    // abandoned aggregating client), overall deadline since the
-                    // first frame. The recv itself is timeout-wrapped — an idle
-                    // check between blocking recvs would never fire. Per-recv
-                    // bound = min(overall remaining, idle remaining) — recv_chunk's
-                    // semantics; a client-specified deadline must NOT disable
-                    // the always-on idle reclaim.
-                    let now = std::time::Instant::now();
-                    let idle_remaining =
-                        agg_idle.map(|i| i.saturating_sub(last_data_activity.elapsed()));
-                    let bound = match (agg_deadline, idle_remaining) {
-                        (Some(d), Some(i)) => Some(d.saturating_duration_since(now).min(i)),
-                        (Some(d), None) => Some(d.saturating_duration_since(now)),
-                        (None, i) => i,
-                    };
-                    let next = match bound {
-                        Some(b) => tokio::time::timeout(b, ws_stream.next()).await,
-                        None => Ok(ws_stream.next().await),
-                    };
-                    match next {
-                        Ok(Some(Ok(Message::Text(t)))) if is_close_frame(&t) => break,
-                        // A cancel control frame mid-aggregation abandons the
-                        // execution (the client gave up) — it must NOT be
-                        // aggregated into the DAG input as a data frame.
-                        // Client-abandoned sessions still record once
-                        // (client-class family), like every other early exit.
-                        Ok(Some(Ok(Message::Text(t)))) if is_cancel_or_close_frame(&t) => {
-                            prometheus::record_stream_rejected(
-                                &model_name,
-                                &resolved_version,
-                                "4xx",
-                                ws_start.elapsed().as_secs_f64(),
-                                "early_reject",
-                            );
-                            return;
-                        }
-                        Ok(Some(Ok(Message::Text(t)))) => {
-                            if let Err(e) =
-                                aggregator.push(bytes::Bytes::from(t.into_bytes()), true, None)
-                            {
-                                prometheus::record_stream_rejected(
-                                    &model_name,
-                                    &resolved_version,
-                                    "4xx",
-                                    ws_start.elapsed().as_secs_f64(),
-                                    "early_reject",
-                                );
-                                ws_send_error(&mut ws_sink, &e).await;
-                                return;
-                            }
-                            last_data_activity = std::time::Instant::now();
-                        }
-                        Ok(Some(Ok(Message::Binary(b)))) => {
-                            if let Err(e) =
-                                aggregator.push(bytes::Bytes::from(b), false, ct.as_deref())
-                            {
-                                prometheus::record_stream_rejected(
-                                    &model_name,
-                                    &resolved_version,
-                                    "4xx",
-                                    ws_start.elapsed().as_secs_f64(),
-                                    "early_reject",
-                                );
-                                ws_send_error(&mut ws_sink, &e).await;
-                                return;
-                            }
-                            last_data_activity = std::time::Instant::now();
-                        }
-                        // WS transport close / disconnect mid-aggregation →
-                        // abandon the execution (connection gone, no response
-                        // object). Record once (client-class).
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
-                            prometheus::record_stream_rejected(
-                                &model_name,
-                                &resolved_version,
-                                "4xx",
-                                ws_start.elapsed().as_secs_f64(),
-                                "early_reject",
-                            );
-                            return;
-                        }
-                        Ok(_) => {} // Ping/Pong ignored — NOT data activity
-                        // Idle/deadline fired with no close trigger.
-                        Err(_) => {
+                    // The receive step enforces the two-stage bound at its
+                    // loop top (chunk-idle ALWAYS on, overall deadline since
+                    // the first frame) before awaiting the next frame; the
+                    // recv itself is also timeout-wrapped so a silent client
+                    // cannot park the loop. See `recv_aggregation_frame`.
+                    match recv_aggregation_frame(
+                        &mut ws_stream,
+                        std::time::Instant::now(),
+                        last_data_activity,
+                        agg_idle,
+                        agg_deadline,
+                    )
+                    .await
+                    {
+                        // Idle/deadline exhausted, whether detected at the
+                        // loop top or by the timeout racing a not-ready recv.
+                        AggregationRecv::Expired(expiry) => {
                             prometheus::record_stream_rejected(
                                 &model_name,
                                 &resolved_version,
@@ -2379,24 +2329,86 @@ async fn handle_ws_stream(
                                 ws_start.elapsed().as_secs_f64(),
                                 "early_reject",
                             );
-                            let deadline_fired = agg_deadline
-                                .map(|d| d <= std::time::Instant::now())
-                                .unwrap_or(false);
-                            // Aggregation idle/deadline timeout closes with 1011
-                            // + {error:{code,message}} — route through
-                            // ws_send_error like every other error path. Idle
-                            // constructs IdleTimeout so the close reason
-                            // (idle_timeout) is distinguishable from deadline.
-                            let e = if deadline_fired {
-                                AppError::InferenceTimeout(
-                                    "bidi aggregation exceeded the overall deadline".to_string(),
-                                )
-                            } else {
-                                AppError::IdleTimeout("bidi aggregation idle timeout".to_string())
-                            };
-                            ws_send_error(&mut ws_sink, &e).await;
+                            // Closes with 1011 + {error:{code,message}} via
+                            // ws_terminal::send_error like every other error
+                            // path; IdleTimeout keeps the close reason
+                            // (idle_timeout) distinguishable from deadline.
+                            ws_terminal::send_error(&mut ws_sink, &aggregation_error(expiry)).await;
                             return;
                         }
+                        // WS transport close / disconnect mid-aggregation →
+                        // abandon the execution (connection gone, no response
+                        // object). Record once (client-class).
+                        AggregationRecv::TransportClosed => {
+                            prometheus::record_stream_rejected(
+                                &model_name,
+                                &resolved_version,
+                                "4xx",
+                                ws_start.elapsed().as_secs_f64(),
+                                "early_reject",
+                            );
+                            return;
+                        }
+                        AggregationRecv::Frame(Message::Text(t)) if is_close_frame(&t) => break,
+                        // A cancel control frame mid-aggregation abandons the
+                        // execution (the client gave up) — it must NOT be
+                        // aggregated into the DAG input as a data frame.
+                        // Client-abandoned sessions still record once
+                        // (client-class family), like every other early exit.
+                        AggregationRecv::Frame(Message::Text(t))
+                            if is_cancel_or_close_frame(&t) =>
+                        {
+                            prometheus::record_stream_rejected(
+                                &model_name,
+                                &resolved_version,
+                                "4xx",
+                                ws_start.elapsed().as_secs_f64(),
+                                "early_reject",
+                            );
+                            return;
+                        }
+                        AggregationRecv::Frame(Message::Text(t)) => {
+                            if let Err(e) = aggregator.push(bytes::Bytes::from(t), true, None) {
+                                prometheus::record_stream_rejected(
+                                    &model_name,
+                                    &resolved_version,
+                                    "4xx",
+                                    ws_start.elapsed().as_secs_f64(),
+                                    "early_reject",
+                                );
+                                ws_terminal::send_error(&mut ws_sink, &e).await;
+                                return;
+                            }
+                            last_data_activity = std::time::Instant::now();
+                        }
+                        AggregationRecv::Frame(Message::Binary(b)) => {
+                            if let Err(e) = aggregator.push(b, false, ct.as_deref()) {
+                                prometheus::record_stream_rejected(
+                                    &model_name,
+                                    &resolved_version,
+                                    "4xx",
+                                    ws_start.elapsed().as_secs_f64(),
+                                    "early_reject",
+                                );
+                                ws_terminal::send_error(&mut ws_sink, &e).await;
+                                return;
+                            }
+                            last_data_activity = std::time::Instant::now();
+                        }
+                        // Peer close is a transport close (4xx client class),
+                        // same as a dropped connection.
+                        AggregationRecv::Frame(Message::Close(_)) => {
+                            prometheus::record_stream_rejected(
+                                &model_name,
+                                &resolved_version,
+                                "4xx",
+                                ws_start.elapsed().as_secs_f64(),
+                                "early_reject",
+                            );
+                            return;
+                        }
+                        // Ping/Pong ignored — NOT data activity.
+                        AggregationRecv::Frame(_) => {}
                     }
                 }
             }
@@ -2418,7 +2430,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         };
@@ -2480,7 +2492,7 @@ async fn handle_ws_stream(
                 let err = AppError::InvalidRequestBody(
                     "ensemble DAG has no streaming step; use a unary endpoint".to_string(),
                 );
-                ws_send_error(&mut ws_sink, &err).await;
+                ws_terminal::send_error(&mut ws_sink, &err).await;
                 return;
             }
             Err(e) => {
@@ -2491,7 +2503,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     reject_reason(&e),
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         }
@@ -2528,7 +2540,7 @@ async fn handle_ws_stream(
                     ws_start.elapsed().as_secs_f64(),
                     "early_reject",
                 );
-                ws_send_error(&mut ws_sink, &e).await;
+                ws_terminal::send_error(&mut ws_sink, &e).await;
                 return;
             }
         }
@@ -2562,12 +2574,20 @@ async fn handle_ws_stream(
         );
     }
 
-    // gone_tx: carries an optional error message from the reader to the writer.
-    // None = no signal (writer keeps running); Some("") = client disconnect
-    // (writer breaks); Some("msg") = protocol error (writer sends msg then breaks).
-    // The main task holds the primary sender so the watch channel stays alive
-    // after the reader exits (preventing spurious wake-ups on drop).
-    let (gone_tx, mut gone_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+    // gone_tx: reader→writer termination signal.
+    // None = no signal (writer keeps running); Disconnect = client gone
+    // (writer breaks silently); Protocol(msg) = protocol violation (1003
+    // error frame); WorkerInput = the client's input could not be delivered
+    // to the worker (server-side error frame, so truncation is not a clean
+    // EOF). The main task holds the primary sender so the watch channel stays
+    // alive after the reader exits (preventing spurious wake-ups on drop).
+    #[derive(Clone)]
+    enum ReaderSignal {
+        Disconnect,
+        Protocol(String),
+        WorkerInput,
+    }
+    let (gone_tx, mut gone_rx) = tokio::sync::watch::channel::<Option<ReaderSignal>>(None);
     let gone_tx_reader = gone_tx.clone();
 
     // Reader task: C→S frames. Forwards binary chunks and close to worker
@@ -2607,19 +2627,19 @@ async fn handle_ws_stream(
                             &reader_client,
                         )
                         .await;
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     Ok(Message::Text(t)) if is_close_frame(&t) => return,
                     Ok(Message::Text(_)) | Ok(Message::Binary(_)) => {
-                        let _ = gone_tx_reader.send(Some(
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
                             "frames after the aggregation trigger are rejected (multi-round)"
                                 .to_string(),
-                        ));
+                        )));
                         break;
                     }
                     Ok(Message::Close(_)) | Err(_) => {
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     _ => {} // Ping/Pong ignored
@@ -2631,38 +2651,60 @@ async fn handle_ws_stream(
             StreamCancel::Direct(handle) => Arc::clone(handle),
             StreamCancel::Ensemble { .. } => unreachable!("non-ensemble selects the direct cancel"),
         };
+        let stream_id_for_reader = stream_id.clone();
         tokio::spawn(async move {
             while let Some(msg) = ws_stream.next().await {
                 match msg {
                     // Decoupled stream accepts no data frames after the first.
                     Ok(Message::Binary(_bin)) if decoupled => {
-                        let _ = gone_tx_reader
-                            .send(Some("decoupled stream accepts no data frames".to_string()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
+                            "decoupled stream accepts no data frames".to_string(),
+                        )));
                         break;
                     }
-                    // Coupled: forward Binary as stream chunk (existing behavior).
+                    // Coupled: forward Binary as stream chunk. A rejected send
+                    // truncates the input; surface it as a terminal error.
                     Ok(Message::Binary(bin)) => {
-                        reader_handle.send_chunk(bytes::Bytes::from(bin)).await;
+                        if let Err(e) = reader_handle.send_chunk(bin).await {
+                            tracing::warn!(
+                                stream_id = %stream_id_for_reader,
+                                error = %e,
+                                "ws client input forward failed"
+                            );
+                            let _ = gone_tx_reader.send(Some(ReaderSignal::WorkerInput));
+                            break;
+                        }
                     }
                     // Decoupled cancel/close are aliases → cancel worker, signal gone.
                     Ok(Message::Text(t)) if decoupled && is_cancel_or_close_frame(&t) => {
                         reader_handle.cancel().await;
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
-                    // Coupled: app-level close → send close to worker (existing).
+                    // Coupled: app-level close → send close to worker. A lost
+                    // half-close leaves the worker waiting for input, so it
+                    // must surface as a terminal error.
                     Ok(Message::Text(t)) if !decoupled && is_close_frame(&t) => {
-                        reader_handle.close().await;
-                        return; // graceful: don't signal gone, writer continues
+                        if let Err(e) = reader_handle.close().await {
+                            tracing::warn!(
+                                stream_id = %stream_id_for_reader,
+                                error = %e,
+                                "ws client half-close forward failed"
+                            );
+                            let _ = gone_tx_reader.send(Some(ReaderSignal::WorkerInput));
+                        }
+                        return; // graceful: writer continues until it ends
                     }
                     Ok(Message::Close(_)) | Err(_) => {
                         // Client disconnect → signal writer to terminate.
-                        let _ = gone_tx_reader.send(Some(String::new()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Disconnect));
                         break;
                     }
                     Ok(Message::Text(_)) => {
                         // Unknown control frame → protocol error.
-                        let _ = gone_tx_reader.send(Some("unknown control frame".to_string()));
+                        let _ = gone_tx_reader.send(Some(ReaderSignal::Protocol(
+                            "unknown control frame".to_string(),
+                        )));
                         break;
                     }
                     _ => {} // Ping/Pong ignored
@@ -2711,6 +2753,7 @@ async fn handle_ws_stream(
         let open_time = stream_open_time;
         let mut first_chunk = true;
         let mut last_chunk_time = open_time;
+        let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
         // Terminal-reason enum: each break point only sets reason, and the tail
         // consumes it via record_stream_terminal (family/cancelled have a
         // single source).
@@ -2721,6 +2764,10 @@ async fn handle_ws_stream(
         // Per-stream chunk count (a close-log field, reported by the single
         // finalizer; not a metric).
         let mut chunks: u64 = 0;
+        // TPOT inputs (see the SSE loop): first-chunk latency and the exact
+        // output count from the terminal Done frame.
+        let mut ttft_secs: Option<f64> = None;
+        let mut output_tokens: Option<u64> = None;
         // Server-initiated Ping keepalive ticker. interval_at delays the
         // first tick by one interval (tokio::time::interval fires immediately
         // otherwise, which would Ping on stream open). None = off (arm pends).
@@ -2729,7 +2776,7 @@ async fn handle_ws_stream(
 
         loop {
             let chunk = tokio::select! {
-                c = source.recv(stream_deadline, stream_idle) => c,
+                c = source.recv(stream_deadline, stream_idle, first_chunk_deadline) => c,
                 _ = async {
                     match &mut ping_ticker {
                         Some(t) => t.tick().await,
@@ -2742,7 +2789,7 @@ async fn handle_ws_stream(
                     // from gone); tungstenite auto-answers inbound pings, and
                     // no pong-timeout reader is added explicitly.
                     let budget = ws_keepalive_interval.unwrap_or_default();
-                    match tokio::time::timeout(budget, ws_sink.send(Message::Ping(Vec::new()))).await {
+                    match tokio::time::timeout(budget, ws_sink.send(Message::Ping(bytes::Bytes::new()))).await {
                         Ok(Ok(())) => continue,
                         _ => {
                             reason = prometheus::StreamCloseReason::Cancel;
@@ -2751,33 +2798,44 @@ async fn handle_ws_stream(
                     }
                 }
                 _ = gone_rx.changed() => {
-                    // Reader signalled: send error (if any) to client, then break.
-                    // gone=Some(msg) → protocol violation; gone=Some("")/None →
-                    // client disconnected (cancel).
-                    let err_msg = match &*gone_rx.borrow() {
-                        Some(msg) if !msg.is_empty() => Some(msg.clone()),
-                        _ => None,
-                    };
-                    reason = if err_msg.is_some() {
-                        prometheus::StreamCloseReason::Protocol
-                    } else {
-                        prometheus::StreamCloseReason::Cancel
-                    };
-                    drop(gone_rx.borrow());
-                    if let Some(msg) = err_msg {
-                        // A protocol violation (multi-round frames
-                        // after the aggregation trigger / data on a
-                        // decoupled stream) closes with 1003 +
-                        // {error:{code,message}} — same contract as every
-                        // other WS error, via ws_send_error.
-                        let e = AppError::InvalidRequestBody(msg);
-                        ws_send_error(&mut ws_sink, &e).await;
+                    // Reader signalled: send the matching terminal frame (if
+                    // any) to the client, then break.
+                    let signal = gone_rx.borrow().clone();
+                    match signal {
+                        Some(ReaderSignal::Protocol(msg)) => {
+                            reason = prometheus::StreamCloseReason::Protocol;
+                            // A protocol violation (multi-round frames
+                            // after the aggregation trigger / data on a
+                            // decoupled stream) closes with 1003 +
+                            // {error:{code,message}} — same contract as every
+                            // other WS error, via ws_terminal::send_error.
+                            let e = AppError::InvalidRequestBody(msg);
+                            ws_terminal::send_error(&mut ws_sink, &e).await;
+                        }
+                        Some(ReaderSignal::WorkerInput) => {
+                            reason = prometheus::StreamCloseReason::Error;
+                            // The worker rejected the client's input; the
+                            // session is truncated. Surface a server-side
+                            // terminal error rather than a clean EOF.
+                            let e = AppError::Transport(
+                                "failed to forward client input to worker".to_string(),
+                            );
+                            ws_terminal::send_error(&mut ws_sink, &e).await;
+                        }
+                        Some(ReaderSignal::Disconnect) | None => {
+                            reason = prometheus::StreamCloseReason::Cancel;
+                        }
                     }
                     break;
                 }
             };
             let chunk = match chunk {
-                Ok(Some(c)) => c,
+                Ok(Some(c)) => {
+                    // The first frame arrived; the first-chunk bound no
+                    // longer applies.
+                    first_chunk_deadline = None;
+                    c
+                }
                 Ok(None) => {
                     // The worker died mid-stream (recycle / health kill /
                     // unload) — terminal: an error message + close, so a
@@ -2815,6 +2873,10 @@ async fn handle_ws_stream(
                             reason = prometheus::StreamCloseReason::Idle;
                             "stream closed: idle timeout"
                         }
+                        StreamRecvElapsed::FirstChunk => {
+                            reason = prometheus::StreamCloseReason::FirstChunk;
+                            "stream closed: first chunk timed out"
+                        }
                     };
                     // Bounded — same rationale as the SSE reclaim path:
                     // an unbounded send into a backlogged sink would hang the
@@ -2834,7 +2896,9 @@ async fn handle_ws_stream(
                     chunks += 1;
                     if stream_metrics {
                         if first_chunk {
-                            prometheus::record_stream_ttft(&model_name, &resolved_version, "websocket", open_time.elapsed().as_secs_f64());
+                            let ttft = open_time.elapsed().as_secs_f64();
+                            ttft_secs = Some(ttft);
+                            prometheus::record_stream_ttft(&model_name, &resolved_version, "websocket", ttft);
                             first_chunk = false;
                         } else {
                             prometheus::record_stream_tbt(&model_name, &resolved_version, "websocket", last_chunk_time.elapsed().as_secs_f64());
@@ -2858,6 +2922,12 @@ async fn handle_ws_stream(
                 }
                 Some(pb::stream_response::Payload::Done(done)) => {
                     prometheus::record_worker_metrics(&model_name, &resolved_version, done.metrics.as_ref());
+                    output_tokens = done
+                        .metrics
+                        .as_ref()
+                        .and_then(|m| m.output_tokens)
+                        .filter(|n| *n > 0)
+                        .map(|n| n as u64);
                     // Task D: terminal Done frame → InferenceResponse.
                     crate::callback::fire_inference_response(&cb_runner, &req_ctx, open_time);
                     match render_ws_frame(ws_protocol, ws_codec.stream_frames().end()) {
@@ -2873,20 +2943,11 @@ async fn handle_ws_stream(
             // slot past the armed deadline and defeat the recv-side idle reclaim
             // (this send is outside the select! polling recv_chunk). Both
             // unarmed = unbounded send.
-            match streaming::send_bounded(stream_deadline, stream_idle, ws_sink.send(msg)).await {
-                streaming::SendOutcome::Sent(Ok(())) => {}
-                streaming::SendOutcome::Sent(Err(_)) => {
-                    reason = prometheus::StreamCloseReason::Cancel;
-                    break;
-                }
-                streaming::SendOutcome::Deadline => {
-                    reason = prometheus::StreamCloseReason::Deadline;
-                    break;
-                }
-                streaming::SendOutcome::Idle => {
-                    reason = prometheus::StreamCloseReason::Idle;
-                    break;
-                }
+            if let Some(outcome_reason) =
+                truncate::send_ws_bounded(stream_deadline, stream_idle, &mut ws_sink, msg).await
+            {
+                reason = outcome_reason;
+                break;
             }
             // reason is set uniformly at the terminal break site (same note as
             // SSE: declaring it without an initializer guarantees definite
@@ -2919,6 +2980,8 @@ async fn handle_ws_stream(
             stream_metrics,
             output_bytes,
             chunks,
+            ttft_secs,
+            output_tokens,
         );
         // The streaming step's latency, measured at stream close.
         if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -2931,8 +2994,9 @@ async fn handle_ws_stream(
                 open_time.elapsed().as_secs_f64(),
             );
         }
-        // Close the sink gracefully (moved here so main doesn't need ws_sink).
-        let _ = ws_sink.close().await;
+        // Close the sink gracefully; bounded so a peer that stopped reading
+        // cannot wedge the teardown while the guards are still held.
+        ws_terminal::close(&mut ws_sink).await;
         // drop(gone_rx) is implicit when the closure exits
         stream_id_for_writer
     }
@@ -2945,6 +3009,7 @@ async fn handle_ws_stream(
             // Writer panicked — still clean up the reader and worker. The
             // panic is recorded by the outer layer (Ok/Err are mutually
             // exclusive, preserving exactly-once).
+            prometheus::record_panic("ws_writer");
             prometheus::record_stream_terminal(
                 &panic_metrics_model,
                 &panic_metrics_version,
@@ -2956,6 +3021,8 @@ async fn handle_ws_stream(
                 stream_metrics,
                 0,
                 0,
+                None,
+                None,
             );
             drop(gone_tx);
             // Chain teardown broadcasts over every streaming step's
@@ -2980,6 +3047,9 @@ async fn handle_ws_stream(
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     //! Task D (HTTP): SSE inference callbacks. The forwarder spawns with a
     //! 64-event buffer, so it processes the worker's Chunk + Done (and fires the
@@ -2990,11 +3060,13 @@ mod tests {
 
     include!("stream_extra_tests.rs");
     include!("stream_security_tests.rs");
+    include!("stream_ratchet_tests.rs");
 
+    use super::test_support::ready_state_with_budgets;
     use super::*;
 
     /// Test helper: wrap a JSON `Value` as `RequestBody::Json(Bytes)`.
-    fn json_body(v: serde_json::Value) -> RequestBody {
+    pub(super) fn json_body(v: serde_json::Value) -> RequestBody {
         RequestBody::Json(bytes::Bytes::from(serde_json::to_vec(&v).unwrap()))
     }
 
@@ -3058,7 +3130,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
-    fn ipc_endpoint(tag: &str) -> String {
+    pub(super) fn ipc_endpoint(tag: &str) -> String {
         #[cfg(unix)]
         {
             format!(
@@ -3315,7 +3387,7 @@ mod tests {
         panic!("condition never met within ~1.5s: {}", label);
     }
 
-    fn test_cx() -> HttpContext {
+    pub(super) fn test_cx() -> HttpContext {
         HttpContext::from(crate::request_context::RequestContext {
             request_id: crate::request_context::RequestId::try_new("sse-rid").unwrap(),
             client_ip: "127.0.0.1".to_string(),
@@ -3863,39 +3935,6 @@ mod tests {
         );
     }
 
-    /// A stalled SSE stream (worker sends one chunk, then hangs) with no client
-    /// deadline is reclaimed by the always-on chunk-idle, not left unbounded.
-    /// The forwarder breaks on idle-elapsed without emitting
-    /// `[DONE]`, so draining the body completes within ~idle (not 300s).
-    fn make_state_with_idle_and_server_timeout(
-        cb: Arc<CallbackRunner>,
-        idle_secs: f32,
-        server_timeout: f32,
-    ) -> Arc<AppState> {
-        let mut config = crate::config::Config::default();
-        config.server.timeout = server_timeout;
-        config.server.decoupled_idle_timeout_secs = idle_secs;
-        let registry = Arc::new(ModelRegistry::new());
-        let queue = Arc::new(InferenceQueue::new());
-        let wm = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::path::PathBuf::new(),
-            queue.clone(),
-            "warn".to_string(),
-            cb.clone(),
-        ));
-        Arc::new(AppState::new(
-            registry,
-            wm,
-            queue,
-            config,
-            std::path::PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
-    }
-
     async fn ready_state_with_idle(
         model: &str,
         endpoint: String,
@@ -3919,39 +3958,7 @@ mod tests {
         idle_secs: f32,
         server_timeout: f32,
     ) -> Arc<AppState> {
-        let state = make_state_with_idle_and_server_timeout(cb, idle_secs, server_timeout);
-        state
-            .registry
-            .register(
-                model,
-                "1",
-                ModelConfig::default(),
-                ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        state.registry.mark_ready(model, "1").unwrap();
-        state
-            .registry
-            .set_workers(
-                model,
-                "1",
-                vec![WorkerInfo {
-                    worker_id: 0.into(),
-                    device: "cpu:0".to_string(),
-                    endpoint: String::new(),
-                    pid: None,
-                    status: WorkerStatus::Ready,
-                    capacity: None,
-                }],
-            )
-            .unwrap();
-        let client = Arc::new(WorkerZmqClient::new(endpoint));
-        state
-            .worker_manager
-            .insert_zmq_clients_for_test(model, "1", vec![client])
-            .await;
-        state
+        ready_state_with_budgets(model, endpoint, cb, idle_secs, server_timeout, 0.0).await
     }
 
     /// PAIR worker: Open → ONE chunk, then stall (no Done / close).
@@ -4054,11 +4061,11 @@ mod tests {
     async fn spawn_ws_server(state: Arc<AppState>) -> String {
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/stream",
+                "/v2/models/{model_name}/stream",
                 axum::routing::get(ws_stream_handler),
             )
             .route(
-                "/v2/models/:model_name/:version/stream",
+                "/v2/models/{model_name}/{version}/stream",
                 axum::routing::get(ws_stream_version_handler),
             )
             .with_state(state);
@@ -4547,7 +4554,7 @@ mod tests {
         // Mirror of the WS writer inner loop in `handle_ws_stream`.
         // Uses is_stream_terminal — the same check the handler uses.
         loop {
-            let chunk = match streaming::recv_chunk(&mut rx, None, None).await {
+            let chunk = match streaming::recv_chunk(&mut rx, None, None, None).await {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(_) => break,
@@ -4586,7 +4593,7 @@ mod tests {
     /// PAIR worker: records (action, decoupled_flag_from_open); after Open,
     /// sends `respond_chunks` chunks then Done. `respond_chunks == 0` means
     /// stall after Open (no Done, no chunks — for idle-reclaim tests).
-    fn spawn_decoupled_recording_worker(
+    pub(super) fn spawn_decoupled_recording_worker(
         endpoint: String,
         respond_chunks: usize,
     ) -> (
@@ -5062,7 +5069,7 @@ mod tests {
     async fn spawn_ws_decoupled_server(state: Arc<AppState>) -> String {
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/decoupled-stream",
+                "/v2/models/{model_name}/decoupled-stream",
                 axum::routing::get(ws_decoupled_handler),
             )
             .with_state(state);
@@ -5350,42 +5357,6 @@ mod tests {
         h.get(axum::http::header::CONTENT_TYPE)
             .map(|v| v.to_str().unwrap_or("").to_string())
             .unwrap_or_default()
-    }
-
-    #[test]
-    fn b2_ct_normalization_missing_injects_octet_stream() {
-        let mut h = HeaderMap::new();
-        normalize_binary_first_frame_ct(&mut h, "m");
-        assert_eq!(ct_of(&h), "application/octet-stream");
-    }
-
-    #[test]
-    fn b2_ct_normalization_non_json_preserved() {
-        let mut h = ct_map("image/png");
-        normalize_binary_first_frame_ct(&mut h, "m");
-        assert_eq!(ct_of(&h), "image/png", "payload metadata must pass through");
-    }
-
-    #[test]
-    fn b2_ct_normalization_json_rewritten() {
-        for ct in ["application/json", "application/vnd.api+json"] {
-            let mut h = ct_map(ct);
-            normalize_binary_first_frame_ct(&mut h, "m");
-            assert_eq!(
-                ct_of(&h),
-                "application/octet-stream",
-                "JSON CT with a Binary frame is contradictory — frame type wins ({ct})"
-            );
-        }
-    }
-
-    #[test]
-    fn b2_body_kind_from_frame_type() {
-        assert_eq!(FirstFrame::Json("{}".to_string()).body_kind(), "json");
-        assert_eq!(
-            FirstFrame::Raw(bytes::Bytes::from_static(b"\x00")).body_kind(),
-            "raw"
-        );
     }
 
     // ===== HTTP streaming request-level counts + cancellation counts + per-worker dispatch =====
@@ -5910,78 +5881,5 @@ mod tests {
             .await;
         wait_for(|| counter.get() >= before + 1.0, "ws early 5xx").await;
         let _ = ws.close(None).await;
-    }
-
-    /// server.timeout<=0 must not leave the WS first-frame wait unbounded (h2
-    /// bidi parity): fall back to decoupled_idle_timeout_secs — a
-    /// client that upgrades but never sends a first frame is reclaimed within
-    /// ~idle instead of pinning the handler forever.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ws_first_frame_wait_bounded_when_server_timeout_disabled() {
-        use futures::StreamExt;
-        let model = "ws_first_frame_idle";
-        let endpoint = ipc_endpoint(model);
-        let (_w, _actions) = spawn_recording_worker(endpoint.clone());
-        let state = ready_state_with_idle_and_server_timeout(
-            model,
-            endpoint,
-            Arc::new(CallbackRunner::new()),
-            0.3,
-            0.0,
-        )
-        .await;
-        state.registry.activate_version(model, "1").unwrap();
-        let base = spawn_ws_server(state).await;
-
-        let counter = prometheus::REQUESTS_TOTAL.with_label_values(&[model, "1", "4xx"]);
-        let before = counter.get();
-        let (ws, _) = tokio_tungstenite::connect_async(format!("{}/{}/stream", base, model))
-            .await
-            .expect("WS connect failed");
-        // Never send a first frame: the server must close within ~idle (0.3s),
-        // not hold the upgrade open indefinitely.
-        let (_write, mut read) = ws.split();
-        let terminated = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while let Some(_msg) = read.next().await {}
-        })
-        .await;
-        assert!(
-            terminated.is_ok(),
-            "WS first-frame wait unbounded with server.timeout=0 — must fall \
-             back to decoupled_idle_timeout_secs"
-        );
-        wait_for(|| counter.get() >= before + 1.0, "ws first-frame idle 4xx").await;
-    }
-
-    /// The ensemble text path feeds `Event::data` with `ensemble_chunk_utf8`
-    /// output verbatim — no CR normalization — while the direct path normalizes
-    /// `\r\n` -> `\n` and bare `\r` -> `\n` specifically because axum's SSE
-    /// `field()` asserts no `\r` in a field value (axum-core sse.rs) and PANICS
-    /// on it. A model emitting CR/LF text would therefore panic the SSE forward
-    /// task; the spawn handle is dropped, so the panic path never cancels the
-    /// worker nor records the stream terminal (contrast the WS send_task.await
-    /// Err arm).
-    ///
-    /// `ensemble_chunk_utf8` must normalize CR like the direct path.
-    #[test]
-    fn m2_ensemble_chunk_utf8_normalizes_cr_like_direct_path() {
-        // Sanity: the direct path turns "a\r\nb\rc" into LF form with no CR
-        // bytes.
-        let mut pending = Vec::new();
-        let direct = direct_chunk_utf8(&mut pending, b"a\r\nb\rc");
-        assert_eq!(direct.as_deref(), Some("a\nb\nc"));
-
-        // The ensemble path must do the same: CR passed through would reach
-        // Event::data, which panics (axum-core sse.rs).
-        let mut pending = Vec::new();
-        let out = ensemble_chunk_utf8(&mut pending, b"a\r\nb\rc")
-            .expect("text input must be text")
-            .expect("complete chunk must emit");
-        assert!(
-            !out.contains('\r'),
-            "ensemble_chunk_utf8 must normalize \\r like direct_chunk_utf8 \
-             ({out:?}) — Event::data panics on a \\r, killing the forward task \
-             without cancelling the worker"
-        );
     }
 }

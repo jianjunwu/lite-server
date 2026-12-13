@@ -1,5 +1,6 @@
 pub mod protocol;
 
+mod handshake;
 mod health;
 mod hooks;
 pub mod interpreter;
@@ -7,8 +8,13 @@ mod launch;
 use launch::{ProcessLauncher, WorkerLauncher};
 mod endpoint;
 mod lifecycle;
+pub mod log_buffer;
 mod process;
+#[cfg(test)]
+mod process_crash_tests;
+mod restart;
 mod routing;
+mod stderr;
 pub mod stream_port;
 mod win_job;
 
@@ -29,7 +35,7 @@ use health::GrpcHealthHandle;
 pub use health::{HealthReporter, ServingState};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::info;
@@ -38,6 +44,17 @@ use tracing::info;
 /// WorkerManager::shutdown can abort them instead of leaving them dangling
 /// past server teardown. std Mutex: execute_hook is sync.
 pub type HookTasks = Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>;
+
+/// Fresh 256-bit loopback credential for one worker process. Two independent
+/// UUIDv4 values concatenated: a single UUIDv4 is 122 random bits, which this
+/// doubles without pulling in a second RNG dependency.
+pub(crate) fn new_worker_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
 
 pub struct WorkerManager {
     registry: Arc<ModelRegistry>,
@@ -53,14 +70,47 @@ pub struct WorkerManager {
     // model_version_key; upserted at worker handshake, cleared on unload.
     route_table: Arc<RwLock<HashMap<String, Vec<RouteDecl>>>>,
 
-    // Respawn channel for health-check-kill / rolling-recycle worker restarts
-    respawn_tx: mpsc::Sender<RespawnSignal>,
-    respawn_rx: tokio::sync::Mutex<Option<mpsc::Receiver<RespawnSignal>>>,
+    // Respawn channel for health-check-kill / rolling-recycle worker restarts.
+    // Unbounded: a mass crash (OOM, node eviction) can enqueue one signal per
+    // worker slot before the serial listener drains any, and a dropped signal
+    // leaves that slot dead forever when health-kill escalation is disabled.
+    // The live signal count is bounded by the number of worker slots, so the
+    // queue cannot grow without bound.
+    respawn_tx: mpsc::UnboundedSender<RespawnSignal>,
+    respawn_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RespawnSignal>>>,
     // Bounded respawn-retry bookkeeping: (model, version, worker_id) → number
     // of retries scheduled since the last successful replacement start.
     // Lives here rather than on RespawnSignal so the signal's public shape
     // stays stable; cleared on success and on version teardown.
     respawn_retries: std::sync::Mutex<HashMap<(String, String, u32), u32>>,
+    // Per-slot crash-restart backoff streak. Deliberately not cleared on a
+    // successful respawn — only a crash-free `crash_restart_reset_secs`
+    // window resets it, so a flapping worker keeps backing off.
+    crash_restart_state:
+        std::sync::Mutex<HashMap<(String, String, u32), restart::CrashRestartState>>,
+    // Process-wide sliding one-minute crash-restart budget. Bounds a
+    // fleet-wide crash loop (fork bomb) independently of per-slot backoff.
+    crash_restart_window: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+    // Weak self, installed when the respawn listener starts: lets the
+    // initial-load monitor site (which only has `&self`) build the
+    // event-driven status refresh closure.
+    self_weak: std::sync::OnceLock<std::sync::Weak<WorkerManager>>,
+    // Serializes load/unload/reload for one (model, version) so a warmup or
+    // registration phase cannot interleave with a concurrent teardown of the
+    // same generation. Keyed separately from the upload/admin op locks: those
+    // may be held across a call into this manager (delete_version holds the
+    // version op lock while unloading), so reusing them here would deadlock.
+    // Entries are Weak so a released (model, version) does not pin its mutex
+    // forever; the map is swept once it crosses a size threshold, and an
+    // entry still held by an in-flight lifecycle call is never swept.
+    lifecycle_locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    // Serializes load/reload for one model. Those paths hold a version
+    // lifecycle lock while evicting another version of the same model (LRU
+    // `max_loaded_versions`), so two concurrent loads of different versions
+    // could otherwise wait on each other's version locks. Acquired before the
+    // per-version lock; unload only takes the version lock, so there is no
+    // reverse edge.
+    model_lifecycle_locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     // Log level passed to Python workers
     log_level: String,
     // Interpreter used to spawn Python workers. Resolved once at construction
@@ -136,6 +186,10 @@ struct WorkerProcess {
     // TCP endpoint from the bound client instead.
     #[cfg_attr(windows, allow(dead_code))]
     endpoint: String,
+    /// Per-worker loopback credential handed to the process at spawn and
+    /// accepted only on the allowlisted read/infer paths. Removing this record
+    /// (unload, respawn, shutdown) revokes it.
+    server_token: String,
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Resolves once the worker process has been reaped. unload/shutdown must
     /// await this so no orphaned worker survives to steal the re-bound socket.
@@ -158,7 +212,7 @@ impl WorkerManager {
         // configured path verbatim made the two spellings differ and the
         // suppression never fired.
         let repo_path = crate::config::resolve_repo_path(repo_path);
-        let (respawn_tx, respawn_rx) = mpsc::channel::<RespawnSignal>(8);
+        let (respawn_tx, respawn_rx) = mpsc::unbounded_channel::<RespawnSignal>();
         Self {
             registry,
             repo_path,
@@ -170,6 +224,11 @@ impl WorkerManager {
             respawn_tx,
             respawn_rx: tokio::sync::Mutex::new(Some(respawn_rx)),
             respawn_retries: std::sync::Mutex::new(HashMap::new()),
+            crash_restart_state: std::sync::Mutex::new(HashMap::new()),
+            crash_restart_window: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            self_weak: std::sync::OnceLock::new(),
+            lifecycle_locks: std::sync::Mutex::new(HashMap::new()),
+            model_lifecycle_locks: std::sync::Mutex::new(HashMap::new()),
             log_level,
             python_interpreter: crate::worker::interpreter::resolve_python_interpreter().into(),
             launcher: Arc::new(ProcessLauncher),
@@ -410,6 +469,62 @@ impl WorkerManager {
         self.outlier_states.write().await.insert(key, outlier);
     }
 
+    /// Test-only hook: register one live worker record carrying `token`
+    /// without spawning a process.
+    #[doc(hidden)]
+    pub async fn insert_worker_token_for_test(
+        &self,
+        model_name: &str,
+        version: &str,
+        token: impl Into<String>,
+    ) {
+        let key = model_version_key(model_name, version);
+        self.workers
+            .write()
+            .await
+            .entry(key)
+            .or_default()
+            .push(WorkerProcess {
+                worker_id: 0,
+                endpoint: String::new(),
+                server_token: token.into(),
+                shutdown_tx: None,
+                done_rx: None,
+                kill_timeout: Duration::ZERO,
+            });
+    }
+
+    /// Test-only hook: drop every worker record for a model version, which is
+    /// how unload/respawn revoke the worker tokens they carried.
+    #[doc(hidden)]
+    pub async fn remove_worker_records_for_test(&self, model_name: &str, version: &str) {
+        let key = model_version_key(model_name, version);
+        self.workers.write().await.remove(&key);
+    }
+
+    /// True when `token` matches the credential of any live worker AND the
+    /// request is on the worker allowlist. Called only after the transport has
+    /// confirmed the peer is loopback.
+    ///
+    /// Every live record is compared with a constant-time equality and the
+    /// results are OR-ed without short-circuiting, so neither an early match
+    /// nor an early miss is observable in timing. A removed record (unload,
+    /// respawn, shutdown) is no longer compared, which is the revocation path.
+    pub async fn validate_worker_token(&self, token: &str, method: &str, path: &str) -> bool {
+        if token.is_empty() || !crate::access_control::worker_token_allows(method, path) {
+            return false;
+        }
+        let workers = self.workers.read().await;
+        let mut matched = false;
+        for processes in workers.values() {
+            for process in processes {
+                matched |=
+                    crate::access_control::ct_eq(process.server_token.as_bytes(), token.as_bytes());
+            }
+        }
+        matched
+    }
+
     pub async fn shutdown(&self) {
         // Signal all worker monitors that we're in draining mode so they
         // suppress spurious "exited unexpectedly" errors during teardown.
@@ -421,6 +536,20 @@ impl WorkerManager {
         // until startup_timeout.
         self.shutdown_token.cancel();
         info!("Shutting down all workers");
+        // Stop every status coordinator up front. Their map is the only
+        // record of versions that own no workers — notably ensembles, which
+        // never enter `self.workers` and would otherwise keep ticking (and
+        // their registry entry Ready) past shutdown.
+        let coordinator_keys: Vec<String> = {
+            let mut coordinators = self.status_coordinators.write().await;
+            let keys = coordinators.keys().cloned().collect();
+            for handle in coordinators.values() {
+                handle.abort();
+            }
+            coordinators.clear();
+            keys
+        };
+
         let workers = self.workers.read().await;
         let keys: Vec<String> = workers.keys().cloned().collect();
         drop(workers);
@@ -428,6 +557,19 @@ impl WorkerManager {
         for key in keys {
             let (model_name, version) = parse_model_version_key(&key);
             if !model_name.is_empty() && !version.is_empty() {
+                let _ = self.unload_version(model_name, version).await;
+            }
+        }
+
+        // Worker-backed versions were unloaded above (and are no longer
+        // registered); anything a coordinator still points at is a version
+        // with no workers to unload, so run the same unload path for it.
+        for key in coordinator_keys {
+            let (model_name, version) = parse_model_version_key(&key);
+            if model_name.is_empty() || version.is_empty() {
+                continue;
+            }
+            if self.registry.get(model_name, Some(version)).is_some() {
                 let _ = self.unload_version(model_name, version).await;
             }
         }
@@ -634,5 +776,64 @@ mod tests {
         // This happens to work: "my_model" + "v1" → ["v1", "my_model"] ✓
         assert_eq!(parts2[0], "v1");
         assert_eq!(parts2[1], "my_model");
+    }
+
+    // ===== per-worker loopback token =====
+
+    #[test]
+    fn worker_tokens_are_non_empty_and_unique() {
+        let a = new_worker_token();
+        let b = new_worker_token();
+        assert_eq!(a.len(), 64, "two simple UUIDs must yield 256 bits of hex");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b, "a respawn must not reuse the previous token");
+    }
+
+    #[tokio::test]
+    async fn validate_worker_token_accepts_the_live_record_and_checks_the_allowlist() {
+        let wm = test_manager_with_repo(std::path::PathBuf::new());
+        wm.insert_worker_token_for_test("echo", "1", "live-token")
+            .await;
+
+        assert!(
+            wm.validate_worker_token("live-token", "GET", "/v2/models")
+                .await
+        );
+        assert!(
+            wm.validate_worker_token("live-token", "POST", "/v2/models/echo/infer")
+                .await
+        );
+        assert!(
+            !wm.validate_worker_token("live-token", "POST", "/v2/models/echo/reload")
+                .await,
+            "the token must not authorize admin mutations"
+        );
+        assert!(
+            !wm.validate_worker_token("wrong-token", "GET", "/v2/models")
+                .await
+        );
+        assert!(
+            !wm.validate_worker_token("", "GET", "/v2/models").await,
+            "an empty token never matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_worker_token_matches_any_live_worker_and_revokes_on_removal() {
+        let wm = test_manager_with_repo(std::path::PathBuf::new());
+        wm.insert_worker_token_for_test("a", "1", "token-a").await;
+        wm.insert_worker_token_for_test("b", "1", "token-b").await;
+
+        assert!(wm.validate_worker_token("token-a", "GET", "/metrics").await);
+        assert!(wm.validate_worker_token("token-b", "GET", "/metrics").await);
+
+        // Removing one record revokes only that token; the other worker keeps
+        // its capability.
+        wm.remove_worker_records_for_test("a", "1").await;
+        assert!(!wm.validate_worker_token("token-a", "GET", "/metrics").await);
+        assert!(wm.validate_worker_token("token-b", "GET", "/metrics").await);
+
+        wm.remove_worker_records_for_test("b", "1").await;
+        assert!(!wm.validate_worker_token("token-b", "GET", "/metrics").await);
     }
 }

@@ -14,7 +14,7 @@ use crate::grpc::auth::{
 use crate::grpc::canary::canary_pin;
 use crate::grpc::error::{
     app_error_to_grpc_status, err, http_status_to_grpc_code, model_error_status,
-    try_parse_model_error, with_retry_after,
+    sanitized_unary_worker_status, try_parse_model_error, with_retry_after,
 };
 use crate::grpc::interceptor;
 use crate::grpc::metadata::response_headers_for_grpc;
@@ -27,6 +27,61 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
+
+/// Terminal gRPC status for an error-shaped worker `SingleResponse`, graded
+/// logged via [`err`] exactly once.
+///
+/// Client-class 4xx and numeric model errors keep the worker-authored message.
+/// A non-numeric message from an unexpected or absent origin is a synthesized
+/// failure (transport error, worker-gone reason): its detail names internal
+/// endpoints or process state, so it is sanitized and logged server-side only.
+fn unary_worker_error_status(single: &pb::SingleResponse) -> Status {
+    let msg = single
+        .status
+        .as_ref()
+        .map(|s| s.message.clone())
+        .unwrap_or_default();
+    let origin = single.error_origin.as_deref();
+    let http_status = msg.parse::<u16>().ok();
+    let client_class = matches!(http_status, Some(status) if (400..500).contains(&status));
+    // Unexpected model exceptions and infrastructure failures must not cross
+    // the client boundary; the detail stays in the server log. Explicit 4xx
+    // stays verbatim regardless of origin (unary HTTP parity).
+    if !client_class && matches!(origin, Some("internal") | Some("worker")) {
+        return err(sanitized_unary_worker_status(&msg));
+    }
+    // If Status.message parses as u16, the worker signalled
+    // a model-level HTTPException with structured error in data.
+    if let Ok(http_status) = msg.parse::<u16>() {
+        let data: serde_json::Value =
+            serde_json::from_slice(&single.data).unwrap_or(serde_json::json!({}));
+        let parsed = try_parse_model_error(&data);
+        return match parsed {
+            Some(p) => err(model_error_status(
+                http_status_to_grpc_code(http_status),
+                &p,
+            )),
+            None => err(Status::new(
+                http_status_to_grpc_code(http_status),
+                format!("[model_error] {}", msg),
+            )),
+        };
+    }
+    // A non-numeric cancellation keeps the deadline shape
+    // rather than looking like an internal fault.
+    if origin == Some("cancel") {
+        return err(Status::deadline_exceeded(msg));
+    }
+    // An author-declared model failure keeps its message (HTTP parity). An
+    // absent or unexpected origin marks a core-synthesized failure (e.g. a
+    // ZMQ send error or worker-gone reason) — the same detail the HTTP face
+    // withholds, so sanitize it here too.
+    if origin == Some("model") {
+        err(Status::internal(msg))
+    } else {
+        err(sanitized_unary_worker_status(&msg))
+    }
+}
 
 impl GrpcService {
     pub(crate) async fn infer_impl(
@@ -410,31 +465,7 @@ impl GrpcService {
                 });
                 let code = WorkerResponseStatus::from_status(single.status.as_ref());
                 match code {
-                    WorkerResponseStatus::Error => {
-                        let msg = grpc_status
-                            .as_ref()
-                            .map(|s| s.message.clone())
-                            .unwrap_or_default();
-                        // If Status.message parses as u16, the worker signalled
-                        // a model-level HTTPException with structured error in data.
-                        if let Ok(http_status) = msg.parse::<u16>() {
-                            let data: serde_json::Value = serde_json::from_slice(&single.data)
-                                .unwrap_or(serde_json::json!({}));
-                            let parsed = try_parse_model_error(&data);
-                            return Err(match parsed {
-                                Some(p) => err(model_error_status(
-                                    http_status_to_grpc_code(http_status),
-                                    &p,
-                                )),
-                                None => err(Status::new(
-                                    http_status_to_grpc_code(http_status),
-                                    format!("[model_error] {}", msg),
-                                )),
-                            });
-                        }
-                        // Not a numeric status code — internal worker error.
-                        Err(err(Status::internal(msg)))
-                    }
+                    WorkerResponseStatus::Error => Err(unary_worker_error_status(&single)),
                     _ => {
                         // The worker's response metadata rides the
                         // InferResponse fields — the ONE channel, shared with
@@ -622,6 +653,34 @@ mod tests {
     /// structured single, the bare "Timeout" status was
     /// `WorkerResponseStatus::Unknown` and fell into the success branch
     /// below, returning OK.
+    /// An unexpected model exception (`origin = internal`) must not reach a
+    /// unary gRPC client as raw exception text; it is the same static
+    /// WorkerCrashed status streaming returns, with the detail only in the log.
+    #[tokio::test]
+    async fn infer_internal_worker_error_is_sanitized() {
+        use crate::grpc::request_metrics_tests::{infer_request, ready_service_with_worker};
+        use crate::grpc::test_workers::{metric_test_endpoint, spawn_error_worker};
+        use crate::grpc::LiteServer;
+
+        let model = "infer_internal_err";
+        let endpoint = metric_test_endpoint(model);
+        let _worker = spawn_error_worker(endpoint.clone(), "internal");
+        let service = ready_service_with_worker(model, endpoint).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let status = service
+            .infer(infer_request(model, "1"))
+            .await
+            .expect_err("an internal worker failure must surface as an error");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            !status.message().contains("secret detail"),
+            "internal detail must stay server-side, got {:?}",
+            status.message()
+        );
+        assert_eq!(status.message(), "service temporarily unavailable");
+    }
+
     #[tokio::test]
     async fn infer_worker_timeout_is_deadline_exceeded_not_ok() {
         let model = "infer_tout";
@@ -648,5 +707,63 @@ mod tests {
             tonic::Code::DeadlineExceeded,
             "budget exhausted while waiting on the worker → DeadlineExceeded, got {status:?}"
         );
+    }
+
+    fn error_single(
+        message: &str,
+        origin: Option<&str>,
+        data: &'static [u8],
+    ) -> pb::SingleResponse {
+        pb::SingleResponse {
+            error_origin: origin.map(str::to_string),
+            data: Bytes::from_static(data),
+            status: Some(pb::Status {
+                code: "Error".to_string(),
+                message: message.to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A synthesized failure (transport error) has no worker origin, so it
+    /// used to fall through to `Status::internal(msg)` and echo the ZMQ
+    /// endpoint. It must become the static public message with the detail
+    /// logged server-side instead.
+    #[test]
+    fn absent_origin_transport_error_is_sanitized() {
+        let single = error_single(
+            "ZMQ send: connection refused at tcp://127.0.0.1:5555",
+            None,
+            b"{}",
+        );
+        let status = unary_worker_error_status(&single);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "service temporarily unavailable");
+        assert!(!status.message().contains("ZMQ"));
+        assert!(!status.message().contains("127.0.0.1"));
+    }
+
+    /// Numeric 4xx model errors are client-class and keep their authored
+    /// message.
+    #[test]
+    fn numeric_4xx_model_error_is_preserved() {
+        let single = error_single(
+            "400",
+            None,
+            br#"{"error":{"type":"invalid_request_error","message":"bad input"}}"#,
+        );
+        let status = unary_worker_error_status(&single);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "[invalid_request_error] bad input");
+    }
+
+    /// A non-numeric cancellation keeps the deadline shape rather than being
+    /// sanitized into an internal fault.
+    #[test]
+    fn non_numeric_cancel_keeps_deadline_status() {
+        let single = error_single("client cancelled", Some("cancel"), b"{}");
+        let status = unary_worker_error_status(&single);
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(status.message(), "client cancelled");
     }
 }

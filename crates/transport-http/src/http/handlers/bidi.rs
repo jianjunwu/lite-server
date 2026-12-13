@@ -7,9 +7,7 @@
 
 use super::inference::{build_request_meta, resolve_version};
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
-use crate::application::stream_port::{
-    BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle, WorkerStreamSession,
-};
+use crate::application::stream_port::{BidiStreamOpen, StreamRecvElapsed, WorkerStreamHandle};
 use crate::http::context::{HttpContext, HttpProtocolHint};
 use crate::http::protocol_adapter::{h2_error_frame, render_h2_frame};
 use crate::http::state::AppState;
@@ -32,6 +30,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
+
+mod forward_source;
+
+use forward_source::BidiSource;
 
 /// Content-Type for the LPM bidi response stream.
 const BIDI_CONTENT_TYPE: &str = "application/x-lite-bidi";
@@ -64,36 +66,6 @@ async fn send_frame_bounded(
             crate::streaming::send_bounded(deadline, idle, tx.send(frame)).await,
             crate::streaming::SendOutcome::Sent(Ok(()))
         ),
-    }
-}
-
-/// One frame source for the bidi forward loop.
-///
-/// The direct worker path is the application's `WorkerStreamSession`; the
-/// ensemble path keeps the DAG executor's receiver. Both yield the same
-/// worker frames, so the rendering loop is unchanged.
-enum BidiSource {
-    Direct(Box<dyn WorkerStreamSession>),
-    Ensemble(mpsc::Receiver<pb::StreamResponse>),
-}
-
-impl BidiSource {
-    async fn recv(
-        &mut self,
-        deadline: Option<std::time::Instant>,
-        idle: Option<std::time::Duration>,
-    ) -> Result<Option<pb::StreamResponse>, StreamRecvElapsed> {
-        match self {
-            Self::Direct(session) => session.recv(deadline, idle).await,
-            Self::Ensemble(rx) => {
-                streaming::recv_chunk(rx, deadline, idle)
-                    .await
-                    .map_err(|elapsed| match elapsed {
-                        streaming::RecvElapsed::Deadline => StreamRecvElapsed::Deadline,
-                        streaming::RecvElapsed::Idle => StreamRecvElapsed::Idle,
-                    })
-            }
-        }
     }
 }
 
@@ -384,6 +356,11 @@ async fn h2_bidi_entry_impl(
     // Set by the direct-worker branch so the request span can carry the
     // selected worker once the stream is open.
     let mut opened_worker_id: Option<u32> = None;
+    // Reader→forwarder signal for a failed client-input send. `send_chunk`/
+    // `close` only fail when the worker send is rejected; the forwarder must
+    // then emit a terminal error frame instead of letting the truncated input
+    // read as a clean worker EOF.
+    let (input_err_tx, mut input_err_rx) = mpsc::channel::<AppError>(1);
     let (mut source, cancel, incoming_task, inflight_guard) = if is_ensemble {
         let max_body = state
             .config
@@ -607,6 +584,7 @@ async fn h2_bidi_entry_impl(
         // Open (full-duplex).
         let incoming_handle = Arc::clone(&handle);
         let stream_id_inc = stream_id.clone();
+        let input_err_tx = input_err_tx.clone();
         let incoming_task = tokio::spawn(async move {
             let mut buf = remainder_buf;
             let mut body_stream = body_stream;
@@ -616,10 +594,16 @@ async fn h2_bidi_entry_impl(
                     Ok(Some(chunk)) => {
                         match chunk.payload {
                             Some(pb::bidi_chunk::Payload::Data(data)) => {
-                                incoming_handle.send_chunk(data.data).await;
+                                if let Err(e) = incoming_handle.send_chunk(data.data).await {
+                                    let _ = input_err_tx.send(e).await;
+                                    return;
+                                }
                             }
                             Some(pb::bidi_chunk::Payload::Close(_)) => {
-                                incoming_handle.close().await;
+                                if let Err(e) = incoming_handle.close().await {
+                                    let _ = input_err_tx.send(e).await;
+                                    return;
+                                }
                                 close_sent = true;
                                 break; // graceful close
                             }
@@ -649,9 +633,12 @@ async fn h2_bidi_entry_impl(
             }
             // Body EOF (or transport error) without an explicit Close frame →
             // gracefully end worker input (same half-close semantics as gRPC
-            // bidi).
+            // bidi). A failed half-close leaves the worker waiting for input,
+            // so it must surface as a terminal session error.
             if !close_sent {
-                incoming_handle.close().await;
+                if let Err(e) = incoming_handle.close().await {
+                    let _ = input_err_tx.send(e).await;
+                }
             }
         });
         // The in-flight guard rides inside the session (dropped with it at
@@ -693,6 +680,10 @@ async fn h2_bidi_entry_impl(
         ensemble_step_deadline,
     );
     let stream_idle = crate::deadline::idle_budget(state.config.server.decoupled_idle_timeout_secs);
+    // Time-to-first-chunk budget (None = disabled). Armed at the stream open
+    // and dropped once the first frame arrives.
+    let stream_first_chunk_timeout =
+        crate::deadline::idle_budget(state.config.server.stream_first_chunk_timeout_secs);
 
     // Spawn forwarder: incoming → worker, worker → outgoing → response body.
     let (tx, rx) = mpsc::channel::<Bytes>(64);
@@ -809,10 +800,16 @@ async fn h2_bidi_entry_impl(
                         Some(codec) => codec,
                         None => &crate::protocol::native::NATIVE_CODEC,
                     };
+                    // Keep the primary sender alive for the forwarder's
+                    // lifetime: the channel only ever carries a failure, so a
+                    // dropped sender must not read as one.
+                    let _input_err_keepalive = input_err_tx;
                     // Outgoing loop: worker chunks → LPM frames → tx.
                     let open_time = std::time::Instant::now();
                     let mut first_chunk = true;
                     let mut last_chunk_time = open_time;
+                    let mut first_chunk_deadline =
+                        stream_first_chunk_timeout.map(|d| open_time + d);
                     // The send side carries the SAME bound the recv side
                     // uses — min(overall client deadline, chunk-idle) — so a
                     // stalled reader trips the request's own deadline instead of
@@ -829,10 +826,66 @@ async fn h2_bidi_entry_impl(
                     // Per-stream chunk count (a close-log field, reported by the
                     // single finalizer; not a metric).
                     let mut chunks: u64 = 0;
+                    // TPOT inputs: first-chunk latency and the exact output
+                    // count from the terminal Done frame.
+                    let mut ttft_secs: Option<f64> = None;
+                    let mut output_tokens: Option<u64> = None;
 
                     loop {
-                        let chunk = match source.recv(stream_deadline, stream_idle).await {
-                            Ok(Some(c)) => c,
+                        let chunk = tokio::select! {
+                            biased;
+                            // The response body was dropped (client
+                            // disconnected): the receiver side of `tx` is
+                            // gone, so stop waiting on a quiet worker and hit
+                            // the cancel teardown instead of parking until
+                            // the next frame send / idle deadline.
+                            _ = tx.closed() => {
+                                reason = prometheus::StreamCloseReason::Cancel;
+                                break;
+                            }
+                            // The client's input could not reach the worker
+                            // (command queue closed/full, or the actor dropped
+                            // the frame): emit the terminal error frame so the
+                            // truncation is visible, then stop.
+                            maybe_input_err = input_err_rx.recv() => {
+                                if let Some(e) = maybe_input_err {
+                                    tracing::warn!(
+                                        stream_id = %stream_id_out,
+                                        error = %e,
+                                        "bidi client input forward failed"
+                                    );
+                                }
+                                reason = prometheus::StreamCloseReason::Error;
+                                let frame = h2_error_frame(
+                                    &stream_id_out,
+                                    "failed to forward client input to worker",
+                                    "",
+                                );
+                                let _ = send_frame_bounded(
+                                    &tx,
+                                    frame,
+                                    None,
+                                    Some(streaming::TERMINAL_SEND_TIMEOUT),
+                                )
+                                .await;
+                                crate::callback::fire_inference_response(
+                                    &cb_runner, &req_ctx, open_time,
+                                );
+                                break;
+                            }
+                            received = source.recv(
+                                stream_deadline,
+                                stream_idle,
+                                first_chunk_deadline,
+                            ) => received,
+                        };
+                        let chunk = match chunk {
+                            Ok(Some(c)) => {
+                                // The first frame arrived; the first-chunk
+                                // bound no longer applies.
+                                first_chunk_deadline = None;
+                                c
+                            }
                             Ok(None) => {
                                 // The worker died mid-stream — terminal: an
                                 // LPM error frame + close (mirror the worker
@@ -873,6 +926,10 @@ async fn h2_bidi_entry_impl(
                                         reason = prometheus::StreamCloseReason::Idle;
                                         "stream closed: idle timeout"
                                     }
+                                    StreamRecvElapsed::FirstChunk => {
+                                        reason = prometheus::StreamCloseReason::FirstChunk;
+                                        "stream closed: first chunk timed out"
+                                    }
                                 };
                                 let frame = h2_error_frame(&stream_id_out, msg, "");
                                 // Bounded — a wedged reader must not block
@@ -896,11 +953,13 @@ async fn h2_bidi_entry_impl(
                                 chunks += 1;
                                 if stream_metrics {
                                     if first_chunk {
+                                        let ttft = open_time.elapsed().as_secs_f64();
+                                        ttft_secs = Some(ttft);
                                         prometheus::record_stream_ttft(
                                             &metrics_model,
                                             &metrics_version,
                                             "http2",
-                                            open_time.elapsed().as_secs_f64(),
+                                            ttft,
                                         );
                                         first_chunk = false;
                                     } else {
@@ -964,6 +1023,12 @@ async fn h2_bidi_entry_impl(
                                     &metrics_version,
                                     done.metrics.as_ref(),
                                 );
+                                output_tokens = done
+                                    .metrics
+                                    .as_ref()
+                                    .and_then(|m| m.output_tokens)
+                                    .filter(|n| *n > 0)
+                                    .map(|n| n as u64);
                                 let frame = match render_h2_frame(
                                     bidi_protocol,
                                     &stream_id_out,
@@ -1005,6 +1070,8 @@ async fn h2_bidi_entry_impl(
                         stream_metrics,
                         output_bytes,
                         chunks,
+                        ttft_secs,
+                        output_tokens,
                     );
                     // The streaming step's latency, measured at stream close.
                     if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -1046,6 +1113,8 @@ async fn h2_bidi_entry_impl(
                         stream_metrics,
                         0,
                         0,
+                        None,
+                        None,
                     );
                     panic_cancel.cancel(&panic_stream_id).await;
                     if let Some(h) = panic_violation_abort {
@@ -1160,20 +1229,24 @@ fn bidi_initial_data_is_json(headers: &HeaderMap) -> bool {
 }
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     include!("bidi_extra_tests.rs");
+    include!("bidi_disconnect_tests.rs");
     include!("bidi_security_tests.rs");
+    include!("bidi_ratchet_tests.rs");
 
     use super::*;
     use crate::callback::CallbackRunner;
     use crate::config::ModelConfig;
-    use crate::inference_queue::InferenceQueue;
     use crate::registry::types::{ModelType, WorkerInfo, WorkerStatus};
-    use crate::registry::ModelRegistry;
-    use crate::worker::WorkerManager;
     use axum::body::Body;
     use prost::Message;
     use std::sync::Arc;
+
+    use super::test_support::{make_state, make_state_with_config};
 
     fn ipc_endpoint(tag: &str) -> String {
         #[cfg(unix)]
@@ -1199,35 +1272,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("condition never met within ~1.5s: {}", label);
-    }
-
-    fn make_state(cb: Arc<CallbackRunner>) -> Arc<AppState> {
-        make_state_with_config(cb, crate::config::Config::default())
-    }
-
-    fn make_state_with_config(
-        cb: Arc<CallbackRunner>,
-        config: crate::config::Config,
-    ) -> Arc<AppState> {
-        let registry = Arc::new(ModelRegistry::new());
-        let queue = Arc::new(InferenceQueue::new());
-        let wm = Arc::new(WorkerManager::new(
-            registry.clone(),
-            std::path::PathBuf::new(),
-            queue.clone(),
-            "warn".to_string(),
-            cb.clone(),
-        ));
-        Arc::new(AppState::new(
-            registry,
-            wm,
-            queue,
-            config,
-            std::path::PathBuf::new(),
-            cb,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(crate::rate_limit::RateLimiter::default()),
-        ))
     }
 
     async fn ready_state(model: &str, endpoint: String) -> Arc<AppState> {
@@ -1540,7 +1584,7 @@ mod tests {
         // Build a minimal Router and send the request.
         let app = axum::Router::new()
             .route(
-                "/v2/models/:model_name/bidi",
+                "/v2/models/{model_name}/bidi",
                 axum::routing::post(h2_bidi_handler),
             )
             .with_state(state);
@@ -1840,56 +1884,6 @@ mod tests {
         h
     }
 
-    #[test]
-    fn bidi_is_json_missing_ct_is_true() {
-        assert!(bidi_initial_data_is_json(&HeaderMap::new()));
-    }
-
-    #[test]
-    fn bidi_is_json_framing_ct_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/x-lite-bidi"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_framing_ct_with_params_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/x-lite-bidi; charset=utf-8"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_application_json_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header("application/json")));
-    }
-
-    #[test]
-    fn bidi_is_json_suffix_json_is_true() {
-        assert!(bidi_initial_data_is_json(&ct_header(
-            "application/vnd.api+json"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_image_png_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header("image/png")));
-    }
-
-    #[test]
-    fn bidi_is_json_octet_stream_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header(
-            "application/octet-stream"
-        )));
-    }
-
-    #[test]
-    fn bidi_is_json_malformed_ct_is_false() {
-        assert!(!bidi_initial_data_is_json(&ct_header(
-            "not-a-valid/content-type!!!"
-        )));
-    }
-
     /// With server.timeout disabled (<=0), the first-LPM-frame wait falls back
     /// to the always-on decoupled idle budget — a client that connects but never
     /// sends BidiOpen is reclaimed instead of pinning the handler forever. (The
@@ -2100,90 +2094,5 @@ mod tests {
             "bidi worker inference",
         )
         .await;
-    }
-
-    // ===== Malformed-frame input close ======================================
-    // A malformed LPM frame after Open must still end the worker's input: the
-    // incoming task's `Err(_) => return` path would otherwise skip the body-EOF
-    // Close, so the worker's generator never learns the input ended and waits
-    // until its own timeout; the client gets no error frame either. The worker
-    // must observe StreamRequest::Close after the bad frame.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_f09_bad_frame_must_close_worker_input() {
-        let model = "bidi_f09";
-        let endpoint = ipc_endpoint(model);
-        let (_w, actions) = spawn_recording_worker(endpoint.clone());
-        let state = ready_state(model, endpoint).await;
-        state.registry.activate_version(model, "1").unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-        let (body_tx, resp) = start_bidi_session(model, state).await;
-        tokio::spawn(async move {
-            let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
-        });
-
-        assert_eq!(
-            actions
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .as_deref(),
-            Ok("open"),
-            "worker must see StreamOpen"
-        );
-
-        // A malformed LPM frame (non-zero flag byte → LpmError::BadFlag).
-        body_tx
-            .send(Ok(Bytes::from_static(&[0xff, 0x00, 0x00, 0x00, 0x00])))
-            .await
-            .expect("send bad frame");
-
-        assert_eq!(
-            actions
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .as_deref(),
-            Ok("close"),
-            "a decode error in the incoming task must still deliver the \
-             half-close (StreamRequest::Close) so the worker's generator \
-             sees the input end; the current `Err(_) => return` skips it and \
-             the worker waits until its own timeout"
-        );
-    }
-
-    /// A full response channel with a stalled reader must give up at the
-    /// request's OWN deadline — not wait out the (much longer) chunk-idle
-    /// budget. Without the overall deadline the helper would wait out the idle
-    /// budget, so a short `x-lite-timeout` request would keep the admission /
-    /// in-flight / ensemble guards for the whole idle-cap overshoot.
-    #[tokio::test]
-    async fn send_frame_bounded_honours_the_overall_deadline() {
-        // Capacity 1, pre-filled: the next send blocks until the bound fires.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        tx.send(Bytes::from_static(b"fill"))
-            .await
-            .expect("first frame fills the slot");
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-        // An idle budget far longer than the deadline: an idle-only bound
-        // would block here for the whole 30s.
-        let idle = Some(std::time::Duration::from_secs(30));
-
-        let start = std::time::Instant::now();
-        let delivered =
-            send_frame_bounded(&tx, Bytes::from_static(b"chunk"), Some(deadline), idle).await;
-        let elapsed = start.elapsed();
-
-        assert!(!delivered, "a stalled reader must not receive the frame");
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "the send must be bounded by the overall deadline (~150ms), not the \
-             30s idle budget; took {elapsed:?}"
-        );
-        assert!(
-            elapsed >= std::time::Duration::from_millis(100),
-            "the send must wait out the deadline rather than fail instantly; took {elapsed:?}"
-        );
-
-        // The filler is still queued — nothing was delivered.
-        let first = rx.recv().await.expect("filler frame");
-        assert_eq!(first.as_ref(), b"fill");
     }
 }

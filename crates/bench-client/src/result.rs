@@ -59,8 +59,14 @@ pub struct BenchResult {
     pub latency_co_corrected: CoCorrectedLatency,
     /// Human-readable warnings accumulated during the run.
     pub warnings: Vec<String>,
-    /// Unclassified error messages.
+    /// Unclassified error messages, bounded by the engine's retention cap;
+    /// `failed` remains the authoritative failure count.
     pub errors: Vec<String>,
+    /// Error messages not retained because `errors` reached the cap.
+    /// Defaults to zero so documents from engines that predate the field
+    /// still deserialize.
+    #[serde(default)]
+    pub errors_truncated: u64,
     /// Streaming metrics document, when the target streamed.
     pub stream: Option<serde_json::Value>,
     /// Bidi session metrics document, when the target was session-oriented.
@@ -95,6 +101,7 @@ impl BenchResult {
             latency_co_corrected: CoCorrectedLatency::default(),
             warnings: Vec::new(),
             errors: Vec::new(),
+            errors_truncated: 0,
             stream: None,
             bidi: None,
         }
@@ -230,6 +237,7 @@ mod tests {
         };
         result.warnings.push(String::from("low sample count"));
         result.errors.push(String::from("one connection reset"));
+        result.errors_truncated = 1;
         result
     }
 
@@ -239,6 +247,17 @@ mod tests {
         let encoded = serde_json::to_string(&result).unwrap();
         let decoded: BenchResult = serde_json::from_str(&encoded).unwrap();
         assert_eq!(result, decoded);
+    }
+
+    #[test]
+    fn tolerates_missing_errors_truncated() {
+        // Older documents and external engines omit the field; absence must
+        // read as zero rather than rejecting the document.
+        let mut value = serde_json::to_value(sample()).unwrap();
+        value.as_object_mut().unwrap().remove("errors_truncated");
+
+        let decoded: BenchResult = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.errors_truncated, 0);
     }
 
     #[test]
@@ -253,6 +272,8 @@ mod tests {
         assert_eq!(object["target_rate"], json!(500.0));
         assert_eq!(object["throughput"], json!(99.5));
         assert_eq!(object["duration"], json!(12.345));
+        assert_eq!(object["errors"], json!(["one connection reset"]));
+        assert_eq!(object["errors_truncated"], json!(1));
 
         let latency = object["latency_ms"].as_object().unwrap();
         for key in ["mean", "stddev", "p50", "p90", "p95", "p99", "min", "max"] {

@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod batch;
 mod budget;
 mod guards;
 use budget::check_worker_budget;
@@ -193,6 +194,10 @@ pub struct RespawnSignal {
     /// kill-only — a stop sent to a hung peer would be replayed to the
     /// replacement on the reused bound socket.
     pub graceful: bool,
+    /// A crash-restart signal re-sent after its computed backoff. The
+    /// listener schedules the delay only for a fresh (non-delayed) crash
+    /// signal; a delayed re-send respawns immediately.
+    pub delayed: bool,
 }
 
 mod priority;
@@ -308,7 +313,7 @@ impl InferenceQueue {
         workers: Vec<WorkerInfo>,
         zmq_clients: Vec<Arc<dyn WorkerTransport>>,
         outlier: Arc<OutlierState>,
-        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
     ) {
         let key = model_version_key(model_name, version);
 
@@ -323,7 +328,6 @@ impl InferenceQueue {
         let max_queue_size = config.max_queue_size.max(1);
         let (tx, rx) = priority_channel(max_queue_size);
 
-        let max_batch = config.max_batch_size;
         let batch_timeout = Duration::from_secs_f64(config.batch_timeout as f64);
         let adaptive = config.adaptive_batching;
         let min_timeout = Duration::from_secs_f64(config.min_batch_timeout as f64);
@@ -335,6 +339,8 @@ impl InferenceQueue {
         let health_interval = Duration::from_secs_f64(config.health_check_interval as f64);
         let health_probe_timeout = Duration::from_secs_f64(config.health_check_timeout as f64);
         let health_kill_threshold = config.health_check_kill_threshold;
+        let health_kill_slow_interval =
+            Duration::from_secs_f32(config.health_check_kill_slow_interval_secs);
         if health_kill_threshold > 0 && health_interval <= Duration::ZERO {
             warn!(
                 model = %model_name, version = %version,
@@ -398,7 +404,7 @@ impl InferenceQueue {
         let handle = tokio::spawn(batch_collector(
             rx,
             BatchTunables {
-                max_batch_size: max_batch,
+                max_batch_size: batch::effective_max_batch_size(config),
                 base_timeout: batch_timeout,
                 adaptive,
                 min_timeout,
@@ -420,6 +426,7 @@ impl InferenceQueue {
                 model_name.to_string(),
                 version.to_string(),
                 health_kill_threshold,
+                health_kill_slow_interval,
                 respawn_tx,
             ))))
         } else {
@@ -445,7 +452,7 @@ impl InferenceQueue {
             model = %model_name,
             version = %version,
             workers = worker_count,
-            max_batch = max_batch,
+            max_batch = batch::max_batch_size_for(model_name, version, config),
             "model registered"
         );
     }
@@ -706,12 +713,13 @@ use dispatch::{do_send_batch, send_batch_with_retry};
 mod recycle;
 
 mod batching;
+mod cancel;
 pub use batching::compute_adaptive_timeout;
 
 mod health;
 use health::health_checker;
 #[cfg(test)]
-use health::{escalate_to_kill, health_probe_request};
+use health::health_probe_request;
 
 #[cfg(test)]
 mod tests {
@@ -721,6 +729,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     mod extra;
+    mod kill_retry;
 
     // ===== Picker tests =====
 
@@ -1391,12 +1400,10 @@ mod tests {
             uid: "req-1".to_string(),
             payload: Some(pb::response::Payload::Single(pb::SingleResponse {
                 data: Bytes::from_static(b"ok"),
-                headers: Default::default(),
                 status: Some(pb::Status {
                     code: "Ok".to_string(),
                     message: String::new(),
                 }),
-
                 ..Default::default()
             })),
             metrics: None,
@@ -1415,6 +1422,7 @@ mod tests {
         // must reach the caller's SingleResponse intact.
         let headers = std::collections::HashMap::from([("x-item".to_string(), "bad".to_string())]);
         let item = pb::BatchItemResponse {
+            error_origin: None,
             uid: "u1".to_string(),
             data: Bytes::from_static(b"{\"error\":\"bad\"}"),
             status: Some(pb::Status {
@@ -1663,7 +1671,7 @@ mod tests {
         );
 
         std::thread::sleep(Duration::from_millis(300)); // > 200ms base → half-open
-        assert!(!outlier.is_ejected(0), "退避期满 → 半开（可试探）");
+        assert!(outlier.try_claim_dispatch(0), "trial claimable");
 
         // A failed half-open probe re-opens immediately (without waiting for
         // the threshold); series 1→2, so the backoff doubles.
@@ -1695,7 +1703,7 @@ mod tests {
             1
         );
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!outlier.is_ejected(0)); // half-open
+        assert!(outlier.try_claim_dispatch(0), "claim the half-open trial");
 
         outlier.record_success(0); // probe succeeds → close + reset the series
         assert!(!outlier.is_ejected(0));
@@ -1733,8 +1741,8 @@ mod tests {
             assert!(outlier.is_ejected(0), "round {round}: must be ejected");
             std::thread::sleep(Duration::from_millis(expected_ms + 30));
             assert!(
-                !outlier.is_ejected(0),
-                "round {round}: after {expected_ms}ms+margin must be half-open (cap=120ms)"
+                outlier.try_claim_dispatch(0),
+                "round {round}: trial claimable after {expected_ms}ms (cap=120ms)"
             );
         }
     }
@@ -1788,7 +1796,7 @@ mod tests {
             health_check_kill_threshold: 2,
             ..Default::default()
         };
-        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
         let ejection_cfg = EjectionConfig {
             error_threshold: 1,
             timeout: Duration::from_secs(60),
@@ -1837,7 +1845,7 @@ mod tests {
             health_check_kill_threshold: 1,
             ..Default::default()
         };
-        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
         let outlier = Arc::new(OutlierState::new(1));
         assert!(outlier.claim_recycle(0), "test setup: slot mid-recycle");
         let outlier_probe = outlier.clone();
@@ -1875,7 +1883,7 @@ mod tests {
             health_check_kill_threshold: 0,
             ..Default::default()
         };
-        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
         let outlier = Arc::new(OutlierState::new(1));
         let client = Arc::new(WorkerZmqClient::new(unreachable_endpoint("nokill")));
         queue.register_model(
@@ -1892,46 +1900,6 @@ mod tests {
         assert!(
             result.is_err(),
             "kill_threshold=0 must never signal respawn"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_rn7_kill_escalation_must_cap_at_three_consecutive_kills() {
-        // A slow-starting worker (startup longer than threshold x probe
-        // interval) is repeatedly killed and respawned with no cap on
-        // consecutive kill signals. The planned fix caps escalation at 3
-        // consecutive kills, then gives up with a warning. This test pins the
-        // cap: 10 failure rounds must produce at most 3 respawn signals.
-        let outlier = OutlierState::new(1);
-        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
-        const KILL_THRESHOLD: usize = 3;
-        let mut received = 0;
-        for _ in 0..10 {
-            for _ in 0..KILL_THRESHOLD {
-                outlier.record_error(0);
-            }
-            escalate_to_kill(
-                &outlier,
-                0,
-                KILL_THRESHOLD,
-                &Some(respawn_tx.clone()),
-                "m",
-                "1",
-            )
-            .await;
-            // Drain per round: channel capacity (8) is smaller than the 10
-            // rounds, so an undrained send would block forever.
-            while let Ok(sig) = respawn_rx.try_recv() {
-                assert_eq!(sig.model_name, "m");
-                assert_eq!(sig.version, "1");
-                assert_eq!(sig.worker_id, 0);
-                assert_eq!(sig.reason, "health_check");
-                received += 1;
-            }
-        }
-        assert!(
-            received <= 3,
-            "respawn signals must be capped at 3 consecutive kills, got {received}"
         );
     }
 
@@ -2149,7 +2117,7 @@ mod tests {
         tag: &str,
         num_workers: usize,
         thresholds: &[usize],
-        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
     ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
         assert_eq!(num_workers, thresholds.len());
         // Generous stream drain: only the batch path may time out here.
@@ -2158,7 +2126,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_trigger_recycle_at_slot_threshold() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("trig", 2, &[3, 3], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 2); // 2 < 3: below
@@ -2189,7 +2157,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_not_trigger_before_threshold() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("below", 2, &[5, 5], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 3);
@@ -2199,7 +2167,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_not_trigger_when_max_requests_zero() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("zero", 1, &[0], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 100);
@@ -2214,7 +2182,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_reset_slot_budget_on_trigger() {
-        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, _rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, _outlier, inflight) = budget_dispatch("reset", 1, &[5], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 7);
@@ -2227,7 +2195,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_emit_single_recycle_for_repeated_crossings_while_recycling() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, _outlier, inflight) = budget_dispatch("dedup", 1, &[2], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 2); // crossing → claim + signal
@@ -2251,7 +2219,7 @@ mod tests {
         // EAGAINs). The recycle ticket must keep N-1 slots routable instead
         // of letting the herd claim every slot — the all-recycling state
         // routed requests to a peer-less slot and surfaced model_not_ready.
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("herd", 12, &[2; 12], Some(tx));
 
         for w in 0..12 {
@@ -2307,7 +2275,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_keep_crossed_budget_when_claim_is_refused() {
-        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, _rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("keep", 1, &[2], Some(tx));
         eject(&outlier, 0); // slot ejected for another (health) reason
 
@@ -2325,7 +2293,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_log_once_when_waiting_for_recycle_ticket() {
-        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, _rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("waitlog", 2, &[2, 2], Some(tx));
 
         check_worker_budget(&dispatch, &inflight, 0, 2); // slot 0 takes the only ticket
@@ -2355,7 +2323,7 @@ mod tests {
 
     #[tokio::test]
     async fn should_not_log_ticket_wait_when_refused_for_other_reasons() {
-        let (tx, _rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, _rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch("nowait", 2, &[2, 2], Some(tx));
         // Slot 1 is ejected for a health reason while the ticket is FREE:
         // its refused claim is not ticket-waiting and must stay silent.
@@ -2470,7 +2438,7 @@ mod tests {
     fn budget_dispatch_stream_drain(
         tag: &str,
         thresholds: &[usize],
-        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
         stream_drain: Duration,
     ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
         budget_dispatch_grace(tag, thresholds, respawn_tx, stream_drain, Duration::ZERO)
@@ -2480,7 +2448,7 @@ mod tests {
     fn budget_dispatch_grace(
         tag: &str,
         thresholds: &[usize],
-        respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+        respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
         stream_drain: Duration,
         grace: Duration,
     ) -> (Arc<BatchDispatch>, Arc<OutlierState>, Vec<Arc<AtomicUsize>>) {
@@ -2537,7 +2505,7 @@ mod tests {
     /// respawn signal must not fire until the stream ends.
     #[tokio::test]
     async fn should_wait_for_inflight_streams_before_recycle_respawn() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) =
             budget_dispatch_stream_drain("streamwait", &[1, 1], Some(tx), Duration::from_secs(5));
         outlier.stream_inflight_inc(0);
@@ -2561,7 +2529,7 @@ mod tests {
     /// naming the recycle) and the respawn proceeds.
     #[tokio::test]
     async fn should_evict_inflight_streams_when_stream_drain_times_out() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) =
             budget_dispatch_stream_drain("streamto", &[1], Some(tx), Duration::from_millis(150));
         // A silent worker holds the stream open; the route registers on send.
@@ -2604,7 +2572,7 @@ mod tests {
     #[tokio::test]
     async fn should_let_stream_close_cleanly_within_recycle_grace() {
         use prost::Message;
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch_grace(
             "streamgrace",
             &[1],
@@ -2704,7 +2672,7 @@ mod tests {
     /// error frame as the no-grace path.
     #[tokio::test]
     async fn should_evict_stream_that_ignores_recycle_grace() {
-        let (tx, mut rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, mut rx) = mpsc::unbounded_channel::<RespawnSignal>();
         let (dispatch, outlier, inflight) = budget_dispatch_grace(
             "streamignore",
             &[1],
@@ -2820,7 +2788,7 @@ mod tests {
     ) -> (
         InferenceQueue,
         Arc<OutlierState>,
-        mpsc::Receiver<RespawnSignal>,
+        mpsc::UnboundedReceiver<RespawnSignal>,
     ) {
         let queue = InferenceQueue::new();
         let config = ModelConfig {
@@ -2835,7 +2803,7 @@ mod tests {
         let endpoint = drain_test_endpoint(name);
         spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
         let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
-        let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, rx) = mpsc::unbounded_channel::<RespawnSignal>();
         queue.register_model(
             "m",
             "1",
@@ -2857,7 +2825,7 @@ mod tests {
     ) -> (
         InferenceQueue,
         Arc<OutlierState>,
-        mpsc::Receiver<RespawnSignal>,
+        mpsc::UnboundedReceiver<RespawnSignal>,
     ) {
         let queue = InferenceQueue::new();
         let config = ModelConfig {
@@ -2873,7 +2841,7 @@ mod tests {
         let endpoint = drain_test_endpoint(name);
         spawn_tagged_worker(endpoint.clone(), b"w".to_vec());
         let clients: Vec<Arc<dyn WorkerTransport>> = vec![Arc::new(WorkerZmqClient::new(endpoint))];
-        let (tx, rx) = mpsc::channel::<RespawnSignal>(8);
+        let (tx, rx) = mpsc::unbounded_channel::<RespawnSignal>();
         queue.register_model(
             "m",
             "1",
@@ -4144,7 +4112,7 @@ mod tests {
             max_requests: 2,
             ..Default::default()
         };
-        let (respawn_tx, mut respawn_rx) = mpsc::channel(8);
+        let (respawn_tx, mut respawn_rx) = mpsc::unbounded_channel();
         let outlier = Arc::new(OutlierState::new(2));
         let mut clients: Vec<Arc<dyn WorkerTransport>> = Vec::new();
         for (i, tag) in [b"w0".as_slice(), b"w1".as_slice()].iter().enumerate() {

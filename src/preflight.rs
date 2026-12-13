@@ -27,6 +27,17 @@ pub fn startup_preflight(cfg: &Config) -> Vec<String> {
     warnings
 }
 
+/// Emit every startup preflight migration warning at warn level.
+///
+/// Shared by the binary (`serve`) and the Python-embedded `run_server` path so
+/// both report the same legacy config shapes; each entry point calls this
+/// exactly once per start.
+pub fn warn_startup_preflight(cfg: &Config) {
+    for warning in startup_preflight(cfg) {
+        tracing::warn!("config preflight: {warning}");
+    }
+}
+
 /// 1. Multi-origin CORS (global server.cors + per-version model policies.cors).
 fn check_cors_multi_origin(cfg: &Config, warnings: &mut Vec<String>) {
     let mut hits: Vec<String> = Vec::new();
@@ -378,5 +389,27 @@ mod tests {
         assert!(startup_preflight(&cfg)
             .iter()
             .all(|w| !w.starts_with("M4:")));
+    }
+
+    /// The shared `warn_startup_preflight` entry point must emit exactly one
+    /// WARN event per finding. Both the binary and the Python-embedded
+    /// `run_server` call it, so a legacy config shape is reported there too.
+    #[test]
+    fn warn_helper_emits_one_warn_event_per_finding() {
+        let repo = TestRepo::new("warn-helper");
+        let mut cfg = Config::default(); // 0.0.0.0 + no admin access_control → M4
+        cfg.model_repository.path = repo.to_string_lossy().into_owned();
+        let warnings = startup_preflight(&cfg);
+        assert!(
+            !warnings.is_empty(),
+            "the legacy shape must produce a warning"
+        );
+
+        let counts = testkit::test_tracing::event_counts(|| warn_startup_preflight(&cfg));
+        assert_eq!(
+            counts.warn as usize,
+            warnings.len(),
+            "one WARN event per preflight finding"
+        );
     }
 }

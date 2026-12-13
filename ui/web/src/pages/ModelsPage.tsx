@@ -24,6 +24,7 @@ import type { TimelineEntry } from '../api/types';
 import { StatusBadge } from '../components/StatusBadge';
 import { VersionCard } from '../components/VersionCard';
 import { PageHeader } from '../components/PageHeader';
+import { QueryError } from '../components/QueryError';
 import { Reveal } from '../components/PageHero';
 import { TrafficRiver } from '../components/TrafficRiver';
 import { UploadDrawer } from '../components/UploadDrawer';
@@ -161,8 +162,12 @@ function ModelCard({
   const ilink = useInstanceLink();
   const navigate = useNavigate();
   const neutrals = useNeutrals();
-  const merged = useMergedVersions(instanceId, model.name);
   const [expanded, setExpanded] = useState(false);
+  // Runtime versions are only meaningful for loaded models, or when the
+  // user opens the disclosure. Unloaded cards read the repository rows
+  // instead of polling a 404 every 10s.
+  const versionsActive = expanded || model.status !== 'unloaded';
+  const merged = useMergedVersions(instanceId, model.name, versionsActive);
 
   const loaded = merged.versions.filter((v) => v.loaded);
   const active = loaded.find((v) => v.active);
@@ -419,7 +424,11 @@ export function ModelsPage() {
           {t('models.noneLoaded', { count: rows.length })}
         </Typography.Text>
       )}
-      {!merged.isLoading && rows.length === 0 ? (
+      {!merged.isLoading && merged.isError && merged.data.length === 0 ? (
+        <Card>
+          <QueryError error={merged.error} onRetry={merged.refetch} />
+        </Card>
+      ) : !merged.isLoading && rows.length === 0 ? (
         <Card>
           <Empty description={t('models.emptyGuide')}>
             {can('operator') && (

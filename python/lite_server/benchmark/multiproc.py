@@ -22,7 +22,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from lite_server.benchmark.benchmark import MIN_SAMPLES_BASE, BenchmarkResult
+from lite_server.benchmark.benchmark import (
+    MAX_STORED_ERRORS,
+    MIN_SAMPLES_BASE,
+    BenchmarkResult,
+)
 
 # Collection poll tick for run_benchmark_children: bounds both the
 # hard-crash detection latency and the deadline overshoot.
@@ -118,7 +122,10 @@ class ChildPool:
     def run(self, specs: list[tuple[Any, dict]], timeout_secs: float | None) -> list[ChildOutcome]:
         """Dispatch one batch of tasks and collect results in spec order.
 
-        ``timeout_secs=None`` waits indefinitely (unbounded workloads)."""
+        ``timeout_secs=None`` waits for unbounded workloads, but polls worker
+        liveness on a short tick: a worker that dies without queueing (OOM,
+        SIGKILL, native crash) reports a crash instead of blocking the parent
+        forever. Any detected death poisons the pool."""
         if self._closed:
             raise RuntimeError("ChildPool is closed")
         ids = []
@@ -136,16 +143,62 @@ class ChildPool:
                     outcomes[task_id] = ChildOutcome(
                         None, "pool terminated by task timeout")
                     break
-                try:
-                    got_id, outcome = self.result_q.get(timeout=timeout_secs)
-                except queue.Empty:
-                    timed_out = True
-                    self._terminate()
-                    outcomes[task_id] = ChildOutcome(
-                        None, f"task timed out after {timeout_secs}s")
-                    break
+                if timeout_secs is None:
+                    # No deadline: poll instead of blocking forever. A worker
+                    # killed by OOM/SIGKILL/native crash never queues its
+                    # outcome, so liveness is the only way to notice it.
+                    try:
+                        got_id, outcome = self.result_q.get(timeout=_POLL_SECS)
+                    except queue.Empty:
+                        self._reap_dead_workers(ids, outcomes)
+                        continue
+                else:
+                    try:
+                        got_id, outcome = self.result_q.get(timeout=timeout_secs)
+                    except queue.Empty:
+                        timed_out = True
+                        self._terminate()
+                        outcomes[task_id] = ChildOutcome(
+                            None, f"task timed out after {timeout_secs}s")
+                        break
                 outcomes[got_id] = outcome
         return [outcomes[t] for t in ids]
+
+    def _reap_dead_workers(self, pending: list[int],
+                           outcomes: dict[int, ChildOutcome]) -> bool:
+        """Synthesize crash outcomes when a worker died without queuing.
+
+        A just-exited worker may still have flushed an outcome into the pipe,
+        so drain first; only the still-missing tasks become crashes. The pool
+        is unusable afterwards (a dead worker cannot serve later tasks), so
+        it is terminated. Returns True when outcomes were synthesized.
+        """
+        if all(p.is_alive() for p in self.procs):
+            return False
+        # Give the queue feeder one poll tick to deliver an outcome the worker
+        # flushed just before exiting, then drain whatever else is queued.
+        try:
+            got_id, outcome = self.result_q.get(timeout=_POLL_SECS)
+        except queue.Empty:
+            pass
+        else:
+            outcomes[got_id] = outcome
+            while True:
+                try:
+                    got_id, outcome = self.result_q.get_nowait()
+                except queue.Empty:
+                    break
+                outcomes[got_id] = outcome
+        missing = [t for t in pending if t not in outcomes]
+        dead = next(p for p in self.procs if not p.is_alive())
+        pid = getattr(dead, "pid", "?")
+        message = f"worker process {pid} exited without producing a result"
+        for task_id in missing:
+            outcomes[task_id] = ChildOutcome(None, message)
+        # A dead worker cannot serve later tasks, so the pool is poisoned even
+        # if this batch's outcomes all arrived.
+        self._terminate()
+        return bool(missing)
 
     def close(self) -> None:
         """Shut the pool down; idempotent, safe to call from atexit."""
@@ -162,6 +215,11 @@ class ChildPool:
                 if p.is_alive():
                     p.terminate()
                     p.join(5)
+                if p.is_alive():
+                    # A SIGTERM-unresponsive (native/stuck) child must not
+                    # survive as an orphan after the pool closes.
+                    p.kill()
+                    p.join(1)
             self.task_q.close()
             self.result_q.close()
 
@@ -173,6 +231,10 @@ class ChildPool:
                 p.terminate()
         for p in self.procs:
             p.join(5)
+        for p in self.procs:
+            if p.is_alive():
+                p.kill()
+                p.join(1)
 
 
 def run_benchmark_children(
@@ -277,7 +339,12 @@ def merge_child_results(
         merged.failed += r.failed
         merged.latencies.extend(r.latencies)
         merged.send_times_ns.extend(r.send_times_ns)
-        merged.errors.extend(r.errors)
+        # The merged result honors the same error cap as a single process;
+        # anything beyond it is counted in errors_truncated.
+        room = max(MAX_STORED_ERRORS - len(merged.errors), 0)
+        kept = r.errors[:room]
+        merged.errors.extend(kept)
+        merged.errors_truncated += r.errors_truncated + len(r.errors) - len(kept)
         merged.drained_in_grace += r.drained_in_grace
         merged.dropped_inflight += r.dropped_inflight
         for kind, count in r.error_kinds.items():

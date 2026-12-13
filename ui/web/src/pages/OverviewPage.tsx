@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Col, Empty, Row, Typography } from 'antd';
+import { Alert, Button, Col, Empty, Row, Typography } from 'antd';
 import { useQueries } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '../api/client';
@@ -9,6 +9,7 @@ import { statusKind } from '../components/StatusBadge';
 import { InstanceCard } from '../components/InstanceCard';
 import { EChart } from '../components/EChart';
 import { PageHero, Reveal } from '../components/PageHero';
+import { QueryError } from '../components/QueryError';
 import { StatNum } from '../components/StatNum';
 import { STATUS_COLORS, TYPE } from '../theme';
 import { SPACE } from '../tokens';
@@ -114,6 +115,12 @@ export function OverviewPage() {
     };
   }, [healthQueries, timelineQueries, alertsQueries]);
 
+  if (!loading && instancesQuery.isError) {
+    return (
+      <QueryError error={instancesQuery.error} onRetry={() => instancesQuery.refetch()} />
+    );
+  }
+
   if (!loading && instances.length === 0) {
     return (
       <Empty
@@ -132,6 +139,18 @@ export function OverviewPage() {
   // When every instance is down the version counts are unknown, not zero —
   // the hero must say so instead of claiming "All 0 versions ready".
   const allDown = !checking && instances.length > 0 && unreachable === instances.length;
+  // A failed metrics poll means "unknown", not zero: keep the hero numerals
+  // honest and explain the gap instead of folding errors into 0.
+  const timelineUnavailable = !loading && instances.length > 0 && timelineQueries.some((q) => q.isError);
+  const alertsUnavailable = !loading && instances.length > 0 && alertsQueries.some((q) => q.isError);
+  const retryMetrics = () => {
+    timelineQueries.forEach((q) => {
+      if (q.isError) void q.refetch();
+    });
+    alertsQueries.forEach((q) => {
+      if (q.isError) void q.refetch();
+    });
+  };
 
   // The hero statement IS the monitoring conclusion: quiet good
   // news when all is well, colored when something needs attention.
@@ -209,6 +228,20 @@ export function OverviewPage() {
         subline={subline}
       />
 
+      {(timelineUnavailable || alertsUnavailable) && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: SPACE[5] }}
+          message={t('overview.partialUnavailable')}
+          action={
+            <Button size="small" onClick={retryMetrics}>
+              {t('common.retry')}
+            </Button>
+          }
+        />
+      )}
+
       <Reveal order={1}>
         <div
           style={{
@@ -221,14 +254,17 @@ export function OverviewPage() {
           }}
         >
           {/* Live group: hero numerals stay the focus. */}
-          <StatNum label={t('overview.fleetQps')} value={formatNumber(fleetQps)}>
+          <StatNum label={t('overview.fleetQps')} value={timelineUnavailable ? '-' : formatNumber(fleetQps)}>
             <EChart option={sparkOption} height={48} />
           </StatNum>
-          <StatNum label={t('overview.fleetP99')} value={fleetP99 > 0 ? formatMs(fleetP99) : '-'} />
+          <StatNum
+            label={t('overview.fleetP99')}
+            value={timelineUnavailable ? '-' : fleetP99 > 0 ? formatMs(fleetP99) : '-'}
+          />
           <StatNum
             label={t('overview.fleetErrors')}
-            value={activeAlerts}
-            tone={activeAlerts > 0 ? 'error' : 'ink'}
+            value={alertsUnavailable ? '-' : activeAlerts}
+            tone={!alertsUnavailable && activeAlerts > 0 ? 'error' : 'ink'}
           />
           <div
             style={{ width: 1, alignSelf: 'stretch', background: neutrals.border, margin: `0 ${SPACE[2]}px` }}

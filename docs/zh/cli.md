@@ -294,6 +294,7 @@ lite-server benchmark --model <模型名> [选项]
 - **闭环**（`load_mode: closed-loop`、`latency_basis: service-time`）：延迟为纯服务时间，不含负载发生器侧排队（闭环固有）。
 - **开环**（`load_mode: open-loop`、`latency_basis: service-time`）：按固定间隔调度请求。在吞吐之外报告实际发出速率（`achieved_rate`）。发生器无法维持目标速率时（调度落后或信号量饱和）显式告警。
 - 预热样本丢弃；到期在途请求按 `--grace-period` 有界 drain（grace 内完成计入统计，其余记为 `dropped_inflight`）。
+- `errors` 最多保留前 100 条失败信息，持续失败不会让报告无界增长；`failed` 是权威总数，未保留的条数记于 `errors_truncated`。
 - 吞吐 = `成功数 / (末响应 − 首请求)`（实测窗口）；百分位统一 numpy `linear` 插值（报告 p50/p90/p95/p99/max）。
 - 样本不足（`< max(300, 10 × 并发数)`）与客户端 CPU 饱和（单核 >70%）会在 stdout 与 JSON 中显式告警。
 - **多进程客户端**（`--processes N`，默认 1）：Python（httpx）客户端持有 GIL，单事件循环只能吃一个核——超出其容量时，客户端 CPU 饱和会虚高记录的延迟（触发 `>70%` 告警）并封顶实测吞吐。`--processes N` 通过统一 `spawn` 把并发（及 `--requests`/`--rate`）拆到 N 个 OS 进程，客户端容量随核数线性扩展。原始样本在父进程精确合并：百分位与流式/bidi 指标基于样本并集重算，窗口取首末时间戳并集，样本量告警按合并后的总数重查（子进程自行抑制各自的告警）。CPU 饱和告警仍按进程各自判断。导出 JSON 记录 `config.processes`。

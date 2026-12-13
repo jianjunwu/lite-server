@@ -5,6 +5,7 @@ import type { UploadFile } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
+import { isCancelledError } from '../api/client';
 import { isVersionExistsConflict, ownershipDenial, uploadModelFilesResumable } from '../api/upload';
 import type { UploadHandle } from '../api/mutations';
 import { useTasks } from '../context/TaskContext';
@@ -17,6 +18,9 @@ interface UploadDrawerProps {
   existingModels: string[];
   /** Preselected model name (e.g. from a model detail page). */
   model?: string;
+  /** Target instance; defaults to the ?i= picker. The instance detail page
+   * passes its route :id so the upload never lands on another instance. */
+  instanceId?: string;
 }
 
 /**
@@ -24,12 +28,13 @@ interface UploadDrawerProps {
  * request — the server finalizes the version atomically per request, so
  * per-file splitting is not an option; progress is overall, not per-file.
  */
-export function UploadDrawer({ open, onClose, existingModels, model }: UploadDrawerProps) {
+export function UploadDrawer({ open, onClose, existingModels, model, instanceId }: UploadDrawerProps) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
-  const { instanceId } = useInstance();
+  const { instanceId: pickedInstanceId } = useInstance();
+  const targetInstanceId = instanceId ?? pickedInstanceId;
   const queryClient = useQueryClient();
-  const { addTask, updateTask } = useTasks();
+  const { addTask, updateTask, dismissTask } = useTasks();
   const [form] = Form.useForm<{ model: string; version: string; load: boolean }>();
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [uploading, setUploading] = useState<{ percent: number; handle: UploadHandle } | null>(null);
@@ -53,8 +58,8 @@ export function UploadDrawer({ open, onClose, existingModels, model }: UploadDra
     files: File[],
     force: boolean,
     taskId: string,
-  ): Promise<'ok' | 'conflict' | 'failed'> => {
-    const handle = uploadModelFilesResumable(instanceId!, values.model, values.version, files, {
+  ): Promise<'ok' | 'conflict' | 'failed' | 'cancelled'> => {
+    const handle = uploadModelFilesResumable(targetInstanceId!, values.model, values.version, files, {
       load: values.load,
       force,
       onProgress: (percent, loaded, total) => {
@@ -74,12 +79,18 @@ export function UploadDrawer({ open, onClose, existingModels, model }: UploadDra
         updateTask(taskId, { status: 'success', progress: 100 });
       }
       message.success(t('upload.success', { model: result.model, version: result.version }));
-      await queryClient.invalidateQueries({ queryKey: [instanceId] });
+      await queryClient.invalidateQueries({ queryKey: [targetInstanceId] });
       setFileList([]);
       form.resetFields();
       onClose();
       return 'ok';
     } catch (err) {
+      // A user cancel is a normal outcome: drop the task quietly instead of
+      // reporting a red failure for something the user asked for.
+      if (isCancelledError(err)) {
+        dismissTask(taskId);
+        return 'cancelled';
+      }
       // Version exists (guard): the caller decides — offer the overwrite
       // confirm rather than failing outright. Chunked uploads resume, so the
       // force retry does not resend bytes.
@@ -100,7 +111,7 @@ export function UploadDrawer({ open, onClose, existingModels, model }: UploadDra
   };
 
   const submit = async (values: Values) => {
-    if (!instanceId) return;
+    if (!targetInstanceId) return;
     const files = fileList.map((f) => f.originFileObj as File).filter(Boolean);
     if (files.length === 0) {
       message.error(t('upload.noFiles'));

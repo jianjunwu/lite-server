@@ -72,6 +72,7 @@ async fn unary_unknown_model_records_4xx() {
         None,
         None,
         None,
+        false,
     )
     .await;
     assert!(result.is_err());
@@ -96,7 +97,7 @@ async fn unary_unknown_model_enumeration_is_cardinality_capped() {
         prometheus::REGISTRY
             .gather()
             .iter()
-            .find(|f| f.get_name() == "liteserver_request_duration_seconds")
+            .find(|f| f.name() == "liteserver_request_duration_seconds")
             .map(|f| f.get_metric().len())
             .unwrap_or(0)
     };
@@ -115,6 +116,7 @@ async fn unary_unknown_model_enumeration_is_cardinality_capped() {
             None,
             None,
             None,
+            false,
         )
         .await;
     }
@@ -154,6 +156,7 @@ async fn unary_model_not_ready_records_5xx() {
         None,
         None,
         None,
+        false,
     )
     .await;
     assert!(result.is_err());
@@ -199,6 +202,7 @@ async fn unary_rejects_unadvertised_protocol_and_operation() {
         None,
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -228,6 +232,7 @@ async fn unary_rejects_unadvertised_protocol_and_operation() {
         None,
         None,
         None,
+        false,
     )
     .await
     .unwrap_err();
@@ -235,6 +240,63 @@ async fn unary_rejects_unadvertised_protocol_and_operation() {
 }
 
 include!("inference_timeout_tests.rs");
+include!("inference_unexpected_status_tests.rs");
+
+/// A worker-token request presents no client API key; the per-model
+/// `policies.auth` gate must not turn it into a 401. Anything past auth (for
+/// this workerless fixture, a not-ready/not-found style failure) is acceptable.
+#[tokio::test]
+async fn worker_token_auth_skips_the_per_model_api_key_gate() {
+    use axum::http::StatusCode;
+    let _ = prometheus::register_metrics();
+    let state = test_state();
+    state
+        .registry
+        .register(
+            "a1_worker_token",
+            "1",
+            Default::default(),
+            ModelType::LitAPI,
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+    state.registry.set_policies(
+        "a1_worker_token",
+        "1",
+        Some(crate::config::ModelPolicies {
+            auth: Some(crate::config::AuthPolicy {
+                header: "x-api-key".to_string(),
+                keys: vec!["sk-client".to_string()],
+            }),
+            ..Default::default()
+        }),
+    );
+    state.registry.mark_ready("a1_worker_token", "1").unwrap();
+
+    let result = do_infer(
+        state,
+        "a1_worker_token".to_string(),
+        Some("1".to_string()),
+        "/predict".to_string(),
+        HeaderMap::new(),
+        json_body(),
+        test_cx(),
+        crate::protocol::ApiProtocol::Legacy,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    if let Err(error) = result {
+        assert_ne!(
+            error.http_status(),
+            StatusCode::UNAUTHORIZED,
+            "the worker principal must bypass the per-model API-key gate: {error}"
+        );
+    }
+}
 
 /// Auth declared but no credential header → 401 must record requests_total.
 #[tokio::test]
@@ -276,6 +338,7 @@ async fn unary_auth_rejection_records_4xx() {
         None,
         None,
         None,
+        false,
     )
     .await;
     assert!(result.is_err());

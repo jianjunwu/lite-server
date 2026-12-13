@@ -18,17 +18,18 @@ vi.mock('../context/InstanceContext', () => ({
 }));
 
 const updateTask = vi.fn();
+const dismissTask = vi.fn();
 vi.mock('../context/TaskContext', () => ({
-  useTasks: () => ({ addTask: () => 'task-1', updateTask }),
+  useTasks: () => ({ addTask: () => 'task-1', updateTask, dismissTask }),
 }));
 
-function renderDrawer(onClose = vi.fn()) {
+function renderDrawer(onClose = vi.fn(), instanceId?: string) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
         <AntdApp>
-          <UploadDrawer open onClose={onClose} existingModels={[]} />
+          <UploadDrawer open onClose={onClose} existingModels={[]} instanceId={instanceId} />
         </AntdApp>
       </QueryClientProvider>
     </MemoryRouter>,
@@ -54,6 +55,7 @@ function handleOf(result: unknown) {
 beforeEach(() => {
   vi.mocked(uploadModelFilesResumable).mockReset();
   updateTask.mockClear();
+  dismissTask.mockClear();
 });
 
 afterEach(() => {
@@ -137,5 +139,37 @@ describe('UploadDrawer overwrite flow', () => {
     await screen.findByText(/op1/);
     expect(screen.queryAllByText('Overwrite existing version?')).toHaveLength(0);
     expect(uploadModelFilesResumable).toHaveBeenCalledTimes(1);
+  });
+
+  it('should_dismiss_the_task_without_an_error_when_the_user_cancels', async () => {
+    vi.mocked(uploadModelFilesResumable).mockImplementationOnce(() =>
+      handleOf(Promise.reject(new ApiError(0, null, null, 'upload cancelled'))),
+    );
+    renderDrawer();
+
+    await fillAndSubmit();
+    await waitFor(() => expect(dismissTask).toHaveBeenCalledWith('task-1'));
+    expect(updateTask).not.toHaveBeenCalledWith(
+      'task-1',
+      expect.objectContaining({ status: 'error' }),
+    );
+  });
+
+  it('should_upload_to_the_explicit_instance_rather_than_the_picked_one', async () => {
+    vi.mocked(uploadModelFilesResumable).mockImplementationOnce(() =>
+      handleOf({ success: true, model: 'm', version: '1', files: ['w.bin'], loaded: false }),
+    );
+    renderDrawer(vi.fn(), 'route-inst');
+
+    await fillAndSubmit();
+    await waitFor(() =>
+      expect(uploadModelFilesResumable).toHaveBeenCalledWith(
+        'route-inst',
+        'm',
+        '1',
+        expect.any(Array),
+        expect.anything(),
+      ),
+    );
   });
 });

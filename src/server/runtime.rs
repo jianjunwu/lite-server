@@ -27,6 +27,67 @@ use tokio::sync::mpsc;
 use tokio::time::{interval, Duration, Instant};
 use tracing::{error, info, warn};
 
+/// Test-only count of early-startup aborts (the pre-serving failures that must
+/// flush telemetry and reap worker actors before returning their error).
+#[cfg(test)]
+static EARLY_STARTUP_ABORTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Owner for the maintenance loops and the stop forwarder spawned before the
+/// serving select. Collecting them gives every early startup return one abort
+/// point: `run` may execute on a host runtime, so a dropped process would
+/// otherwise leave the rate-limit sweep, sequence sweep, staging reaper and
+/// stop forwarder running after the failed startup.
+struct MaintenanceTasks {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MaintenanceTasks {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn spawn(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    /// Abort every owned task. Idempotent: aborting a finished handle is a
+    /// no-op, so the normal teardown and Drop may both call it.
+    fn abort(&self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for MaintenanceTasks {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Upper bound on the `cache_registry` snapshot write at shutdown. The
+/// snapshot is a small local JSON file written tmp-then-rename, so five
+/// seconds is far beyond any healthy write while still small next to the
+/// graceful drain window; it exists so an unresponsive filesystem cannot hold
+/// shutdown open forever.
+const REGISTRY_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Complete a registry snapshot save within [`REGISTRY_SNAPSHOT_TIMEOUT`].
+/// `None` means the save exceeded the cap and was abandoned; the caller warns
+/// and continues with shutdown. Returning the inner `Result` keeps write
+/// failures distinguishable from timeouts.
+async fn save_registry_snapshot_bounded<F>(save: F) -> Option<Result<(), AppError>>
+where
+    F: Future<Output = Result<(), AppError>>,
+{
+    tokio::time::timeout(REGISTRY_SNAPSHOT_TIMEOUT, save)
+        .await
+        .ok()
+}
+
 pub struct LiteServer {
     config: Config,
     registry: Arc<ModelRegistry>,
@@ -95,6 +156,7 @@ impl LiteServer {
         .with_custom_metrics(config.features.custom_metrics)
         .with_model_defaults(config.model_defaults.clone())
         .with_stream_channel_size(config.server.stream_channel_size)
+        .with_readiness_policy(config.health.readiness_policy)
         .with_ensemble_plans(ensemble_plans);
         if let Some(capacity) = streaming_capacity {
             wm = wm.with_streaming_capacity(capacity);
@@ -128,6 +190,24 @@ impl LiteServer {
         self.log_control =
             control.map(|c| c as Arc<dyn transport_common::log_control::LogLevelControl>);
         self
+    }
+
+    /// Tear down a startup that failed after telemetry was initialized but
+    /// before the serving select loop: arm the force-quit watcher, flush
+    /// buffered traces/metrics, and reap worker actors so the Python CLI
+    /// runtime can drop cleanly. An early `?` return used to skip all of this.
+    async fn abort_failed_startup(
+        &self,
+        maintenance: &MaintenanceTasks,
+        error: AppError,
+    ) -> AppError {
+        #[cfg(test)]
+        EARLY_STARTUP_ABORTS.fetch_add(1, Ordering::SeqCst);
+        maintenance.abort();
+        arm_force_quit_watcher();
+        crate::telemetry::flush().await;
+        self.worker_manager.shutdown().await;
+        error
     }
 
     /// Loopback HTTP base URL handed to workers as --server-http so @route
@@ -179,6 +259,16 @@ impl LiteServer {
         &self,
         shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(), AppError> {
+        // Prometheus gauges are process-global and a prior in-process serve()
+        // left the draining gauge at 1; clear it so the fresh run reports
+        // healthy from the first scrape.
+        reset_startup_gauges();
+
+        // Owner for the maintenance loops and the stop forwarder. It is
+        // created before any early return so Drop always reaps what has been
+        // spawned; the explicit aborts below make the intent local.
+        let mut maintenance = MaintenanceTasks::new();
+
         // Register prometheus metrics
         if let Err(e) = prometheus::register_metrics() {
             error!("Failed to register metrics: {}", e);
@@ -186,17 +276,23 @@ impl LiteServer {
         // GIE/EPP semantic gauges, named via the
         // configurable metrics.metric_namespace; an invalid namespace fails
         // startup fast.
-        prometheus::register_gie_metrics(&self.config.metrics.metric_namespace)
-            .map_err(|e| AppError::Config(format!("invalid metrics.metric_namespace: {}", e)))?;
+        if let Err(e) = prometheus::register_gie_metrics(&self.config.metrics.metric_namespace) {
+            return Err(self
+                .abort_failed_startup(
+                    &maintenance,
+                    AppError::Config(format!("invalid metrics.metric_namespace: {}", e)),
+                )
+                .await);
+        }
 
         // Shared RateLimiter construction: same instance for HTTP/gRPC plus a
         // 60s cleanup.
         let rate_limiter = std::sync::Arc::new(crate::rate_limit::RateLimiter::new(
             self.config.rate_limit.max_buckets,
         ));
-        // Handles kept for the shutdown abort list below — these
-        // maintenance loops must not outlive the drain window.
-        let rate_limit_sweep_handle = {
+        // Owned by the maintenance guard — these loops must not outlive the
+        // drain window or an early startup return.
+        maintenance.spawn({
             let limiter = rate_limiter.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -208,11 +304,11 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Reap expired / over-cap sequence→worker affinity entries every
         // 60s so unauthenticated sequence hints cannot grow the map unbounded.
-        let sequence_sweep_handle = {
+        maintenance.spawn({
             let seq_reg = self.inference_queue.sequence_registry().clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -227,13 +323,13 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Hourly reaper for abandoned upload/unpack staging dirs — the
         // startup sweep (below) runs once, but sessions abandoned mid-run
         // would otherwise linger until the next restart. Same 24h gate and
         // session.json liveness double-gate as the startup sweep.
-        let staging_reaper_handle = {
+        maintenance.spawn({
             let repo = std::path::PathBuf::from(&self.config.model_repository.path);
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -253,7 +349,7 @@ impl LiteServer {
                     }
                 }
             })
-        };
+        });
 
         // Start respawn listener for health-check-kill / rolling-recycle
         // worker restarts
@@ -299,10 +395,10 @@ impl LiteServer {
         let (stop_watch_tx, mut startup_stop_rx) = tokio::sync::watch::channel(());
         let mut loop_stop_rx = stop_watch_tx.subscribe();
         if let Some(rx) = shutdown_rx {
-            tokio::spawn(async move {
+            maintenance.spawn(tokio::spawn(async move {
                 let _ = rx.await;
                 let _ = stop_watch_tx.send(());
-            });
+            }));
         }
 
         // Build rotating TLS stores before binding anything — invalid
@@ -313,19 +409,24 @@ impl LiteServer {
         let http_tls = match self.config.server.tls_settings() {
             // ka <= 0 disables keep-alive — on the TLS path that means
             // dropping the h2 ALPN offer (h2 has no Connection: close).
-            Some(s) => Some(Arc::new(crate::tls::TlsConfigStore::load_with_h1_only(
+            Some(s) => match crate::tls::TlsConfigStore::load_with_h1_only(
                 &s,
                 crate::tls::TlsProtocol::Http,
                 self.config.server.keepalive_timeout <= 0.0,
-            )?)),
+            ) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
+            },
             None => None,
         };
         let grpc_tls = if self.config.grpc.enabled {
             match self.config.grpc.tls_settings() {
-                Some(s) => Some(Arc::new(crate::tls::TlsConfigStore::load(
-                    &s,
-                    crate::tls::TlsProtocol::Grpc,
-                )?)),
+                Some(s) => {
+                    match crate::tls::TlsConfigStore::load(&s, crate::tls::TlsProtocol::Grpc) {
+                        Ok(store) => Some(Arc::new(store)),
+                        Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
+                    }
+                }
                 None => None,
             }
         } else {
@@ -373,11 +474,7 @@ impl LiteServer {
             match listeners::PreboundListeners::bind(&self.config, &grpc_host, &metrics_host).await
             {
                 Ok(bound) => bound,
-                Err(e) => {
-                    crate::telemetry::shutdown().await;
-                    self.worker_manager.shutdown().await;
-                    return Err(e);
-                }
+                Err(e) => return Err(self.abort_failed_startup(&maintenance, e).await),
             };
         let resolved_ports = bound.resolved_ports(&self.config);
 
@@ -385,9 +482,7 @@ impl LiteServer {
         // listener has bound, before any worker spawns. A write failure
         // takes the same cleanup path as a bind failure.
         if let Err(e) = super::bound_file::announce_if_requested(&bound) {
-            crate::telemetry::shutdown().await;
-            self.worker_manager.shutdown().await;
-            return Err(e);
+            return Err(self.abort_failed_startup(&maintenance, e).await);
         }
 
         // Workers spawned by the initial load (and every later spawn) must
@@ -396,43 +491,41 @@ impl LiteServer {
         self.worker_manager
             .set_server_http(bound.worker_loopback_base());
 
+        // A failed initial load is a startup error, not an early `?` return:
+        // fall through to the shared teardown below so telemetry is flushed and
+        // the ZMQ worker actors are reaped (an early return wedged the Python
+        // CLI runtime on live worker actors and left them orphaned).
+        let mut server_error: Option<AppError> = None;
         let seen_lma = tokio::select! {
             _ = &mut shutdown_sig => {
                 info!("shutdown signal received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
+                // The signal that entered this branch is the first event; a
+                // repeat during teardown must force the process out.
+                maintenance.abort();
+                arm_force_quit_watcher();
+                crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
                 return Ok(());
             }
             _ = startup_stop_rx.changed() => {
                 info!("stop_server received during startup; exiting before serving");
-                crate::telemetry::shutdown().await;
+                maintenance.abort();
+                arm_force_quit_watcher();
+                crate::telemetry::flush().await;
                 self.worker_manager.shutdown().await;
                 return Ok(());
             }
-            result = self.load_initial_models() => result?,
+            result = self.load_initial_models() => match StartupLoad::from_result(result) {
+                StartupLoad::Done(seen) => seen,
+                StartupLoad::Failed(error) => {
+                    server_error = Some(error);
+                    HashSet::new()
+                }
+            },
         };
-
-        // Fire ServerStart callbacks with the actual bound ports — a
-        // configured port 0 resolves only at bind time. Disabled listeners
-        // keep their configured values.
-        self.callback_runner
-            .on_server_start(&ServerContext {
-                http_port: resolved_ports.http,
-                grpc_port: resolved_ports.grpc,
-                metrics_port: resolved_ports.metrics,
-            })
-            .await;
-
-        // Check if any loaded model has hot_reload enabled
-        let has_hot_reload = Arc::new(AtomicBool::new(self.registry_has_hot_reload_models()));
-        if has_hot_reload.load(Ordering::Relaxed) {
-            info!("Hot reload: enabled models detected, starting file watcher");
-        } else {
-            // The watcher still runs (unconditionally, below) — without
-            // hot_reload models it gates events: lifecycle-only (dir-gone
-            // unloads, auto-mode reconcile).
-            info!("Hot reload: no models with hot_reload enabled — watcher active for lifecycle events only");
-        }
+        // A pre-serving failure skips the listener/task setup; the teardown
+        // below still runs for every startup failure.
+        let serving = server_error.is_none();
 
         // Single source of truth for the repo root spelling: the watcher,
         // the reconcile task and the scanner all key on this, and it must agree
@@ -447,168 +540,210 @@ impl LiteServer {
         // separately via WorkerManager::mark_draining.
         let draining = Arc::new(AtomicBool::new(false));
 
-        // Start HTTP server as spawned task with graceful shutdown channel.
-        // The listener was pre-bound above; the accept loop starts here.
+        // Graceful-shutdown channels are created even when startup already
+        // failed (no accept loop owns the receiver): the teardown below sends
+        // unconditionally and ignores the closed-receiver error.
         let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel();
-        let has_hot_reload_for_http = has_hot_reload.clone();
-        let draining_for_http = draining.clone();
-        let mut http_handle = tokio::spawn(http::start_http_server(
-            http::HttpServerOptions {
-                config: self.config.clone(),
-                listener: bound.http,
-                registry: self.registry.clone(),
-                worker_manager: self.worker_manager.clone(),
-                inference_queue: self.inference_queue.clone(),
-                shutdown_state: shutdown_state.clone(),
-                draining: draining_for_http,
-                callback_runner: self.callback_runner.clone(),
-                has_hot_reload: has_hot_reload_for_http,
-                rate_limiter: rate_limiter.clone(),
-                tls: http_tls.clone(),
-                cli_overrides: self.cli_overrides.clone(),
-                log_control: self.log_control.clone(),
-            },
-            http_shutdown_rx,
-        ));
-
-        // Start metrics server if enabled (listener pre-bound above).
-        let mut metrics_handle = bound
-            .metrics
-            .map(|metrics_listener| tokio::spawn(listeners::serve_metrics(metrics_listener)));
-
-        // Start gRPC server if enabled (the graceful-shutdown channel mirrors
-        // HTTP's; sent in parallel during drain). Listener pre-bound above.
         let (grpc_shutdown_tx, grpc_shutdown_rx) = tokio::sync::oneshot::channel();
-        let mut grpc_handle = bound.grpc.map(|grpc_listener| {
-            tokio::spawn(crate::grpc::start_grpc_server(
-                crate::grpc::GrpcServerOptions {
-                    listener: grpc_listener,
+
+        // Task handles stay optional so the pre-serving failure path can skip
+        // setup entirely while sharing the teardown code.
+        let mut http_handle: Option<tokio::task::JoinHandle<Result<(), AppError>>> = None;
+        let mut metrics_handle: Option<tokio::task::JoinHandle<Result<(), AppError>>> = None;
+        let mut grpc_handle: Option<tokio::task::JoinHandle<Result<(), AppError>>> = None;
+        let mut cert_reloader_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut timeline_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut watcher_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut poller_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut reload_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+        if serving {
+            // Fire ServerStart callbacks with the actual bound ports — a
+            // configured port 0 resolves only at bind time. Disabled listeners
+            // keep their configured values.
+            self.callback_runner
+                .on_server_start(&ServerContext {
+                    http_port: resolved_ports.http,
+                    grpc_port: resolved_ports.grpc,
+                    metrics_port: resolved_ports.metrics,
+                })
+                .await;
+
+            // Check if any loaded model has hot_reload enabled
+            let has_hot_reload = Arc::new(AtomicBool::new(self.registry_has_hot_reload_models()));
+            if has_hot_reload.load(Ordering::Relaxed) {
+                info!("Hot reload: enabled models detected, starting file watcher");
+            } else {
+                // The watcher still runs (unconditionally, below) — without
+                // hot_reload models it gates events: lifecycle-only (dir-gone
+                // unloads, auto-mode reconcile).
+                info!("Hot reload: no models with hot_reload enabled — watcher active for lifecycle events only");
+            }
+
+            // Start HTTP server as spawned task with graceful shutdown channel.
+            // The listener was pre-bound above; the accept loop starts here.
+            let has_hot_reload_for_http = has_hot_reload.clone();
+            let draining_for_http = draining.clone();
+            http_handle = Some(tokio::spawn(http::start_http_server(
+                http::HttpServerOptions {
+                    config: self.config.clone(),
+                    listener: bound.http,
                     registry: self.registry.clone(),
                     worker_manager: self.worker_manager.clone(),
-                    streaming_metrics: self.config.features.streaming_metrics,
-                    canary_override: self.config.features.canary_override,
-                    callback_runner: self.callback_runner.clone(),
+                    inference_queue: self.inference_queue.clone(),
                     shutdown_state: shutdown_state.clone(),
-                    server_timeout: Duration::from_secs_f64(self.config.server.timeout as f64),
-                    grpc_config: self.config.grpc.clone(),
+                    draining: draining_for_http,
+                    callback_runner: self.callback_runner.clone(),
+                    has_hot_reload: has_hot_reload_for_http,
                     rate_limiter: rate_limiter.clone(),
-                    tls: grpc_tls.clone(),
-                    config: self.config.clone(),
-                    has_hot_reload: has_hot_reload.clone(),
+                    tls: http_tls.clone(),
                     cli_overrides: self.cli_overrides.clone(),
+                    log_control: self.log_control.clone(),
                 },
-                grpc_shutdown_rx,
-            ))
-        });
+                http_shutdown_rx,
+            )));
 
-        // Certificate hot rotation: SIGHUP triggers
-        // immediately + 10s content polling as a fallback (covers k8s secret
-        // symlink swaps); start only when either side enables TLS.
-        let cert_reloader_handle = crate::tls::spawn_cert_reloader(
-            [http_tls.clone(), grpc_tls.clone()]
-                .into_iter()
-                .flatten()
-                .collect(),
-            std::time::Duration::from_secs(10),
-        );
+            // Start metrics server if enabled (listener pre-bound above).
+            metrics_handle = bound
+                .metrics
+                .map(|metrics_listener| tokio::spawn(listeners::serve_metrics(metrics_listener)));
 
-        // Start timeline sampler (uses list_loaded_keys to avoid cloning ModelVersion).
-        // No-op when features.timeline is off: the task returns immediately and the
-        // abort below is safe on a completed handle. The /metrics/timeline routes
-        // are also unmounted (routes.rs), so sampling would serve no one.
-        // Apply the configured windows to the singleton (it is
-        // created lazily, possibly before config load).
-        crate::metrics::aggregator::TIMELINE.configure(
-            self.config.metrics.timeline_max_points,
-            self.config.metrics.timeline_sample_interval_secs,
-            self.config.metrics.p99_window_max_samples,
-            self.config.metrics.p99_window_max_age_secs,
-        );
-        // Gate the accelerator record path on the feature toggle (route
-        // mounting is gated in routes.rs).
-        crate::metrics::accelerator::set_enabled(self.config.features.accelerator_metrics);
-        let timeline_enabled = self.config.features.timeline;
-        let timeline_sample_interval = self.config.metrics.timeline_sample_interval_secs.max(1);
-        let registry_for_timeline = self.registry.clone();
-        let timeline_handle = tokio::spawn(async move {
-            if !timeline_enabled {
-                return;
-            }
-            let mut tick = interval(Duration::from_secs(timeline_sample_interval));
-            loop {
-                tick.tick().await;
-                let models = registry_for_timeline.list_loaded_keys();
-                // One tick-level gather/refresh/CPU window shared by
-                // all loaded keys, instead of per-key repetition.
-                crate::metrics::aggregator::TIMELINE
-                    .sample_tick(&models)
-                    .await;
-            }
-        });
+            // Start gRPC server if enabled (the graceful-shutdown channel
+            // mirrors HTTP's; sent in parallel during drain). Listener
+            // pre-bound above.
+            grpc_handle = bound.grpc.map(|grpc_listener| {
+                tokio::spawn(crate::grpc::start_grpc_server(
+                    crate::grpc::GrpcServerOptions {
+                        listener: grpc_listener,
+                        registry: self.registry.clone(),
+                        worker_manager: self.worker_manager.clone(),
+                        streaming_metrics: self.config.features.streaming_metrics,
+                        canary_override: self.config.features.canary_override,
+                        callback_runner: self.callback_runner.clone(),
+                        shutdown_state: shutdown_state.clone(),
+                        server_timeout: Duration::from_secs_f64(self.config.server.timeout as f64),
+                        grpc_config: self.config.grpc.clone(),
+                        rate_limiter: rate_limiter.clone(),
+                        tls: grpc_tls.clone(),
+                        config: self.config.clone(),
+                        has_hot_reload: has_hot_reload.clone(),
+                        cli_overrides: self.cli_overrides.clone(),
+                    },
+                    grpc_shutdown_rx,
+                ))
+            });
 
-        // Start the hot reload watcher. In auto mode events are always
-        // forwarded — directory-level events feed the reconcile task even
-        // when no loaded model has hot_reload enabled.
-        let auto_mode = self.config.orchestration.control_mode == "auto";
-        let (watch_tx, mut watch_rx) = mpsc::channel::<Vec<(PathBuf, WatchEventKind)>>(32);
-        let has_hot_reload_for_watcher = has_hot_reload.clone();
-        let watcher_handle = tokio::spawn(start_file_watcher(
-            repo_path.clone(),
-            self.worker_manager.clone(),
-            watch_tx,
-            has_hot_reload_for_watcher,
-            auto_mode,
-            Duration::from_secs_f32(self.config.tunables.watcher_debounce_secs),
-            self.registry.clone(),
-        ));
+            // Certificate hot rotation: SIGHUP triggers
+            // immediately + 10s content polling as a fallback (covers k8s
+            // secret symlink swaps); start only when either side enables TLS.
+            cert_reloader_handle = crate::tls::spawn_cert_reloader(
+                [http_tls.clone(), grpc_tls.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                std::time::Duration::from_secs(10),
+            );
 
-        // Start the reconcile task for control_mode = "auto": directory
-        // events trigger a reconcile (near-real-time), the poll interval is
-        // the resync backstop (watch events can be lost on network FS).
-        let (reconcile_tx, poller_handle) = if auto_mode {
-            let (tx, rx) = mpsc::channel::<()>(8);
-            (
-                Some(tx),
-                Some(tokio::spawn(start_reconcile_task(
-                    repo_path.clone(),
-                    self.config.orchestration.clone(),
-                    self.worker_manager.clone(),
-                    self.registry.clone(),
-                    self.config.model_defaults.clone(),
-                    self.config.tunables.clone(),
-                    rx,
-                    seen_lma,
-                ))),
-            )
-        } else {
-            (None, None)
-        };
-
-        // Process reload events
-        let reload_worker = self.worker_manager.clone();
-        let reload_registry = self.registry.clone();
-        let server_tunables = self.config.tunables.clone();
-        let has_hot_reload_for_reload = has_hot_reload.clone();
-        let reload_handle = tokio::spawn(async move {
-            let mut last_reload: std::collections::HashMap<(String, String), Instant> =
-                std::collections::HashMap::new();
-            while let Some(events) = watch_rx.recv().await {
-                if let Err(e) = process_watch_events(
-                    events,
-                    repo_path.clone(),
-                    reload_worker.clone(),
-                    reload_registry.clone(),
-                    &mut last_reload,
-                    &server_tunables,
-                    &has_hot_reload_for_reload,
-                    &reconcile_tx,
-                )
-                .await
-                {
-                    warn!("Hot reload processing error: {}", e);
+            // Start timeline sampler (uses list_loaded_keys to avoid cloning
+            // ModelVersion). No-op when features.timeline is off: the task
+            // returns immediately and the abort below is safe on a completed
+            // handle. The /metrics/timeline routes are also unmounted
+            // (routes.rs), so sampling would serve no one. Apply the configured
+            // windows to the singleton (it is created lazily, possibly before
+            // config load).
+            crate::metrics::aggregator::TIMELINE.configure(
+                self.config.metrics.timeline_max_points,
+                self.config.metrics.timeline_sample_interval_secs,
+                self.config.metrics.p99_window_max_samples,
+                self.config.metrics.p99_window_max_age_secs,
+            );
+            // Gate the accelerator record path on the feature toggle (route
+            // mounting is gated in routes.rs).
+            crate::metrics::accelerator::set_enabled(self.config.features.accelerator_metrics);
+            let timeline_enabled = self.config.features.timeline;
+            let timeline_sample_interval = self.config.metrics.timeline_sample_interval_secs.max(1);
+            let registry_for_timeline = self.registry.clone();
+            timeline_handle = Some(tokio::spawn(async move {
+                if !timeline_enabled {
+                    return;
                 }
-            }
-        });
+                let mut tick = interval(Duration::from_secs(timeline_sample_interval));
+                loop {
+                    tick.tick().await;
+                    let models = registry_for_timeline.list_loaded_keys();
+                    // One tick-level gather/refresh/CPU window shared by
+                    // all loaded keys, instead of per-key repetition.
+                    crate::metrics::aggregator::TIMELINE
+                        .sample_tick(&models)
+                        .await;
+                }
+            }));
+
+            // Start the hot reload watcher. In auto mode events are always
+            // forwarded — directory-level events feed the reconcile task even
+            // when no loaded model has hot_reload enabled.
+            let auto_mode = self.config.orchestration.control_mode == "auto";
+            let (watch_tx, mut watch_rx) = mpsc::channel::<Vec<(PathBuf, WatchEventKind)>>(32);
+            let has_hot_reload_for_watcher = has_hot_reload.clone();
+            watcher_handle = Some(tokio::spawn(start_file_watcher(
+                repo_path.clone(),
+                self.worker_manager.clone(),
+                watch_tx,
+                has_hot_reload_for_watcher,
+                auto_mode,
+                Duration::from_secs_f32(self.config.tunables.watcher_debounce_secs),
+                self.registry.clone(),
+            )));
+
+            // Start the reconcile task for control_mode = "auto": directory
+            // events trigger a reconcile (near-real-time), the poll interval is
+            // the resync backstop (watch events can be lost on network FS).
+            let (reconcile_tx, poller) = if auto_mode {
+                let (tx, rx) = mpsc::channel::<()>(8);
+                (
+                    Some(tx),
+                    Some(tokio::spawn(start_reconcile_task(
+                        repo_path.clone(),
+                        self.config.orchestration.clone(),
+                        self.worker_manager.clone(),
+                        self.registry.clone(),
+                        self.config.model_defaults.clone(),
+                        self.config.tunables.clone(),
+                        rx,
+                        seen_lma,
+                    ))),
+                )
+            } else {
+                (None, None)
+            };
+            poller_handle = poller;
+
+            // Process reload events
+            let reload_worker = self.worker_manager.clone();
+            let reload_registry = self.registry.clone();
+            let server_tunables = self.config.tunables.clone();
+            let has_hot_reload_for_reload = has_hot_reload.clone();
+            reload_handle = Some(tokio::spawn(async move {
+                let mut last_reload: std::collections::HashMap<(String, String), Instant> =
+                    std::collections::HashMap::new();
+                while let Some(events) = watch_rx.recv().await {
+                    if let Err(e) = process_watch_events(
+                        events,
+                        repo_path.clone(),
+                        reload_worker.clone(),
+                        reload_registry.clone(),
+                        &mut last_reload,
+                        &server_tunables,
+                        &has_hot_reload_for_reload,
+                        &reconcile_tx,
+                    )
+                    .await
+                    {
+                        warn!("Hot reload processing error: {}", e);
+                    }
+                }
+            }));
+        }
 
         // Self-terminate if our parent dies — robust to the parent being
         // SIGKILLed (atexit/Drop can't catch SIGKILL). A surviving child polls
@@ -626,63 +761,96 @@ impl LiteServer {
 
         // Wait for any server to exit or shutdown signal.
         //
-        // A startup error (e.g. a port-bind conflict) must NOT `return Err`
-        // directly — that skips the graceful teardown below and leaves the ZMQ
-        // worker actors (spawn_blocking loops that exit only when their command
-        // channel closes) live. On the Python CLI path the tokio Runtime then
-        // drops normally and BlockingPool::shutdown dead-locks waiting for those
+        // A startup or serving error must NOT `return Err` directly — that
+        // skips the graceful teardown below and leaves the ZMQ worker actors
+        // (spawn_blocking loops that exit only when their command channel
+        // closes) live. On the Python CLI path the tokio Runtime then drops
+        // normally and BlockingPool::shutdown dead-locks waiting for those
         // actors, wedging the process with no error and orphaned workers. The
         // binary path dodges this only because main.rs exits via
-        // std::process::exit(1). Capture the error here and fall through to the
-        // same teardown a normal shutdown runs (it unloads workers, which clears
-        // the ZMQ client map in unload_version and lets the actors exit), then
+        // std::process::exit(1). Capture the error and fall through to the same
+        // teardown a normal shutdown runs (it unloads workers, which clears the
+        // ZMQ client map in unload_version and lets the actors exit), then
         // return Err at the end.
-        let mut startup_error: Option<AppError> = None;
-        let shutdown_reason = tokio::select! {
-            _ = loop_stop_rx.changed() => "stop_server".to_string(),
-            result = &mut http_handle => {
-                match result {
-                    Ok(Ok(())) => "http_server_finished".to_string(),
-                    Ok(Err(e)) => { startup_error = Some(e); "http_server_error".to_string() }
-                    Err(e) => {
-                        startup_error = Some(AppError::Internal(format!("HTTP task panicked: {}", e)));
-                        "http_server_panic".to_string()
+        //
+        // A pre-serving failure (initial model load) already set `server_error`
+        // above; no task was spawned, so skip the wait and run the teardown.
+        //
+        // A listener that exits or fails here did so WHILE SERVING: the other
+        // listener must still drain. Record which handles completed so the
+        // drain phase never re-polls a finished JoinHandle (that panics).
+        let mut http_exited = false;
+        let mut grpc_exited = false;
+        let mut metrics_exited = false;
+        let shutdown_reason = if server_error.is_some() {
+            "startup_error".to_string()
+        } else {
+            tokio::select! {
+                _ = loop_stop_rx.changed() => "stop_server".to_string(),
+                result = async {
+                    match http_handle.as_mut() {
+                        Some(h) => h.await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    http_exited = true;
+                    match result {
+                        Ok(Ok(())) => "http_server_finished".to_string(),
+                        Ok(Err(e)) => { server_error = Some(e); "http_server_error".to_string() }
+                        Err(e) => {
+                            server_error = Some(AppError::Internal(format!("HTTP task panicked: {}", e)));
+                            "http_server_panic".to_string()
+                        }
                     }
                 }
-            }
-            result = async {
-                match metrics_handle.as_mut() {
-                    Some(h) => h.await,
-                    None => futures::future::pending().await,
-                }
-            } => {
-                match result {
-                    Ok(Ok(())) => "metrics_server_finished".to_string(),
-                    Ok(Err(e)) => { startup_error = Some(e); "metrics_server_error".to_string() }
-                    Err(e) => {
-                        startup_error = Some(AppError::Internal(format!("Metrics task panicked: {}", e)));
-                        "metrics_server_panic".to_string()
+                result = async {
+                    match metrics_handle.as_mut() {
+                        Some(h) => h.await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    metrics_exited = true;
+                    match result {
+                        Ok(Ok(())) => "metrics_server_finished".to_string(),
+                        Ok(Err(e)) => { server_error = Some(e); "metrics_server_error".to_string() }
+                        Err(e) => {
+                            server_error = Some(AppError::Internal(format!("Metrics task panicked: {}", e)));
+                            "metrics_server_panic".to_string()
+                        }
                     }
                 }
-            }
-            result = async {
-                match grpc_handle.as_mut() {
-                    Some(h) => h.await,
-                    None => futures::future::pending().await,
-                }
-            } => {
-                match result {
-                    Ok(Ok(())) => "grpc_server_finished".to_string(),
-                    Ok(Err(e)) => { startup_error = Some(e); "grpc_server_error".to_string() }
-                    Err(e) => {
-                        startup_error = Some(AppError::Internal(format!("gRPC task panicked: {}", e)));
-                        "grpc_server_panic".to_string()
+                result = async {
+                    match grpc_handle.as_mut() {
+                        Some(h) => h.await,
+                        None => futures::future::pending().await,
+                    }
+                } => {
+                    grpc_exited = true;
+                    match result {
+                        Ok(Ok(())) => "grpc_server_finished".to_string(),
+                        Ok(Err(e)) => { server_error = Some(e); "grpc_server_error".to_string() }
+                        Err(e) => {
+                            server_error = Some(AppError::Internal(format!("gRPC task panicked: {}", e)));
+                            "grpc_server_panic".to_string()
+                        }
                     }
                 }
+                _ = &mut shutdown_sig => "shutdown_signal".to_string(),
+                _ = parent_died(parent_pid), if die_with_parent => "parent_died".to_string(),
             }
-            _ = &mut shutdown_sig => "shutdown_signal".to_string(),
-            _ = parent_died(parent_pid), if die_with_parent => "parent_died".to_string(),
         };
+
+        // Completed handles are never polled again: the drain phase awaits only
+        // the listeners still running. A finished handle is dropped here.
+        if http_exited {
+            http_handle = None;
+        }
+        if grpc_exited {
+            grpc_handle = None;
+        }
+        if metrics_exited {
+            metrics_handle = None;
+        }
 
         info!("{} received, starting graceful shutdown", shutdown_reason);
 
@@ -690,22 +858,23 @@ impl LiteServer {
         // signal future has already resolved (tokio's registry swallows
         // repeats into a resolved future — a wedged teardown would otherwise
         // leave SIGKILL / taskkill as the only way out, e.g. a hung
-        // on_model_unload before workers ever get the stop message).
-        tokio::spawn(async {
-            first_event(shutdown_events()).await;
-            warn!("second signal received during shutdown; forcing exit");
-            std::process::exit(130);
-        });
+        // on_model_unload before workers ever get the stop message). A
+        // startup-load failure reaches this common path too and arms the same
+        // watcher; its first signal during teardown is the repeat.
+        arm_force_quit_watcher();
 
         // Fire ServerEnd callbacks with the same resolved ports ServerStart
-        // reported.
-        self.callback_runner
-            .on_server_end(&ServerContext {
-                http_port: resolved_ports.http,
-                grpc_port: resolved_ports.grpc,
-                metrics_port: resolved_ports.metrics,
-            })
-            .await;
+        // reported. A pre-serving failure never fired ServerStart, so it must
+        // not fire ServerEnd either.
+        if serving {
+            self.callback_runner
+                .on_server_end(&ServerContext {
+                    http_port: resolved_ports.http,
+                    grpc_port: resolved_ports.grpc,
+                    metrics_port: resolved_ports.metrics,
+                })
+                .await;
+        }
 
         // Mark shutdown start for pending request tracking
         shutdown_state.mark_start();
@@ -718,13 +887,20 @@ impl LiteServer {
         prometheus::set_draining(true);
         self.worker_manager.mark_draining().await;
 
-        // Abort background tasks
-        watcher_handle.abort();
-        timeline_handle.abort();
-        reload_handle.abort();
-        rate_limit_sweep_handle.abort();
-        sequence_sweep_handle.abort();
-        staging_reaper_handle.abort();
+        // Abort background tasks (the serving tasks are absent on a pre-serving
+        // startup failure).
+        if let Some(h) = watcher_handle {
+            h.abort();
+        }
+        if let Some(h) = timeline_handle {
+            h.abort();
+        }
+        if let Some(h) = reload_handle {
+            h.abort();
+        }
+        // Also aborts the stop forwarder: past the select it has either
+        // already fired or will never be needed again.
+        maintenance.abort();
         if let Some(h) = cert_reloader_handle {
             h.abort();
         }
@@ -775,39 +951,45 @@ impl LiteServer {
 
         // Drain HTTP and gRPC in parallel, each bounded by graceful_timeout;
         // anything still running after the grace window is force-aborted below.
+        //
+        // A pre-serving failure never served, so nothing drains. A listener
+        // that failed or finished while serving must not be awaited again
+        // ("JoinHandle polled after completion"); the surviving listener still
+        // drains so in-flight work on it is not cut off.
+        let plan = drain_plan(serving, http_handle.is_none(), grpc_handle.is_none());
         let graceful_timeout = Duration::from_secs_f32(self.config.server.graceful_timeout);
-        let http_fut = async {
-            match tokio::time::timeout(graceful_timeout, &mut http_handle).await {
-                Ok(Ok(Ok(()))) => info!("HTTP server shut down gracefully"),
-                Ok(Ok(Err(e))) => error!("HTTP server error during shutdown: {}", e),
-                Ok(Err(e)) => error!("HTTP task panicked during shutdown: {}", e),
-                Err(_) => warn!(
-                    "HTTP server graceful shutdown timed out after {}s ({} requests still pending)",
-                    self.config.server.graceful_timeout,
-                    shutdown_state.pending()
-                ),
-            }
-        };
-        let grpc_fut = async {
-            if let Some(h) = grpc_handle.as_mut() {
-                match tokio::time::timeout(graceful_timeout, h).await {
-                    Ok(Ok(Ok(()))) => info!("gRPC server shut down gracefully"),
-                    Ok(Ok(Err(e))) => error!("gRPC server error during shutdown: {}", e),
-                    Ok(Err(e)) => error!("gRPC task panicked during shutdown: {}", e),
-                    Err(_) => warn!(
-                        "gRPC server graceful shutdown timed out after {}s",
-                        self.config.server.graceful_timeout
-                    ),
+        if plan.drain {
+            let http_fut = async {
+                if plan.await_http {
+                    if let Some(h) = http_handle.as_mut() {
+                        match tokio::time::timeout(graceful_timeout, h).await {
+                            Ok(Ok(Ok(()))) => info!("HTTP server shut down gracefully"),
+                            Ok(Ok(Err(e))) => error!("HTTP server error during shutdown: {}", e),
+                            Ok(Err(e)) => error!("HTTP task panicked during shutdown: {}", e),
+                            Err(_) => warn!(
+                                "HTTP server graceful shutdown timed out after {}s ({} requests still pending)",
+                                self.config.server.graceful_timeout,
+                                shutdown_state.pending()
+                            ),
+                        }
+                    }
                 }
-            }
-        };
-        // Only drain on a graceful shutdown. On a startup error the failing
-        // server handle already completed and re-polling its JoinHandle panics
-        // ("JoinHandle polled after completion"); there is also nothing in-flight
-        // to drain since the server never served. Dropping the drain futures on
-        // the error path also releases the handle borrows before the abort()
-        // calls below.
-        if startup_error.is_none() {
+            };
+            let grpc_fut = async {
+                if plan.await_grpc {
+                    if let Some(h) = grpc_handle.as_mut() {
+                        match tokio::time::timeout(graceful_timeout, h).await {
+                            Ok(Ok(Ok(()))) => info!("gRPC server shut down gracefully"),
+                            Ok(Ok(Err(e))) => error!("gRPC server error during shutdown: {}", e),
+                            Ok(Err(e)) => error!("gRPC task panicked during shutdown: {}", e),
+                            Err(_) => warn!(
+                                "gRPC server graceful shutdown timed out after {}s",
+                                self.config.server.graceful_timeout
+                            ),
+                        }
+                    }
+                }
+            };
             // At shutdown, streams bypass the queue, so the connection
             // drain above would otherwise hold them open until the backstop
             // and then hard-cut them. Give them the same negotiated close a
@@ -836,33 +1018,41 @@ impl LiteServer {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0),
             );
-        } else {
-            drop(http_fut);
-            drop(grpc_fut);
         }
 
         monitor_handle.abort();
 
         // Force-abort HTTP/gRPC if the grace window expired mid-drain.
-        http_handle.abort();
+        if let Some(h) = http_handle {
+            h.abort();
+        }
         if let Some(h) = grpc_handle {
             h.abort();
         }
 
-        // Flush OTel traces/metrics before reaping workers. The 0.30
-        // BatchSpanProcessor/PeriodicReader run on dedicated threads; force_flush +
-        // shutdown run on a blocking thread with a timeout cap so a slow collector
-        // cannot stall the graceful-shutdown window (force_flush with a timeout;
-        // avoids the Drop-timeout deadlock in opentelemetry-rust #2715).
-        crate::telemetry::shutdown().await;
+        // Flush OTel traces/metrics before reaping workers. The provider is
+        // NOT shut down: an in-process re-serve reuses the subscriber and its
+        // OTel layer, which stays bound to this provider. The flush runs on a
+        // blocking thread with a timeout cap so a slow collector cannot stall
+        // the graceful-shutdown window (avoids the Drop-timeout deadlock in
+        // opentelemetry-rust #2715).
+        crate::telemetry::flush().await;
 
         // cache_registry: snapshot strategy + active-version pins before
         // worker_manager.shutdown() unloads everything (registry.remove empties
-        // the version table). A failure here must never block shutdown.
-        if self.config.server.cache_registry {
+        // the version table). A failure here must never block shutdown. Skip it
+        // when serving never started (a partial load must not overwrite the
+        // snapshot).
+        if serving && self.config.server.cache_registry {
             let repo_path = crate::config::resolve_repo_path(&self.config.model_repository.path);
-            if let Err(e) = crate::registry::cache::save(&self.registry, &repo_path).await {
-                warn!("registry cache snapshot failed: {e}");
+            let save = crate::registry::cache::save(&self.registry, &repo_path);
+            match save_registry_snapshot_bounded(save).await {
+                Some(Err(e)) => warn!("registry cache snapshot failed: {e}"),
+                None => warn!(
+                    "registry cache snapshot timed out after {}s; continuing shutdown",
+                    REGISTRY_SNAPSHOT_TIMEOUT.as_secs()
+                ),
+                Some(Ok(())) => {}
             }
         }
 
@@ -879,7 +1069,7 @@ impl LiteServer {
         // Surface a captured startup error now that the teardown above has
         // released the worker/ZMQ resources (so the Runtime can drop cleanly on
         // the Python CLI path instead of dead-locking on live ZMQ actors).
-        if let Some(e) = startup_error {
+        if let Some(e) = server_error {
             return Err(e);
         }
         Ok(())
@@ -928,6 +1118,44 @@ impl LiteServer {
         .await;
 
         Ok(seen_lma)
+    }
+}
+
+/// Outcome of the initial model-load race. Extracted so the failure branch is
+/// unit-testable: a load error must become the captured `server_error` that
+/// drives the shared teardown, never an early return that skips it.
+enum StartupLoad<T> {
+    Done(T),
+    Failed(AppError),
+}
+
+impl<T> StartupLoad<T> {
+    fn from_result(result: Result<T, AppError>) -> Self {
+        match result {
+            Ok(value) => Self::Done(value),
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
+/// How the shared teardown treats the listeners after the main select.
+///
+/// A pre-serving failure never served, so it must not drain. A listener whose
+/// handle already completed (clean finish or a runtime error) must not be
+/// awaited a second time; the listener still running drains normally so its
+/// in-flight work is not cut off by the backstop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainPlan {
+    drain: bool,
+    await_http: bool,
+    await_grpc: bool,
+}
+
+fn drain_plan(serving: bool, http_done: bool, grpc_done: bool) -> DrainPlan {
+    DrainPlan {
+        drain: serving,
+        await_http: serving && !http_done,
+        await_grpc: serving && !grpc_done,
     }
 }
 
@@ -980,6 +1208,49 @@ async fn close_streams_for_shutdown(queue: Arc<InferenceQueue>, window: Duration
             prometheus::record_shutdown_streams_closed(model, version, closed as u64);
         }
     }
+}
+
+/// Reset process-global gauges for a fresh serve().
+///
+/// `DRAINING` is a process-global Prometheus gauge set at the start of every
+/// teardown. Without this, a serve/stop/serve cycle kept reporting
+/// `liteserver_draining 1` (and failing health) for the new run.
+fn reset_startup_gauges() {
+    prometheus::set_draining(false);
+}
+
+/// Decide whether a shutdown event force-quits the process.
+///
+/// The event that starts teardown is graceful; only a repeat event while
+/// teardown is already running forces an exit. `teardown_started` encodes the
+/// phase so one helper covers both — `false` models the first event (no
+/// force), `true` a repeat (force). Every production teardown site arms it with
+/// `true`: the trigger (signal, stop, or startup failure) has already started
+/// teardown, so the next event is the repeat.
+///
+/// Events are injected so tests can drive the decision through channels
+/// instead of signals and never call `process::exit`.
+async fn force_quit_decision(
+    events: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    teardown_started: bool,
+) -> bool {
+    first_event(events).await;
+    teardown_started
+}
+
+/// Arm the force-quit watcher for a teardown path.
+///
+/// Without it, teardown paths that never reach the main select! would leave
+/// SIGINT/SIGTERM unhandled until SIGKILL if the teardown wedged (e.g. a hung
+/// worker unload). The watcher subscribes to the signal set fresh because the
+/// signal futures consumed by the startup race are one-shot.
+fn arm_force_quit_watcher() {
+    tokio::spawn(async {
+        if force_quit_decision(shutdown_events(), true).await {
+            warn!("shutdown event received during teardown; forcing exit");
+            std::process::exit(130);
+        }
+    });
 }
 
 async fn shutdown_signal() {
@@ -1087,33 +1358,5 @@ async fn parent_died(parent_pid: i32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::first_event;
-    use std::time::Duration;
-
-    // The platform event sets (signal::unix / signal::windows) exist only on
-    // their own OS, so the Windows runtime path is not executed by these
-    // host tests; what is shared — and tested here — is the fan-in.
-
-    #[tokio::test]
-    async fn first_event_resolves_when_a_later_future_completes() {
-        let never = std::future::pending::<()>();
-        let done = std::future::ready(());
-        first_event(vec![Box::pin(never), Box::pin(done)]).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn first_event_resolves_on_the_earliest_completion() {
-        let slow = async { tokio::time::sleep(Duration::from_secs(60)).await };
-        let fast = async { tokio::time::sleep(Duration::from_millis(1)).await };
-        first_event(vec![Box::pin(slow), Box::pin(fast)]).await;
-    }
-
-    #[tokio::test]
-    async fn first_event_stays_pending_while_no_event_fires() {
-        let all_pending = first_event(vec![Box::pin(std::future::pending::<()>())]);
-        assert!(tokio::time::timeout(Duration::from_millis(20), all_pending)
-            .await
-            .is_err());
-    }
-}
+#[path = "runtime_tests.rs"]
+mod tests;

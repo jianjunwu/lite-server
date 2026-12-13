@@ -394,6 +394,82 @@ class TestPackUnpack:
         })()
         assert cli._cmd_unpack(unpack_args) == 1
 
+    def _pack_simple(self, tmp_path):
+        from lite_server.artifact import ModelPacker
+
+        model_dir = tmp_path / "src_model"
+        vdir = model_dir / "1"
+        vdir.mkdir(parents=True)
+        (vdir / "model.py").write_text("# model")
+        return ModelPacker(model_dir, version="1").pack(tmp_path / "artifacts")
+
+    def test_unpack_failure_leaves_no_partial_target(self, tmp_path, monkeypatch):
+        """A mid-extraction disk/IO error must not leave a half-written model
+        directory behind for the server to load as a complete version."""
+        artifact = self._pack_simple(tmp_path)
+
+        def _partial_unpack(self, target_dir, prepend_name=True):
+            out = Path(target_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "half-written.bin").write_bytes(b"partial")
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(
+            "lite_server.artifact.unpacker.ModelUnpacker.unpack", _partial_unpack)
+
+        target = tmp_path / "unpacked"
+        args = type("Args", (), {
+            "artifact": str(artifact),
+            "target_dir": str(target),
+            "flat": False,
+            "expect_version": None,
+        })()
+        assert cli._cmd_unpack(args) == 1
+        assert not target.exists(), "failed unpack must not create the target"
+        leaked = [p.name for p in tmp_path.iterdir() if ".unpack-" in p.name]
+        assert leaked == [], f"staging directories leaked: {leaked}"
+
+    def test_unpack_replaces_existing_model_dir(self, tmp_path):
+        """Re-unpacking the same model replaces its directory, so a file from
+        an earlier artifact cannot survive into the new version."""
+        artifact = self._pack_simple(tmp_path)
+        target = tmp_path / "unpacked"
+        stale = target / "src_model" / "stale.txt"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale")
+        unrelated = target / "other.txt"
+        unrelated.write_text("keep")
+
+        args = type("Args", (), {
+            "artifact": str(artifact),
+            "target_dir": str(target),
+            "flat": False,
+            "expect_version": None,
+        })()
+        assert cli._cmd_unpack(args) == 0
+        assert (target / "src_model" / "1" / "model.py").exists()
+        assert not stale.exists()
+        assert unrelated.read_text() == "keep"
+
+    def test_unpack_flat_merges_into_existing_target(self, tmp_path):
+        """--flat extracts into an existing target, preserving unrelated files
+        and replacing files the artifact declares."""
+        artifact = self._pack_simple(tmp_path)
+        target = tmp_path / "unpacked"
+        target.mkdir()
+        (target / "keep.txt").write_text("keep")
+
+        args = type("Args", (), {
+            "artifact": str(artifact),
+            "target_dir": str(target),
+            "flat": True,
+            "expect_version": None,
+        })()
+        assert cli._cmd_unpack(args) == 0
+        assert (target / "1" / "model.py").exists()
+        assert (target / "manifest.json").exists()
+        assert (target / "keep.txt").read_text() == "keep"
+
 
 # ===== init =====
 
@@ -848,6 +924,7 @@ class TestServeArgs:
             "threads": 4,
             "timeout": 60.0,
             "log_level": "debug",
+            "log_format": "json",
             "log_info_output": "/tmp/info.log",
             "log_error_output": "/tmp/error.log",
             "log_rotation": "daily",
@@ -890,6 +967,7 @@ class TestServeArgs:
         assert called_with["respawn_max_retries"] == 4
         assert called_with["hook_http_timeout"] == 7.0
         assert called_with["shutdown_stream_grace_ms"] == 0
+        assert called_with["log_format"] == "json"
         assert "transport" not in called_with
 
 

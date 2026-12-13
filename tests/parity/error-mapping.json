@@ -40,6 +40,15 @@
     {
       "id": "internal",
       "python_class": "InternalServerError",
+      "rust_constructor": "server_error",
+      "status": 500,
+      "error_type": "server_error",
+      "code": null,
+      "grpc_code": "internal"
+    },
+    {
+      "id": "unexpected_exception",
+      "python_class": null,
       "rust_constructor": "internal",
       "status": 500,
       "error_type": "server_error",
@@ -71,6 +80,15 @@
       "status": 504,
       "error_type": "server_error",
       "code": "deadline_exceeded",
+      "grpc_code": "internal"
+    },
+    {
+      "id": "cancelled",
+      "python_class": "RequestCancelled",
+      "rust_constructor": "cancelled",
+      "status": 504,
+      "error_type": "server_error",
+      "code": "cancelled",
       "grpc_code": "internal"
     },
     {

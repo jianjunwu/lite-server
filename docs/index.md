@@ -26,7 +26,7 @@ for the quick start; this index maps the full documentation set.
 | Doc | Covers |
 |---|---|
 | [Streaming](streaming.md) | Bidirectional streaming (WS `/stream`, h2 `/bidi`) and decoupled streaming (SSE `/decoupled`, WS `/decoupled-stream`) |
-| [Protocol Compatibility](protocol.md) | Raw bytes / tensor requests, Triton Binary extension, openai-compact, known deviations from KServe V2 / Triton |
+| [Protocol Compatibility](protocol.md) ([中文](zh/protocol.md)) | Raw bytes / tensor requests, Triton Binary extension, openai-compact, known deviations from KServe V2 / Triton |
 | [Protocol Authoring](protocol-authoring.md) ([中文](zh/protocol-authoring.md)) | Adding a client protocol: codec contract, detection, streaming, error ownership, tests |
 | [Worker Parity Matrix](worker-parity.md) ([中文](zh/worker-parity.md)) | Generated Rust/Python capability matrix and the closed exception table |
 | [Modality Transport](modality-transport.md) ([中文](zh/modality-transport.md)) | Per-payload transport & compression: codec-layer audio, gzip request/response, gRPC |
@@ -36,7 +36,7 @@ for the quick start; this index maps the full documentation set.
 | Doc | Covers |
 |---|---|
 | [Deployment](deployment.md) | Graceful shutdown, rolling updates, KEDA autoscaling |
-| [Observability](observability.md) | Prometheus metrics reference, OpenTelemetry |
+| [Observability](observability.md) ([中文](zh/observability.md)) | Prometheus metrics reference, OpenTelemetry |
 | [Migration](migration.md) ([中文](zh/migration.md)) | Breaking changes and upgrade paths |
 
 ## Evaluation

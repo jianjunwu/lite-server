@@ -5,6 +5,7 @@
 
 use super::worker_request_meta;
 use crate::application::ir::{ClientProtocol, ProtocolCodec};
+use crate::error::AppError;
 use crate::grpc::auth::{
     enforce_auth_grpc, enforce_grpc_rate_limit, gate_unknown_model_grpc, require_model_version_grpc,
 };
@@ -268,6 +269,12 @@ impl GrpcService {
             span_id = tracing::field::Empty,
             body_bytes = initial_data.len() as i64,
             body_kind = crate::grpc::payload::body_kind_label(&headers),
+            // OTel GenAI semconv (names live in engine::telemetry::genai_attrs).
+            "gen_ai.operation.name" = "stream",
+            "gen_ai.request.model" = %model_name,
+            "gen_ai.response.model" = %resolved_version,
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
         // Link the bidi inference span to the inbound trace (single
         // extract — reuses the interceptor's RequestContext.trace_cx).
@@ -602,6 +609,11 @@ impl GrpcService {
             ensemble_step_deadline,
         );
         let stream_idle = self.decoupled_idle_timeout;
+        // Time-to-first-chunk budget (None = disabled). Armed at the stream
+        // open and dropped once the first frame arrives.
+        let stream_first_chunk_timeout = crate::deadline::idle_budget(
+            self.app_state.config.server.stream_first_chunk_timeout_secs,
+        );
         // Panic handling — the forward task is a DETACHED spawn; without
         // catch_forward_panic a body panic becomes a clean client EOF, loses
         // the Panic terminal, skips the worker cancel, and strands the incoming
@@ -639,6 +651,12 @@ impl GrpcService {
             // lifetime (the wrapper acquired it before open; early open
             // failures dropped it back).
             let _admission_guard = admission;
+            // Reader→forwarder signal for a failed client-input send. The
+            // enqueue call returns Ok even when the actor later drops the
+            // frame, so the adapter must end the session itself when the send
+            // is rejected: a truncated input otherwise looks like a clean
+            // worker EOF.
+            let (input_err_tx, mut input_err_rx) = mpsc::channel::<AppError>(1);
             // Non-ensemble: forward incoming bidi chunks to the worker as
             // StreamRequest::Chunk (fire-and-forget — each chunk's response
             // comes back through the stream channel registered at open, so
@@ -648,6 +666,7 @@ impl GrpcService {
             // already ended input); log + ignore.
             let incoming_task = if let Some(worker_client) = &worker_client {
                 let worker_client = worker_client.clone();
+                let input_err_tx = input_err_tx.clone();
                 tokio::spawn(async move {
                 let mut close_sent = false;
                 while let Some(Ok(chunk)) = stream.message().await.transpose() {
@@ -657,11 +676,17 @@ impl GrpcService {
                                 stream_id_for_incoming.clone(),
                                 data.data,
                             );
-                            let _ = worker_client.send_raw(chunk_req).await;
+                            if let Err(e) = worker_client.send_raw(chunk_req).await {
+                                let _ = input_err_tx.send(e).await;
+                                return;
+                            }
                         }
                         Some(pb::bidi_chunk::Payload::Close(_)) => {
                             let close_req = streaming::build_stream_close(stream_id_for_incoming.clone());
-                            let _ = worker_client.send_raw(close_req).await;
+                            if let Err(e) = worker_client.send_raw(close_req).await {
+                                let _ = input_err_tx.send(e).await;
+                                return;
+                            }
                             close_sent = true;
                             break;
                         }
@@ -670,10 +695,13 @@ impl GrpcService {
                 }
                 // Client half-close (transport-level input end without an
                 // explicit BidiClose) → gracefully end worker input. Also covers
-                // the stream-error path (Some(Err(_))). Fire-and-forget — harmless
-                // when the worker already stopped.
+                // the stream-error path (Some(Err(_))). A failed half-close is
+                // NOT harmless: the worker would wait forever for input, so it
+                // must surface as a terminal session error.
                 if !close_sent {
-                    let _ = worker_client.send_raw(streaming::build_stream_close(stream_id_for_incoming)).await;
+                    if let Err(e) = worker_client.send_raw(streaming::build_stream_close(stream_id_for_incoming)).await {
+                        let _ = input_err_tx.send(e).await;
+                    }
                 }
                 })
             } else {
@@ -703,11 +731,16 @@ impl GrpcService {
             };
 
             *incoming_slot_body.lock().await = Some(incoming_task);
+            // Keep the primary sender alive for the forwarder's lifetime: the
+            // only value the channel ever carries is a failure, so a dropped
+            // sender must not be mistaken for one.
+            let _input_err_keepalive = input_err_tx;
 
             // Forward worker chunks -> gRPC
             let open_time = std::time::Instant::now();
             let mut first_chunk = true;
             let mut last_chunk_time = open_time;
+            let mut first_chunk_deadline = stream_first_chunk_timeout.map(|d| open_time + d);
             // Record the overall duration once at close; mid-stream worker
             // errors are recorded by their status family.
             let mut stream_family = "2xx";
@@ -719,18 +752,74 @@ impl GrpcService {
             let mut output_bytes: u64 = 0;
             // Per-stream chunk count (a close-time log field, reported once at close, not a metric).
             let mut chunks: u64 = 0;
+            // TPOT inputs: TTFT is known at the first chunk, the exact output
+            // token count only at the worker's Done frame.
+            let mut ttft_secs: Option<f64> = None;
+            let mut output_tokens: Option<u64> = None;
+            // Route-level RED status; terminal branches override it from "OK".
+            let mut route_code = "OK";
 
             loop {
-                let chunk = match streaming::recv_chunk(&mut chunk_rx, stream_deadline, stream_idle)
-                    .await
-                {
-                    Ok(Some(c)) => c,
+                let chunk = match tokio::select! {
+                    biased;
+                    // The response body was dropped (client disconnected or
+                    // the session was torn down). Notice it immediately
+                    // instead of on the next chunk send or the idle budget: a
+                    // silent worker would otherwise park this forwarder in
+                    // recv_chunk, pinning the admission slot, in-flight guard,
+                    // and worker stream until a bound fires — never when idle
+                    // reclaim is disabled. The tail below reaps the incoming
+                    // forwarder, so it cannot leak on this path.
+                    _ = tx.closed() => {
+                        reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
+                        route_code = "CANCELLED";
+                        break;
+                    }
+                    // The client's input could not reach the worker (command
+                    // queue closed/full, or the actor dropped the frame).
+                    // Terminate with a non-OK status instead of letting the
+                    // truncated input look like a clean worker EOF.
+                    maybe_input_err = input_err_rx.recv() => {
+                        if let Some(e) = maybe_input_err {
+                            tracing::warn!(
+                                stream_id = %stream_id,
+                                error = %e,
+                                "bidi client input forward failed"
+                            );
+                        }
+                        reason = crate::metrics::prometheus::StreamCloseReason::Error;
+                        stream_family = "5xx";
+                        route_code = "UNAVAILABLE";
+                        let _ = tokio::time::timeout(
+                            streaming::TERMINAL_SEND_TIMEOUT,
+                            tx.send(Err(Status::unavailable(
+                                "failed to forward client input to worker",
+                            ))),
+                        )
+                        .await;
+                        crate::callback::fire_inference_response(&cb_runner, &req_ctx, start);
+                        break;
+                    }
+                    received = streaming::recv_chunk(
+                        &mut chunk_rx,
+                        stream_deadline,
+                        stream_idle,
+                        first_chunk_deadline,
+                    ) => received,
+                } {
+                    Ok(Some(c)) => {
+                        // The first frame arrived; the first-chunk bound no
+                        // longer applies.
+                        first_chunk_deadline = None;
+                        c
+                    }
                     Ok(None) => {
                         // The worker died mid-stream — terminal: the tonic
                         // stream ends with an Err item (Unavailable), so a
                         // killed worker is distinguishable from a clean EOF.
                         reason = crate::metrics::prometheus::StreamCloseReason::WorkerEof;
                         stream_family = "5xx";
+                        route_code = "UNAVAILABLE";
                         let _ = tokio::time::timeout(
                             streaming::TERMINAL_SEND_TIMEOUT,
                             tx.send(Err(Status::unavailable("worker exited mid-stream"))),
@@ -746,6 +835,7 @@ impl GrpcService {
                             "bidi stream closed: deadline/idle elapsed"
                         );
                         stream_family = "5xx";
+                        route_code = "DEADLINE_EXCEEDED";
                         // A mid-stream reclaim — deadline OR idle
                         // — is terminal: an Err item ends the tonic stream
                         // (nothing may follow).
@@ -757,6 +847,10 @@ impl GrpcService {
                             streaming::RecvElapsed::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
                                 Status::deadline_exceeded("stream closed: idle timeout")
+                            }
+                            streaming::RecvElapsed::FirstChunk => {
+                                reason = crate::metrics::prometheus::StreamCloseReason::FirstChunk;
+                                Status::deadline_exceeded("stream closed: first chunk timed out")
                             }
                         };
                         // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
@@ -775,7 +869,9 @@ impl GrpcService {
                         chunks += 1;
                         if stream_metrics {
                             if first_chunk {
-                                crate::metrics::prometheus::record_stream_ttft(&metrics_model, &metrics_version, "grpc", open_time.elapsed().as_secs_f64());
+                                let ttft = open_time.elapsed().as_secs_f64();
+                                ttft_secs = Some(ttft);
+                                crate::metrics::prometheus::record_stream_ttft(&metrics_model, &metrics_version, "grpc", ttft);
                                 first_chunk = false;
                             } else {
                                 crate::metrics::prometheus::record_stream_tbt(&metrics_model, &metrics_version, "grpc", last_chunk_time.elapsed().as_secs_f64());
@@ -791,6 +887,14 @@ impl GrpcService {
                             None => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
                                 stream_family = "5xx";
+                                route_code = "INTERNAL";
+                                // A registered codec must frame chunks; a
+                                // missing frame is terminal, not a clean EOF.
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::internal("stream frame codec missing"))),
+                                )
+                                .await;
                                 break;
                             }
                         };
@@ -803,14 +907,34 @@ impl GrpcService {
                             }
                             streaming::SendOutcome::Sent(Err(_)) => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Cancel;
+                                route_code = "CANCELLED";
                                 break;
                             }
                             streaming::SendOutcome::Deadline => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Deadline;
+                                route_code = "DEADLINE_EXCEEDED";
+                                // A send-side reclaim truncates the stream
+                                // while the client is still attached; end
+                                // with an Err so it is not a clean EOF.
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::deadline_exceeded(
+                                        "stream closed: deadline exceeded",
+                                    ))),
+                                )
+                                .await;
                                 break;
                             }
                             streaming::SendOutcome::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
+                                route_code = "DEADLINE_EXCEEDED";
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::deadline_exceeded(
+                                        "stream closed: idle timeout",
+                                    ))),
+                                )
+                                .await;
                                 break;
                             }
                         }
@@ -819,6 +943,7 @@ impl GrpcService {
                         reason = crate::metrics::prometheus::StreamCloseReason::Error;
                         let grpc_err = stream_error_status(&e.message);
                         stream_family = grpc_code_to_status_family(grpc_err.code());
+                        route_code = crate::grpc::error::grpc_code_label(grpc_err.code());
                         // Terminal: tonic's encode layer stops polling at the
                         // first Err item, so nothing may follow it on this
                         // channel (stream_infer / decoupled parity).
@@ -846,9 +971,21 @@ impl GrpcService {
                             None => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
                                 stream_family = "5xx";
+                                route_code = "INTERNAL";
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::internal("stream frame codec missing"))),
+                                )
+                                .await;
                                 break;
                             }
                         };
+                        output_tokens = done
+                            .metrics
+                            .as_ref()
+                            .and_then(|m| m.output_tokens)
+                            .filter(|n| *n > 0)
+                            .map(|n| n as u64);
                         reason = crate::metrics::prometheus::StreamCloseReason::Done;
                         // Bounded terminal send — see TERMINAL_SEND_TIMEOUT.
                         let _ = tokio::time::timeout(
@@ -877,6 +1014,13 @@ impl GrpcService {
                 stream_metrics,
                 output_bytes,
                 chunks,
+                ttft_secs,
+                output_tokens,
+            );
+            crate::metrics::prometheus::record_grpc_route(
+                "BidiStream",
+                route_code,
+                start.elapsed().as_secs_f64(),
             );
             // Streaming-step latency, measured at stream close.
             if let Some((tail_step, tail_model, tail_version)) = ensemble_tail {
@@ -931,6 +1075,13 @@ impl GrpcService {
                     stream_metrics,
                     0,
                     0,
+                    None,
+                    None,
+                );
+                crate::metrics::prometheus::record_grpc_route(
+                    "BidiStream",
+                    "INTERNAL",
+                    panic_start.elapsed().as_secs_f64(),
                 );
                 if is_ensemble {
                     crate::ensemble::cancel_chain(

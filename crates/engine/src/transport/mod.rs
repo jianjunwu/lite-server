@@ -40,6 +40,12 @@ pub trait WorkerTransport: crate::sealed::Sealed + Send + Sync {
 
     /// Grace-cancel every in-flight stream, keeping routes for wrap-up output.
     fn graceful_cancel_all(&self, reason: &str, grace_ms: u32);
+
+    /// Best-effort cooperative cancel of one unary/batch item by uid. The
+    /// default is a no-op for transports without a cancel frame.
+    fn cancel(&self, uid: &str, reason: &'static str) {
+        let _ = (uid, reason);
+    }
 }
 
 /// Erase the concrete ZMQ client at the queue boundary.

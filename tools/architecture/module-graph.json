@@ -511,7 +511,19 @@
     ],
     [
       "engine::metrics",
+      "engine::access_control"
+    ],
+    [
+      "engine::metrics",
+      "engine::config"
+    ],
+    [
+      "engine::metrics",
       "engine::telemetry"
+    ],
+    [
+      "engine::metrics",
+      "engine::worker"
     ],
     [
       "engine::metrics",
@@ -590,6 +602,10 @@
       "engine::metrics"
     ],
     [
+      "engine::telemetry_provider_tests",
+      "engine::config"
+    ],
+    [
       "engine::transport",
       "engine::error"
     ],
@@ -616,6 +632,10 @@
     [
       "engine::validation",
       "ids"
+    ],
+    [
+      "engine::worker",
+      "engine::access_control"
     ],
     [
       "engine::worker",
@@ -755,6 +775,10 @@
     ],
     [
       "logging",
+      "engine"
+    ],
+    [
+      "logging",
       "telemetry"
     ],
     [
@@ -816,6 +840,10 @@
     [
       "server",
       "metrics"
+    ],
+    [
+      "server",
+      "net"
     ],
     [
       "server",
@@ -950,6 +978,10 @@
       "engine"
     ],
     [
+      "transport_common::uds",
+      "engine"
+    ],
+    [
       "transport_grpc",
       "codec_native"
     ],
@@ -1016,6 +1048,10 @@
     [
       "transport_grpc::grpc",
       "transport_grpc::metrics"
+    ],
+    [
+      "transport_grpc::grpc",
+      "transport_grpc::net"
     ],
     [
       "transport_grpc::grpc",

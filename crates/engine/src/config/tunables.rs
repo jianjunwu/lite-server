@@ -31,6 +31,14 @@ macro_rules! for_each_tunable {
         $m!($($arg,)* health_check_kill_threshold, usize);
         $m!($($arg,)* worker_kill_timeout, f32);
         $m!($($arg,)* respawn_max_retries, usize);
+        $m!($($arg,)* crash_restart_enabled, bool);
+        $m!($($arg,)* crash_restart_initial_delay_secs, f32);
+        $m!($($arg,)* crash_restart_max_delay_secs, f32);
+        $m!($($arg,)* crash_restart_max_fast_attempts, usize);
+        $m!($($arg,)* crash_restart_slow_delay_secs, f32);
+        $m!($($arg,)* crash_restart_reset_secs, f32);
+        $m!($($arg,)* crash_restart_rate_limit_per_minute, usize);
+        $m!($($arg,)* health_check_kill_slow_interval_secs, f32);
     };
 }
 
@@ -94,6 +102,18 @@ pub struct ModelTunables {
     pub worker_kill_timeout: Option<f32>,
     /// Retries after a failed worker respawn (see ModelConfig).
     pub respawn_max_retries: Option<usize>,
+    /// Respawn a worker that exits unexpectedly (see ModelConfig).
+    pub crash_restart_enabled: Option<bool>,
+    /// Crash-restart backoff and budget knobs (see ModelConfig).
+    pub crash_restart_initial_delay_secs: Option<f32>,
+    pub crash_restart_max_delay_secs: Option<f32>,
+    pub crash_restart_max_fast_attempts: Option<usize>,
+    pub crash_restart_slow_delay_secs: Option<f32>,
+    pub crash_restart_reset_secs: Option<f32>,
+    pub crash_restart_rate_limit_per_minute: Option<usize>,
+    /// Minimum seconds between health kills past the consecutive-kill cap
+    /// (see ModelConfig).
+    pub health_check_kill_slow_interval_secs: Option<f32>,
     pub hook_http_timeout: Option<f32>,
 }
 

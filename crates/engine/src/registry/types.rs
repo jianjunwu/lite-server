@@ -318,6 +318,17 @@ impl ServerStatus {
             .collect()
     }
 
+    /// Versions that terminated in `Failed` (load/warmup failure), as
+    /// (name, version). The startup probe uses this to distinguish "nothing
+    /// serves because a load failed" from "still loading".
+    pub fn failed(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter(|e| e.status == VersionStatus::Failed)
+            .map(|e| (e.name.to_string(), e.version.to_string()))
+            .collect()
+    }
+
     /// Names of models with at least one serving version (deduped).
     pub fn serving_model_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self

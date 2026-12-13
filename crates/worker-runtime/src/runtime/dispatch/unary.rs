@@ -34,10 +34,15 @@ impl<B: Backend> RuntimeState<B> {
             );
         }
 
+        // Register before any user code runs so a Cancel frame racing the
+        // pipeline finds the uid; the guard reclaims the entry on every exit.
+        let cancellation = self.register_inflight(&uid);
+        let _registration = InflightRegistration::new(self, &uid);
+
         if let Some(operation) = meta.operation.clone() {
             if matches!(operation.as_str(), "chat" | "completions" | "embeddings") {
                 return self
-                    .handle_openai_unary(uid, &operation, single.data, meta)
+                    .handle_openai_unary(uid, &operation, single.data, meta, cancellation)
                     .await;
             }
         }
@@ -45,6 +50,7 @@ impl<B: Backend> RuntimeState<B> {
         // The ctx exists before the body parse so a malformed body can still
         // drive on_error with the request's own context (Python parity).
         let mut ctx = self.request_context(ctx_meta);
+        ctx.cancellation = cancellation.clone();
         let payload = match inbound_payload(single.data, &meta.headers) {
             Ok(payload) => payload,
             Err(error) => {
@@ -64,7 +70,15 @@ impl<B: Backend> RuntimeState<B> {
 
         let backend = self.backend.read().await;
         let pipeline = Pipeline::new(&*backend, self.callbacks.as_slice(), &self.metrics);
-        match pipeline.run_unary(request, &mut ctx).await {
+        // A cancel drops the pipeline future; async backends must therefore be
+        // cancel-safe at their await points (a running synchronous call inside
+        // a backend cannot be interrupted).
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(BackendError::cancelled()),
+            result = pipeline.run_unary(request, &mut ctx) => result,
+        };
+        match result {
             Ok(response) => ok_response(uid, response, pb_metrics(&self.metrics)),
             Err(error) => error_response_with_ctx(uid, &error, &ctx),
         }
@@ -77,54 +91,74 @@ impl<B: Backend> RuntimeState<B> {
         operation: &str,
         data: Bytes,
         meta: RequestMeta,
+        cancellation: Cancellation,
     ) -> pb::Response {
         let Some(adapter) = self.openai.as_ref() else {
             return error_response(uid, &BackendError::not_implemented("the OpenAI surface"));
         };
-        let ctx = self.request_context(meta);
+        let mut ctx = self.request_context(meta);
+        ctx.cancellation = cancellation.clone();
         let invalid = |error: serde_json::Error| {
             BackendError::bad_request(format!("invalid {operation} request: {error}"))
         };
-        let response = match operation {
-            "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
-                Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
-                    serde_json::to_vec(&response).map_err(|error| {
-                        BackendError::internal(format!("serialize chat response: {error}"))
-                    })
-                }),
-                Err(error) => Err(invalid(error)),
-            },
-            "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
-                Ok(request) => adapter
-                    .completion(request, &ctx)
-                    .await
-                    .and_then(|response| {
-                        serde_json::to_vec(&response).map_err(|error| {
-                            BackendError::internal(format!(
-                                "serialize completion response: {error}"
-                            ))
-                        })
-                    }),
-                Err(error) => Err(invalid(error)),
-            },
-            "embeddings" => match serde_json::from_slice::<EmbeddingRequest>(&data) {
-                Ok(request) => adapter
-                    .embeddings(request, &ctx)
-                    .await
-                    .and_then(|response| {
-                        serde_json::to_vec(&response).map_err(|error| {
-                            BackendError::internal(format!("serialize embedding response: {error}"))
-                        })
-                    }),
-                Err(error) => Err(invalid(error)),
-            },
-            other => Err(BackendError::not_implemented(other)),
+        // The typed adapter call is one await; race it so a cancel arriving
+        // before or during it is honored without changing the response shape.
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(BackendError::cancelled()),
+            response = async {
+                match operation {
+                    "chat" => match serde_json::from_slice::<ChatRequest>(&data) {
+                        Ok(request) => adapter.chat(request, &ctx).await.and_then(|response| {
+                            encode_with_usage(
+                                &ctx,
+                                &response,
+                                response.usage.as_ref().map(|usage| usage.prompt_tokens),
+                                response.usage.as_ref().map(|usage| usage.completion_tokens),
+                                "chat",
+                            )
+                        }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    "completions" => match serde_json::from_slice::<CompletionRequest>(&data) {
+                        Ok(request) => adapter
+                            .completion(request, &ctx)
+                            .await
+                            .and_then(|response| {
+                                encode_with_usage(
+                                    &ctx,
+                                    &response,
+                                    response.usage.as_ref().map(|usage| usage.prompt_tokens),
+                                    response.usage.as_ref().map(|usage| usage.completion_tokens),
+                                    "completion",
+                                )
+                            }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    "embeddings" => match serde_json::from_slice::<EmbeddingRequest>(&data) {
+                        Ok(request) => adapter
+                            .embeddings(request, &ctx)
+                            .await
+                            .and_then(|response| {
+                                encode_with_usage(
+                                    &ctx,
+                                    &response,
+                                    response.usage.as_ref().map(|usage| usage.prompt_tokens),
+                                    None,
+                                    "embedding",
+                                )
+                            }),
+                        Err(error) => Err(invalid(error)),
+                    },
+                    other => Err(BackendError::not_implemented(other)),
+                }
+            } => response,
         };
         match response {
             Ok(bytes) => ok_response(
                 uid,
                 worker_sdk::wire::WorkerResponse::new(Bytes::from(bytes), 200),
-                None,
+                pb_metrics(&self.metrics),
             ),
             Err(error) => error_response(uid, &error),
         }
@@ -164,6 +198,16 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::deadline_exceeded("request deadline elapsed before dispatch"),
             ));
         }
+        // Unary `Cancel` frames address the request uid, so register it before
+        // any user code; the same token also backs the route stream's
+        // `StreamCancel` registration below. The guard reclaims it on every
+        // exit path.
+        let cancellation = self.register_inflight(&uid);
+        let _registration = InflightRegistration::new(self, &uid);
+        // The socket thread marks a route call in flight under its uid before
+        // this task runs. The guard reclaims that mark on every exit before
+        // the route registers its stream (the registration consumes it).
+        let _opening = OpeningRegistration::new(self, &uid);
         // Body decoding precedes every callback (Python parity): a malformed
         // JSON body is a 400 with no callback involvement.
         let payload = match route_payload(&route.data, &meta.headers) {
@@ -183,19 +227,22 @@ impl<B: Backend> RuntimeState<B> {
         // A route stream is keyed by the request uid (the core's stream id
         // for routes) and must be cancellable before the first frame: the
         // core can cancel on its first-frame timeout while the handler is
-        // still running. Register before any user code runs, and let an RAII
-        // guard reclaim the entry on every exit, including a panic.
-        let cancellation = Cancellation::default();
+        // still running. Reuse the in-flight token registered above, and let
+        // an RAII guard reclaim the stream entry on every exit, including a
+        // panic.
         ctx.cancellation = cancellation.clone();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                uid.clone(),
-                ActiveStream::Route {
-                    cancellation: cancellation.clone(),
-                },
-            );
+        // A StreamCancel can win the race against this registration (the
+        // receive loop handles it inline while this route call runs in its
+        // own task). Abandon quietly in that case: the core already dropped
+        // the stream, so no handler, callbacks, or reply run.
+        if !self.register_stream(
+            &uid,
+            ActiveStream::Route {
+                cancellation: cancellation.clone(),
+            },
+        ) {
+            return Outcome::Consumed;
+        }
         let _registration = RouteRegistration {
             state: self,
             uid: uid.clone(),
@@ -245,18 +292,33 @@ impl<B: Backend> RuntimeState<B> {
             body,
             meta: meta.clone(),
         };
+        let server = server_proxy(&self.config, &meta);
         let route_ctx = worker_sdk::route::RouteContext {
             meta,
             path_params: route_request.path_params.clone(),
             query: route_request.query.clone(),
             headers: route_request.headers.clone(),
-            server: server_proxy(&self.config),
+            server,
             metrics: self.metrics.clone(),
             cancellation: cancellation.clone(),
             state: ctx.state.clone(),
         };
 
-        match backend.handle_route(route_request, &route_ctx).await {
+        // A cancel may arrive before the handler is entered or while it runs;
+        // the biased select observes an already-flipped token first. Dropping
+        // the handler future requires cancel safety at its await points.
+        let handler_result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Outcome::Reply(error_response_with_ctx(
+                    uid,
+                    &BackendError::cancelled(),
+                    &ctx,
+                ));
+            }
+            result = backend.handle_route(route_request, &route_ctx) => result,
+        };
+        match handler_result {
             Ok(worker_sdk::route::RouteResponse::Unary(response)) => {
                 match pipeline.route_after_encode(response, &mut ctx).await {
                     Ok(response) => {
@@ -337,6 +399,28 @@ impl<B: Backend> RuntimeState<B> {
     }
 }
 
+/// Removes an in-flight open mark on drop for a route call that exits before
+/// registering its stream (deadline, malformed body, or a panic).
+struct OpeningRegistration<'a, B: Backend> {
+    state: &'a RuntimeState<B>,
+    uid: String,
+}
+
+impl<'a, B: Backend> OpeningRegistration<'a, B> {
+    fn new(state: &'a RuntimeState<B>, uid: &str) -> Self {
+        Self {
+            state,
+            uid: uid.to_string(),
+        }
+    }
+}
+
+impl<B: Backend> Drop for OpeningRegistration<'_, B> {
+    fn drop(&mut self) {
+        self.state.remove_opening(&self.uid);
+    }
+}
+
 /// Reclaims a custom route's cancellation registration on every exit path
 /// (unary reply, stream end, cancel, or a panic in user code).
 struct RouteRegistration<'a, B: Backend> {
@@ -354,15 +438,59 @@ impl<B: Backend> Drop for RouteRegistration<'_, B> {
 ///
 /// Without `--server-http` there is no core address to dial: hand the handler
 /// an explicitly unavailable proxy that fails fast with an actionable error,
-/// not an empty base that only fails once a request is attempted.
+/// not an empty base that only fails once a request is attempted. The proxy
+/// carries the current request's correlation context so cross-model loopback
+/// calls join the originating trace and request id.
 fn server_proxy(
     config: &worker_sdk::context::WorkerConfig,
+    meta: &worker_sdk::wire::RequestMeta,
 ) -> worker_sdk::server_proxy::ServerProxy {
     let proxy = match config.server_http_base.as_deref() {
         Some(base) => worker_sdk::server_proxy::ServerProxy::new(base),
         None => worker_sdk::server_proxy::ServerProxy::unavailable(),
     };
-    proxy.for_model(config.model.clone(), config.version.clone())
+    proxy
+        .for_model(config.model.clone(), config.version.clone())
+        .with_propagation(propagation_headers(meta))
+}
+
+/// Correlation headers forwarded onto a route handler's loopback calls. Both
+/// request-id names carry the resolved id (matching Python); the W3C context
+/// comes from the wire headers the core already injected for the active span.
+fn propagation_headers(meta: &worker_sdk::wire::RequestMeta) -> Vec<(String, String)> {
+    let mut headers = Vec::with_capacity(4);
+    if !meta.request_id.is_empty() {
+        let request_id = meta.request_id.clone();
+        headers.push(("x-request-id".to_string(), request_id.clone()));
+        headers.push(("x-client-request-id".to_string(), request_id));
+    }
+    for name in ["traceparent", "tracestate"] {
+        if let Some(value) = meta.headers.get(name) {
+            headers.push((name.to_string(), value.to_string()));
+        }
+    }
+    headers
+}
+
+/// Serialize a typed OpenAI response and mirror its exact token usage into
+/// the shared metrics channel, so the core can record model-reported counts
+/// instead of estimates. Reporting after a successful encode keeps a failed
+/// response from leaving usage buffered for the next request. Python's chat
+/// adapters report usage at the same assembly point.
+fn encode_with_usage<T: serde::Serialize>(
+    ctx: &RequestContext,
+    response: &T,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    label: &str,
+) -> Result<Vec<u8>, BackendError> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|error| BackendError::internal(format!("serialize {label} response: {error}")))?;
+    ctx.metrics.report_token_usage(
+        prompt_tokens.map(u64::from),
+        completion_tokens.map(u64::from),
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -421,8 +549,11 @@ mod tests {
             metrics: MetricsHandle::default(),
             config: worker_sdk::context::WorkerConfig::default(),
             streams: std::sync::Mutex::new(HashMap::new()),
+            inflight: std::sync::Mutex::new(HashMap::new()),
+            cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(HashMap::new()),
-            opening: std::sync::Mutex::new(std::collections::HashSet::new()),
+            opening: std::sync::Mutex::new(std::collections::HashMap::new()),
+            grace_tasks: Default::default(),
             cb: tokio::sync::Mutex::new(None),
             openai: None,
         }

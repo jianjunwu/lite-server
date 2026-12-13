@@ -1,4 +1,5 @@
 pub mod api_error;
+mod conn_count;
 pub mod context;
 pub mod cors;
 pub(crate) mod decompress;
@@ -144,10 +145,14 @@ pub(crate) async fn route_fallback(
         Err(e) => return fallback_err(e),
     };
 
-    let body = match axum::body::to_bytes(body, ROUTE_BODY_LIMIT).await {
+    // Custom-route bodies share the configured request-body cap (None = no
+    // limit). This is the same knob the matched-route extractors honor, so
+    // lowering it must bound custom routes too.
+    let body_limit = state.config.server.max_request_body_bytes;
+    let body = match axum::body::to_bytes(body, body_limit.unwrap_or(usize::MAX)).await {
         Ok(b) => b,
         // An over-limit body is 413, not a generic 500.
-        Err(e) => return fallback_err(map_route_body_error(e)),
+        Err(e) => return fallback_err(map_route_body_error(e, body_limit)),
     };
 
     match crate::http::handlers::dispatch_custom_route(
@@ -168,26 +173,27 @@ pub(crate) async fn route_fallback(
     }
 }
 
-/// Map a `to_bytes` failure on the custom-route body read — an
-/// over-limit body (`LengthLimitError` in the source chain) is
-/// `PayloadTooLarge` (413); anything else stays a 500.
-fn map_route_body_error(e: axum::Error) -> AppError {
+/// Map a `to_bytes` failure on the custom-route body read — an over-limit
+/// body (`LengthLimitError` in the source chain) is `PayloadTooLarge` (413)
+/// reporting the configured cap; anything else is a client-side body-read
+/// failure (corrupt gzip after decompression, body idle timeout) and maps to
+/// `InvalidRequestBody` (400), matching the matched-route extractors rather
+/// than surfacing an internal error.
+fn map_route_body_error(e: axum::Error, max_size: Option<usize>) -> AppError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
     while let Some(s) = source {
         if s.is::<http_body_util::LengthLimitError>() {
-            return AppError::PayloadTooLarge {
-                max_size: ROUTE_BODY_LIMIT,
-                actual_size: None,
-            };
+            if let Some(max_size) = max_size {
+                return AppError::PayloadTooLarge {
+                    max_size,
+                    actual_size: None,
+                };
+            }
         }
         source = s.source();
     }
-    AppError::Internal("failed to read request body".into())
+    AppError::InvalidRequestBody("failed to read request body".into())
 }
-
-/// Max request body size for custom-route dispatch (mirrors a typical JSON body
-/// cap). Inference uses its own ApiJson extractor limit.
-const ROUTE_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
 /// Fallback for unmatched methods on matched routes — standardized 405 body.
 /// Protocol-aware like route_fallback (KServe flat body on /v2/ paths).
@@ -264,6 +270,15 @@ async fn observability_middleware(mut request: Request, next: Next) -> Response 
         "http.response.status_code",
         response.status().as_u16() as i64,
     );
+    // Route-level RED for every response, including health/admin, rejections,
+    // and fallback 404s. `record_http_route` normalizes the raw path to the
+    // bounded route template, so cardinality is fixed by the router.
+    crate::metrics::prometheus::record_http_route(
+        &path,
+        method.as_str(),
+        response.status().as_u16(),
+        start.elapsed().as_secs_f64(),
+    );
 
     // Overwrite headers — middleware is the authoritative source for these.
     if let Ok(v) = HeaderValue::from_str(request_id.as_str()) {
@@ -335,6 +350,9 @@ async fn admission_middleware(
                 cap = admission.cap(),
                 "admission rejected: inference at max_inflight cap"
             );
+            // This rejection short-circuits before any handler, so the
+            // centralized AppError render path never sees it.
+            crate::metrics::prometheus::record_request_rejection("http", "max_inflight");
             let mut resp = (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "max_inflight capacity reached",
@@ -381,6 +399,10 @@ async fn draining_gate(state: State<Arc<AtomicBool>>, request: Request, next: Ne
             "/livez" | "/readyz" | "/startupz" | "/health" | "/v2/health/live" | "/v2/health/ready"
         );
         if !is_probe {
+            // Short-circuits before any handler; counted here for parity with
+            // the centralized error path (a draining server is transiently
+            // not ready).
+            crate::metrics::prometheus::record_request_rejection("http", "not_ready");
             let mut response = (StatusCode::SERVICE_UNAVAILABLE, "server draining").into_response();
             response
                 .headers_mut()
@@ -391,15 +413,29 @@ async fn draining_gate(state: State<Arc<AtomicBool>>, request: Request, next: Ne
     next.run(request).await
 }
 
+/// HTTP header carrying the per-worker loopback credential.
+pub(crate) const WORKER_TOKEN_HEADER: &str = "x-lite-worker-token";
+
+/// Marker set on a request authenticated by a worker's loopback token. The
+/// handler layers key off this, never off the peer address alone.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerTokenAuth;
+
 /// Endpoint-class access control. Coarse gate inside observability (so a 401
 /// still carries x-request-id) and outside the handler.
 /// loopback is taken from the transport peer (ConnectInfo), NEVER from XFF
 /// (client-forgable); UDS / missing ConnectInfo → loopback.
 /// Stacks in front of the per-model `policies.auth` gate, which still runs in
 /// the handler.
+///
+/// A loopback request carrying a live worker token is admitted for the
+/// allowlisted read/infer paths without the endpoint-class key gate or the
+/// admin CSRF check: a model process is not a browser and must not receive
+/// admin credentials. The header is stripped before anything downstream so it
+/// cannot reach `RequestMeta`, logs, or another worker.
 async fn access_control_middleware(
-    State(ac): State<Arc<crate::access_control::AccessControl>>,
-    request: Request,
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let class = crate::access_control::classify_http_path(request.uri().path());
@@ -408,7 +444,31 @@ async fn access_control_middleware(
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().is_loopback())
         .unwrap_or(true);
-    if !ac.check(
+    let presented = request
+        .headers()
+        .get(WORKER_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    if request.headers().contains_key(WORKER_TOKEN_HEADER) {
+        // Strip even when the token turns out invalid or its bytes do not
+        // decode as UTF-8: the credential is single-purpose and must never be
+        // forwarded or echoed downstream.
+        request.headers_mut().remove(WORKER_TOKEN_HEADER);
+    }
+    let worker_authorized = match presented.as_deref() {
+        Some(token) if is_loopback => {
+            state
+                .worker_manager
+                .validate_worker_token(token, request.method().as_str(), request.uri().path())
+                .await
+        }
+        _ => false,
+    };
+    if worker_authorized {
+        request.extensions_mut().insert(WorkerTokenAuth);
+        return next.run(request).await;
+    }
+    if !state.access_control.check(
         class,
         crate::callback::Protocol::Http,
         |name| {
@@ -422,7 +482,7 @@ async fn access_control_middleware(
     ) {
         return ApiError::from(AppError::Unauthorized("access denied".into())).into_response();
     }
-    if admin_request_is_cross_site(class, &ac, &request) {
+    if admin_request_is_cross_site(class, &state.access_control, &request) {
         tracing::warn!(
             path = %request.uri().path(),
             origin = ?request.headers().get(axum::http::header::ORIGIN),
@@ -698,7 +758,7 @@ pub async fn start_http_server(
     // x-request-id) and inside draining_gate (drain rejects before auth); does
     // not need RequestContext (uses the transport peer for loopback).
     let app = app.layer(axum::middleware::from_fn_with_state(
-        access_control.clone(),
+        shared.clone(),
         access_control_middleware,
     ));
 
@@ -748,7 +808,7 @@ pub async fn start_http_server(
         #[cfg(unix)]
         HttpListener::Uds { listener, path } => {
             info!("Starting HTTP server on unix:{}", path);
-            serve_unix(listener, app, config.server.clone(), shutdown_rx).await?;
+            serve_unix(listener, app, config.server.clone(), shutdown_rx, None).await?;
         }
         HttpListener::Tcp(listener) => {
             let addr = listener.local_addr().map_err(AppError::Io)?;
@@ -805,7 +865,15 @@ pub async fn start_http_server(
                 // available to extractors/middleware — peer_ip_fallback uses it to
                 // populate client_ip for direct connections. serve_tcp preserves it
                 // via Connected<SocketAddr> (axum serve.rs parity).
-                serve_tcp(listener, app, config.server.clone(), shutdown_rx, None).await?;
+                serve_tcp(
+                    listener,
+                    app,
+                    config.server.clone(),
+                    shutdown_rx,
+                    None,
+                    None,
+                )
+                .await?;
             }
         }
     }
@@ -819,12 +887,17 @@ async fn serve_unix(
     app: Router,
     server_config: crate::config::ServerConfig,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    // Test/observability seam: a UDS connection counter. It does not back a
+    // cap (UDS has none) but exposes the IO-owned gauge lifetime to tests.
+    open_connections_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(), AppError> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
     use hyper_util::service::TowerToHyperService;
 
     let listener = Arc::new(listener);
+    let open_connections =
+        open_connections_out.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     accept_loop(
         move || {
             let listener = listener.clone();
@@ -834,9 +907,16 @@ async fn serve_unix(
         move |stream, mut shutdown| {
             let app = app.clone();
             let server_config = server_config.clone();
+            let open_connections = Arc::clone(&open_connections);
             async move {
-                crate::metrics::prometheus::record_http_connection_open("uds");
-                let io = TokioIo::new(stream);
+                // The gauge is owned by the IO, so an upgraded WebSocket keeps
+                // it open until the session ends. The counter is observational
+                // only — UDS has no connection cap.
+                let io = TokioIo::new(conn_count::CountedIo::new(
+                    stream,
+                    "uds",
+                    Some(open_connections),
+                ));
                 let hyper_service = TowerToHyperService::new(app);
                 if server_config.keepalive_timeout <= 0.0 {
                     // h1-only — see serve_tcp for why the auto builder's
@@ -877,7 +957,6 @@ async fn serve_unix(
                         tracing::debug!("Connection error: {}", e);
                     }
                 }
-                crate::metrics::prometheus::record_http_connection_close("uds");
             }
         },
     )
@@ -923,7 +1002,7 @@ fn configure_conn_builder(
 
 /// Plaintext TCP accept loop. `axum::serve` exposes no hyper builder
 /// surface, so the keepalive_timeout idle reaper (timer + h1
-/// header_read_timeout) requires a custom loop. Mirrors axum 0.7.9's own
+/// header_read_timeout) requires a custom loop. Mirrors axum's own
 /// serve.rs per-connection pattern:
 /// - `ConnectInfo<SocketAddr>` is preserved by calling the make service with
 ///   the peer addr (`Connected<SocketAddr> for SocketAddr`); peer_ip_fallback
@@ -947,6 +1026,9 @@ async fn serve_tcp(
     // connection tasks are reaped instead of accumulating for the server's
     // lifetime.
     connection_tasks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    // Test seam: when set, the caller observes the live-connection counter
+    // that backs `max_connections` (independent of the task count above).
+    open_connections_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<(), AppError> {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto::Builder;
@@ -965,9 +1047,11 @@ async fn serve_tcp(
     // is still notified.
     let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
     // Hard connection cap (0 = off). The counter is decremented when the
-    // connection task ends.
+    // connection's IO is dropped — at task end for a plain request, at session
+    // close for an upgraded WebSocket.
     let max_connections = server_config.max_connections;
-    let open_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_connections =
+        open_connections_out.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -992,10 +1076,16 @@ async fn serve_tcp(
                     drop(stream);
                     continue;
                 }
-                open_connections.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                let open_connections = Arc::clone(&open_connections);
                 // OS-level keepalive on the accepted socket.
                 crate::net::set_tcp_keepalive(&stream);
+                // Count the connection as soon as it is accepted, but let the
+                // IO own the decrement: an upgrade moves this IO into the
+                // WebSocket task while the HTTP connection future completes.
+                let io = TokioIo::new(conn_count::CountedIo::new(
+                    stream,
+                    "tcp",
+                    Some(Arc::clone(&open_connections)),
+                ));
                 poll_fn(|cx| {
                     tower_service::Service::<SocketAddr>::poll_ready(&mut make_service, cx)
                 })
@@ -1014,11 +1104,9 @@ async fn serve_tcp(
                 let server_config = server_config.clone();
                 let mut conn_shutdown = shutdown_watch_rx.clone();
                 connections.spawn(async move {
-                    // Connection-level gauge, held for the task's lifetime
-                    // (the idle reaper closes the connection → the task ends →
-                    // the gauge decrements).
-                    crate::metrics::prometheus::record_http_connection_open("tcp");
-                    let io = TokioIo::new(stream);
+                    // The connection gauge is owned by `CountedIo` (created at
+                    // accept): it is released when hyper — or an upgrade task
+                    // — drops the IO, not when this connection task ends.
                     if server_config.keepalive_timeout <= 0.0 {
                         // h1-only — hyper-util's auto builder ignores
                         // http1_only() on the with_upgrades path (0.1.20
@@ -1064,11 +1152,6 @@ async fn serve_tcp(
                             tracing::debug!("Connection error: {}", e);
                         }
                     }
-                    // Release the connection slot FIRST — observers that poll
-                    // the connection gauge for "connection gone" must never see
-                    // the gauge drop while the cap counter still holds.
-                    open_connections.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    crate::metrics::prometheus::record_http_connection_close("tcp");
                 });
                 // Reap completed connection tasks so their JoinHandles
                 // don't accumulate in the JoinSet until shutdown.

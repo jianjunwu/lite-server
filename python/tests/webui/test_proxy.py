@@ -3,14 +3,19 @@
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
+from lite_server.webui.auth import UserStore
 from lite_server.webui.config import InstanceConfig
 
 from .conftest import MapRegistry, unused_port
+
+CSRF = {"x-requested-with": "lite-ui"}
 
 
 @pytest.fixture
@@ -42,6 +47,22 @@ def test_should_forward_get_with_query_and_return_upstream_response(client):
     assert res.status_code == 200
     assert res.json() == {"ok": True, "url": "/v2/models?x=1"}
     assert res.headers["x-request-id"] == "req-123"
+
+
+def test_streamed_response_forwards_upstream_content_length(client):
+    """The raw streaming path forwards byte-identical bytes, so the upstream
+    content-length stays valid and is the UI's only download-progress signal."""
+    res = client.get("/api/i/plain/v2/models/m/versions")
+    assert res.status_code == 200
+    assert res.headers.get("content-length") == str(len(res.content))
+
+
+def test_head_response_forwards_upstream_content_length(client):
+    """HEAD has no body; content-length is its only size signal."""
+    res = client.head("/api/i/plain/v2/models")
+    assert res.status_code == 200
+    assert "content-length" in res.headers
+    assert int(res.headers["content-length"]) > 0
 
 
 def test_should_return_404_for_unknown_instance(client):
@@ -371,6 +392,146 @@ def test_record_success_failure_still_closes_upstream(monkeypatch):
     assert upstream.closed, "upstream response must be closed when record_success raises"
 
 
+@pytest.fixture
+def auth_client(tmp_path, upstream, client_factory, monkeypatch):
+    """Live BFF with a user store, so the whitelist/buffered branches run."""
+    monkeypatch.setattr(auth_module, "BCRYPT_COST", 4)
+    store = UserStore(
+        str(tmp_path / "auth.db"), {"LITE_UI_ADMIN_PASSWORD": "Admin-pass-1234"},
+        legacy_auth_path=str(tmp_path / "auth.yaml"),
+    )
+    store.set_password("admin", "Admin-pass-1234")
+    store.create({"username": "viewer1", "password": "Viewer-pass-1234", "role": "viewer"})
+    store.set_password("viewer1", "Viewer-pass-1234")
+    registry = MapRegistry([
+        InstanceConfig(id="plain", name="Plain", base_url=upstream.base_url),
+    ])
+    client = client_factory(build_app(registry, user_store=store))
+
+    def login(username: str, password: str) -> None:
+        res = client.post("/api/auth/login", headers=CSRF,
+                          json={"username": username, "password": password})
+        assert res.status_code == 200, res.text
+
+    return SimpleNamespace(client=client, store=store, login=login)
+
+
+def test_filtered_list_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    """The whitelist filter buffers decoded bytes (`aread()`), so the
+    response must not keep advertising the upstream's content-encoding:
+    browsers would try to gunzip already-decoded JSON."""
+    upstream.set_gzip()
+    auth_client.store.set_model_grant("viewer1", "plain", "alpha", "viewer")
+    auth_client.login("viewer1", "Viewer-pass-1234")
+
+    res = auth_client.client.get("/api/i/plain/v2/models")
+
+    assert res.status_code == 200
+    assert "content-encoding" not in res.headers
+    # Any length here must describe the decoded body, never the upstream's
+    # compressed length.
+    assert res.headers.get("content-length") == str(len(res.content))
+    assert [m["name"] for m in res.json()["models"]] == ["alpha"]
+
+
+def test_buffered_batch_delete_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.request(
+        "DELETE", "/api/i/plain/v2/models/m/versions", headers=CSRF,
+        json={"versions": ["1"]},
+    )
+
+    assert res.status_code == 200
+    assert "content-encoding" not in res.headers
+    assert res.headers.get("content-length") == str(len(res.content))
+    assert res.json()["deleted"] == ["1"]
+
+
+def test_buffered_init_response_is_decodable_and_not_gzipped(auth_client, upstream):
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/versions/1/upload-sessions",
+        headers=CSRF, json={"files": [{"name": "w.bin", "size": 64}]},
+    )
+
+    assert res.status_code == 201
+    assert "content-encoding" not in res.headers
+    assert res.headers.get("content-length") == str(len(res.content))
+    assert res.json()["session_id"] == "stub-session-id"
+
+
+def test_buffered_model_upload_response_is_decoded_and_drops_length(auth_client, upstream):
+    """The model-level upload response is buffered to read the committed
+    version, so the decoded bytes must not carry the upstream length."""
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/upload", headers=CSRF,
+        content=b"artifact-bytes",
+    )
+
+    assert res.status_code == 200
+    assert res.json()["version"] == "3"
+    assert "content-encoding" not in res.headers
+    # The upstream length described gzip bytes; the buffered response's
+    # length must describe its own (decoded) body instead.
+    assert res.headers.get("content-length") == str(len(res.content))
+
+
+def test_filtered_list_read_failure_returns_502(auth_client, monkeypatch):
+    """A buffered list filter that dies mid-read must surface the same 502
+    envelope as the send phase, not a Starlette 500."""
+    auth_client.store.set_model_grant("viewer1", "plain", "alpha", "viewer")
+    auth_client.login("viewer1", "Viewer-pass-1234")
+
+    async def _boom(self):
+        raise httpx.ReadError("upstream read failed")
+
+    monkeypatch.setattr(httpx.Response, "aread", _boom)
+
+    res = auth_client.client.get("/api/i/plain/v2/models")
+
+    assert res.status_code == 502
+    assert res.json() == {"error": "instance_unreachable", "instance": "plain"}
+
+
+def test_buffered_mutation_read_failure_returns_502(auth_client, monkeypatch):
+    """The buffered init/batch-delete/model-upload branches share the same
+    read-failure mapping: an httpx read error is an unreachable instance."""
+    auth_client.login("admin", "Admin-pass-1234")
+
+    async def _boom(self):
+        raise httpx.ReadError("upstream read failed")
+
+    monkeypatch.setattr(httpx.Response, "aread", _boom)
+
+    res = auth_client.client.post(
+        "/api/i/plain/v2/repository/models/m/versions/1/upload-sessions",
+        headers=CSRF, json={"files": [{"name": "w.bin", "size": 64}]},
+    )
+
+    assert res.status_code == 502
+    assert res.json() == {"error": "instance_unreachable", "instance": "plain"}
+
+
+def test_streamed_response_keeps_content_encoding(auth_client, upstream):
+    """The streaming path forwards raw bytes, so the encoding stays valid."""
+    upstream.set_gzip()
+    auth_client.login("admin", "Admin-pass-1234")
+
+    res = auth_client.client.get("/api/i/plain/v2/models/m/versions")
+
+    assert res.status_code == 200
+    # httpx decodes the body transparently; the header may stay because the
+    # body was forwarded raw.
+    assert res.json()["ok"] is True
+
+
 def test_lifespan_closes_remaining_clients_when_one_raises():
     """Leak guard: a failing aclose() on one http client must not skip the
     remaining clients and the auth store during shutdown."""
@@ -409,3 +570,102 @@ def test_lifespan_closes_remaining_clients_when_one_raises():
     assert sorted(closed) == ["http_long", "http_stream", "store"], (
         f"shutdown must close every resource even when one fails, got {closed}"
     )
+
+
+# Every core streaming surface (SSE, WebSocket, h2 bidi) is long-lived and
+# must bypass the bounded unary client even when Accept is missing or rewritten.
+@pytest.mark.parametrize("tail", [
+    "v2/models/m/events",
+    "v2/models/m/versions/1/events",
+    "v2/models/m/generate_stream",
+    "v2/models/m/versions/1/generate_stream",
+    "v2/models/m/decoupled",
+    "v2/models/m/versions/1/decoupled",
+    "v2/models/m/stream",
+    "v2/models/m/versions/1/stream",
+    "v2/models/m/decoupled-stream",
+    "v2/models/m/versions/1/decoupled-stream",
+    "v2/models/m/bidi",
+    "v2/models/m/versions/1/bidi",
+])
+def test_stream_routes_are_classified_for_the_stream_client(tail):
+    from lite_server.webui import proxy
+
+    assert proxy._is_stream_route(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "v2/models/m/infer",
+    "v2/models/m/versions/1/infer",
+    "v2/models/m/generate",
+    "v1/chat/completions",
+])
+def test_unary_routes_are_not_classified_as_streams(tail):
+    from lite_server.webui import proxy
+
+    assert not proxy._is_stream_route(tail)
+
+
+@pytest.mark.parametrize(("method", "tail"), [
+    ("POST", "v2/models/m/generate_stream"),
+    ("POST", "v2/models/m/versions/1/generate_stream"),
+    ("POST", "v2/models/m/decoupled"),
+    ("GET", "v2/models/m/stream"),
+    ("GET", "v2/models/m/versions/1/decoupled-stream"),
+    ("POST", "v2/models/m/versions/1/bidi"),
+])
+def test_stream_routes_pick_the_stream_client_regardless_of_accept(method, tail):
+    from starlette.requests import Request
+
+    from lite_server.webui import proxy
+
+    class FakeUpstream:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+
+        async def aiter_raw(self):
+            yield b"data: one\n\n"
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        def __init__(self, name):
+            self.name = name
+            self.used = False
+
+        def build_request(self, *args, **kwargs):
+            return object()
+
+        async def send(self, req, stream=False):
+            self.used = True
+            return FakeUpstream()
+
+    clients = {name: FakeClient(name)
+               for name in ("http", "http_long", "http_stream")}
+    inst = InstanceConfig(id="inst", name="Inst", base_url="http://upstream")
+    app = SimpleNamespace(state=SimpleNamespace(
+        registry=MapRegistry([inst]),
+        user_store=None,
+        http=clients["http"],
+        http_long=clients["http_long"],
+        http_stream=clients["http_stream"],
+    ))
+
+    async def _receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope = {
+        "type": "http", "method": method,
+        "headers": [(b"accept", b"application/json")],
+        "query_string": b"", "path": f"/api/i/inst/{tail}",
+        "scheme": "http", "server": ("testserver", 80), "root_path": "",
+        "app": app, "state": {},
+    }
+    request = Request(scope, _receive)
+
+    asyncio.run(proxy._proxy(request, "inst", tail))
+
+    assert clients["http_stream"].used, f"{tail} must use the unbounded stream client"
+    assert not clients["http"].used
+    assert not clients["http_long"].used

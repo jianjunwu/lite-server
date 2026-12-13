@@ -53,13 +53,15 @@ impl GrpcListener {
 }
 
 /// Bind a gRPC target (`unix:/path`, or TCP `host`:`port`). All UDS
-/// handling — stale-socket cleanup guarded by an ownership check, exact-mode
-/// chmod, and the optional owner-only enforcement for the fail-closed admin
-/// surface — lives here so every bind goes through one implementation.
+/// handling — stale-socket cleanup guarded by the shared ownership/liveness
+/// check, exact-mode chmod, and the optional owner-only enforcement for the
+/// fail-closed admin surface — lives here so every bind goes through one
+/// implementation.
 ///
 /// # Errors
 /// Returns `AppError::Config` for an unparseable address, a unix target on
-/// a platform without unix sockets, a stale socket owned by another user,
+/// a platform without unix sockets, an existing socket path that cannot be
+/// safely cleaned (live listener, foreign owner, symlink or non-socket file),
 /// or a failed chmod/owner-only check; `AppError::Io` when the TCP bind
 /// fails.
 pub async fn bind_grpc_listener(
@@ -72,12 +74,10 @@ pub async fn bind_grpc_listener(
     if let Some(path) = crate::config::unix_socket_path(host) {
         #[cfg(unix)]
         {
-            // Defensive (symlink safety): only clear our OWN stale socket from an
-            // unclean exit; never remove one owned by another user.
-            if std::path::Path::new(path).exists() {
-                super::check_uds_owner(path, label)?;
-            }
-            let _ = std::fs::remove_file(path);
+            // Only clear our OWN stale socket from an unclean exit; a live
+            // endpoint, a foreign owner, a symlink or a non-socket file aborts
+            // startup instead of being deleted.
+            transport_common::uds::remove_stale_uds(path, label).await?;
             let listener = tokio::net::UnixListener::bind(path).map_err(|e| {
                 AppError::Config(format!("failed to bind {} UDS {}: {}", label, path, e))
             })?;
@@ -100,8 +100,7 @@ pub async fn bind_grpc_listener(
             )))
         }
     } else {
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-            .parse()
+        let addr = crate::net::bind_addr(host, port)
             .map_err(|e| AppError::Config(format!("invalid {} address: {}", label, e)))?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await

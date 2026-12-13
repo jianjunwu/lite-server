@@ -16,6 +16,7 @@ mod refs;
 mod snapshot_tests;
 #[cfg(test)]
 mod step_meta_tests;
+mod stream_bounds;
 #[cfg(test)]
 mod tests;
 mod types;

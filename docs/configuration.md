@@ -83,6 +83,12 @@ server:
   decoupled_idle_timeout_secs: 300.0  # Idle timeout (s) for a DecoupledInfer stream — no
                                # chunk within this window → server closes + cancels the worker.
                                # 0 = disabled (stream lives until model close / client cancel)
+  stream_first_chunk_timeout_secs: 0.0  # Time-to-first-chunk bound (s) for every streaming
+                               # transport (SSE, WebSocket, gRPC stream/decoupled/bidi, custom
+                               # routes, ensemble steps). Applies only until the first chunk:
+                               # a stream that yields its first chunk in time is unaffected
+                               # afterwards (the normal deadline/idle bounds take over).
+                               # 0 = disabled (default).
   # Overload protection
   max_inflight: 4096          # Global in-flight inference cap. Inference beyond this concurrent
                                # count is rejected 503 / gRPC Unavailable + Retry-After. Health/admin
@@ -119,12 +125,19 @@ logging:
   level: info                  # Log level: trace, debug, info, warn, error. Runtime-adjustable
                                # for the Rust core via GET/POST /v2/logging (never persisted;
                                # a valid RUST_LOG locks the endpoint with 409)
+  format: text                 # text | json. Applies to stdout and both file sinks; json
+                               # emits one object per line for Loki/Elastic/CloudWatch.
   info_output: null            # Separate file for info-level logs
   error_output: null           # Separate file for error-level logs (error-only, not runtime-adjustable)
   rotation: none               # none, size, daily, hourly
   max_size: 100                # Max log file size in MB (rotation=size)
   backup_count: 7              # Number of rotated log files to keep
   hostname_in_log_name: false  # Inject system hostname: server.log -> server-<host>.log
+  # Process-global: the tracing subscriber and its log-file writers are installed
+  # once per process. An in-process re-serve (for example a runtime restart during
+  # a config reload) reuses the first serve's logging configuration; runtime level
+  # changes still apply, but a different logging block (new files, format,
+  # rotation) takes effect only in a new process.
 
 grpc:
   enabled: true                # Enable gRPC server
@@ -175,6 +188,35 @@ alerts:
   queue_depth_critical: 500
   p99_ms_warning: 500
   p99_ms_critical: 2000
+  # Counter-derived rules read the /metrics/timeline fields.
+  error_ratio_warning: 0.05          # errors_per_s / max(qps, epsilon)
+  error_ratio_critical: 0.2
+  retries_per_s_warning: 1.0
+  retries_per_s_critical: 10.0
+  ejections_per_s_warning: 0.1
+  ejections_per_s_critical: 1.0
+  stream_errors_per_s_warning: 1.0
+  stream_errors_per_s_critical: 10.0
+  warmup_failures_per_s_warning: 0.01
+  warmup_failures_per_s_critical: 0.1
+  load_failures_per_s_warning: 0.01
+  load_failures_per_s_critical: 0.1
+  respawn_failures_per_s_warning: 0.01
+  respawn_failures_per_s_critical: 0.1
+  # Optional rules: 0 disables each threshold (both 0 = rule off).
+  worker_rss_mb_warning: 0
+  worker_rss_mb_critical: 0
+  ttft_p99_ms_warning: 0
+  ttft_p99_ms_critical: 0
+  tbt_p99_ms_warning: 0
+  tbt_p99_ms_critical: 0
+
+health:
+  # /readyz and the aggregate gRPC Health service "".
+  # any (default): one serving (Ready|Impaired) version is enough.
+  # all: every loaded version must be serving; a Pending/Loading/WarmingUp/
+  #      Failed/Degraded version makes the server not-ready.
+  readiness_policy: any
 
 rate_limit:
   max_buckets: 65536           # Max distinct rate-limit buckets (per IP/route key).
@@ -206,7 +248,7 @@ features:
                                # Gating boundary + exempt metrics: observability.md §Streaming metrics.
                                # Independent of metrics.enabled — that one controls the dedicated
                                # listener, this one controls which series are recorded.
-  accelerator_metrics: true    # Vendor-neutral accelerator families (lite_server_accelerator_*,
+  accelerator_metrics: true    # Vendor-neutral accelerator families (liteserver_accelerator_*,
                                # device/accel labels) + GET /metrics/accelerator. Record path and
                                # route are gated together; zero cost until a model reports via
                                # lit_api.report_accelerator_metrics. observability.md §Accelerator metrics.
@@ -228,6 +270,14 @@ model_defaults:                # CLI-level defaults applied to all models
   health_check_kill_threshold: null  # Override health_check_kill_threshold for all models
   worker_kill_timeout: null    # Override worker_kill_timeout for all models
   respawn_max_retries: null    # Override respawn_max_retries for all models
+  crash_restart_enabled: null  # Override crash_restart_enabled for all models
+  crash_restart_initial_delay_secs: null      # Override the first crash-restart backoff for all models
+  crash_restart_max_delay_secs: null          # Override the exponential backoff cap for all models
+  crash_restart_max_fast_attempts: null       # Override the fast-attempt count before the slow interval
+  crash_restart_slow_delay_secs: null         # Override the slow crash-restart interval for all models
+  crash_restart_reset_secs: null              # Override the crash-free reset window for all models
+  crash_restart_rate_limit_per_minute: null   # Override the process-wide crash-restart budget
+  health_check_kill_slow_interval_secs: null  # Override the post-cap health-kill interval
   hook_http_timeout: null      # Override hook_http_timeout for all models
 
 tunables:                      # Server-level knobs (defaults shown; rarely need tuning)
@@ -486,13 +536,20 @@ startup_concurrency: null      # Max workers spawned+handshaken concurrently at 
                                # workers; same-device workers then load concurrently,
                                # so size it against GPU memory headroom.
 max_queue_size: 1000           # Max pending requests per worker
-request_timeout: 0.0           # Per-request hard timeout in seconds (0 = disabled).
-                               # WARNING: with 0, a request routed to a worker that
-                               # dies without its exit being classified as a crash
+request_timeout: 0.0           # Per-request execution budget in seconds (0 = disabled).
+                               # Independent of the request deadline: the server/client
+                               # deadline (server.timeout fallback, overridden by
+                               # x-lite-timeout / grpc-timeout) bounds the whole wait,
+                               # while this bounds the worker dispatch/execution stage.
+                               # Whichever expires first fails the request as 504 (gRPC
+                               # DeadlineExceeded); queue_timeout_action=reject is the
+                               # separate 503 path. With 0, a request routed to a worker
+                               # that dies without its exit being classified as a crash
                                # (e.g. mid rolling-recycle / ejection windows) has no
-                               # client-side bound — it waits until the server-side
-                               # recovery path answers or fails it. Set a non-zero
-                               # value if callers cannot tolerate unbounded waits.
+                               # dispatch bound — the server/client deadline still applies,
+                               # and the ZMQ response backstop (300 s) remains the final
+                               # bound. Set a non-zero value if callers cannot tolerate
+                               # waits until those backstops.
 # Overload queue control. Per request, set the
 # `x-lite-priority` header (integer, default 0). Client-supplied positive
 # values are clamped to 0 — negative values deprioritize the request behind
@@ -551,13 +608,18 @@ max_retries: 3                 # Total dispatch attempts for a failed batch acro
                                # 2 = first attempt + 1 retry; 3 (default) = first
                                # attempt + 2 retries. With a single worker there is
                                # no other worker to retry on, so only the first
-                               # attempt happens regardless of this value.
+                               # attempt happens regardless of this value. This is
+                               # the total attempt count, not a count of retries
+                               # after the first attempt.
 ejection_error_threshold: 3    # Consecutive errors before ejecting a worker (0 = disable)
 ejection_timeout: 30.0         # Base seconds an ejected worker stays out; backoff grows
                                # ×2 per consecutive ejection (half-open probe after each
                                # backoff: one success closes, one failure re-opens longer)
 ejection_max_timeout: 300.0    # Cap for the per-worker circuit-breaker backoff (B1)
-ejection_max_percent: 50       # Max % of workers ejectable at once (1-100)
+ejection_max_percent: 50       # Max % of workers ejectable at once (1-100). An approximate
+                               # cap under concurrent ejections (the live count is a racy
+                               # snapshot), and a tiny fleet always allows at least one worker
+                               # even when the percentage rounds to zero.
 startup_timeout: 60.0          # Max seconds to wait for a worker "ready" handshake;
                                # a timed-out replacement is killed and its stderr tail is
                                # attached to the error
@@ -569,6 +631,26 @@ worker_kill_timeout: 10.0      # Graceful-stop budget: on unload/shutdown the wo
 respawn_max_retries: 2         # Retries after a failed worker respawn (timeout/crash/spawn
                                # error) before the slot is left out; delay doubles from 2s.
                                # 0 = no retry
+crash_restart_enabled: true    # Respawn a worker that exits unexpectedly; false leaves the slot
+                               # out of rotation until a manual reload
+crash_restart_initial_delay_secs: 2.0   # First crash-restart backoff; doubles per consecutive crash
+crash_restart_max_delay_secs: 60.0      # Cap for the exponential crash-restart backoff
+crash_restart_max_fast_attempts: 5      # Fast exponential attempts before switching to the slow
+                                        # interval
+crash_restart_slow_delay_secs: 300.0    # Interval between crash restarts past the fast-attempt cap;
+                                        # retries never stop while the model stays configured
+crash_restart_reset_secs: 600.0         # Crash-free seconds after which a slot's crash streak resets
+crash_restart_rate_limit_per_minute: 6  # Process-wide crash-restart budget per sliding minute;
+                                        # excess restarts defers to the slow interval (0 = unlimited)
+health_check_kill_slow_interval_secs: 300.0  # Minimum seconds between health kills after the
+                                             # consecutive-kill cap; 0 = stop escalating permanently
+
+# A crashed or OOM-killed worker is restarted by default (crash_restart_*).
+# `health_check_kill_threshold` stays opt-in because a synchronous model
+# method blocks the worker's event loop, so a legitimately busy worker and a
+# hung one both stop answering probes. Enable it when synchronous work is
+# bounded (or the model is async): repeated probe failures then kill and
+# respawn a genuinely wedged worker instead of only ejecting it from routing.
 
 # Worker Lifecycle Hooks
 hooks:
@@ -827,6 +909,7 @@ lite-server serve [flags]
 | `--model-repo` | Model repository path | `model_repository.path` |
 | `--timeout` | Global request timeout | `server.timeout` |
 | `--log-level` | Log level | `logging.level` |
+| `--log-format` | Log output format (text/json) | `logging.format` |
 | `--log-info-output` | Info log output file | `logging.info_output` |
 | `--log-error-output` | Error log output file | `logging.error_output` |
 | `--log-rotation` | Log rotation strategy (none/size/daily/hourly) | `logging.rotation` |
@@ -912,11 +995,23 @@ logging:
 # model_repo/my_model/1/config.yaml
 stream: true
 continuous_batching: true
-max_batch_size: 4
+max_batch_size: 1
 batch_timeout: 0.05
 workers_per_device: 1
 request_timeout: 120.0
 ```
+
+For continuous-batching models the server dispatches one request per worker
+call; the worker schedules sequences internally, so `max_batch_size` does not
+drive queue-level batching (keep it at `1`).
+
+CB add bodies are JSON (the parsed request object, matching the native JSON
+contract); raw/binary payloads are not a CB path. The CB worker's inbound and
+outbound queues each hold at most 1024 entries. Inbound overflow backpressures
+the receive loop instead of dropping a request the server still awaits;
+outbound overflow drops the newest response frame rather than blocking the
+step thread, and the server's own deadline bounds the client, so the drop
+surfaces as the client's timeout rather than an indefinite wait.
 
 ### Rust backend (minimal)
 

@@ -52,23 +52,41 @@ class ChatMessage:
 
 @dataclass(slots=True)
 class ChatUsage:
-    """Token accounting reported by the backend (never fabricated)."""
+    """Token accounting reported by the backend (never fabricated).
+
+    Providers extend usage with detail maps such as ``prompt_tokens_details``
+    and ``completion_tokens_details``; those ride :attr:`extra` so the typed
+    stream does not drop them.
+    """
 
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def of(cls, prompt: int, completion: int) -> "ChatUsage":
         return cls(prompt_tokens=prompt, completion_tokens=completion,
                    total_tokens=prompt + completion)
 
-    def to_wire(self) -> dict[str, int]:
-        return {
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "ChatUsage":
+        known = {"prompt_tokens", "completion_tokens", "total_tokens"}
+        return cls(
+            prompt_tokens=value.get("prompt_tokens", 0),
+            completion_tokens=value.get("completion_tokens", 0),
+            total_tokens=value.get("total_tokens", 0),
+            extra={k: v for k, v in value.items() if k not in known},
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
         }
+        wire.update(self.extra)
+        return wire
 
 
 @dataclass(slots=True)
@@ -166,11 +184,27 @@ class ChatResponse:
 
 @dataclass(slots=True)
 class ChatDelta:
-    """Incremental content of one streamed chunk."""
+    """Incremental content of one streamed chunk.
+
+    Providers add delta fields the base contract does not type
+    (``reasoning_content``, ``refusal``, ``audio``, ...); those ride
+    :attr:`extra` so a typed stream keeps them instead of dropping them.
+    """
 
     role: str | None = None
     content: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "ChatDelta":
+        known = {"role", "content", "tool_calls"}
+        return cls(
+            role=value.get("role"),
+            content=value.get("content"),
+            tool_calls=value.get("tool_calls"),
+            extra={k: v for k, v in value.items() if k not in known},
+        )
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {}
@@ -180,6 +214,7 @@ class ChatDelta:
             wire["content"] = self.content
         if self.tool_calls is not None:
             wire["tool_calls"] = self.tool_calls
+        wire.update(self.extra)
         return wire
 
 
@@ -189,6 +224,18 @@ class ChatChunkChoice:
     delta: ChatDelta
     finish_reason: str | None = None
     logprobs: Any = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "ChatChunkChoice":
+        known = {"index", "delta", "finish_reason", "logprobs"}
+        return cls(
+            index=value.get("index", 0),
+            delta=ChatDelta.from_wire(value.get("delta") or {}),
+            finish_reason=value.get("finish_reason"),
+            logprobs=value.get("logprobs"),
+            extra={k: v for k, v in value.items() if k not in known},
+        )
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {
@@ -199,6 +246,7 @@ class ChatChunkChoice:
             wire["finish_reason"] = self.finish_reason
         if self.logprobs is not None:
             wire["logprobs"] = self.logprobs
+        wire.update(self.extra)
         return wire
 
 
@@ -215,6 +263,23 @@ class ChatChunk:
     model: str
     choices: list[ChatChunkChoice] = field(default_factory=list)
     usage: ChatUsage | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "ChatChunk":
+        known = {"id", "object", "created", "model", "choices", "usage"}
+        usage = value.get("usage")
+        return cls(
+            id=value.get("id", ""),
+            created=value.get("created", 0),
+            model=value.get("model", ""),
+            choices=[
+                ChatChunkChoice.from_wire(choice)
+                for choice in value.get("choices") or []
+            ],
+            usage=ChatUsage.from_wire(usage) if usage is not None else None,
+            extra={k: v for k, v in value.items() if k not in known},
+        )
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {
@@ -226,6 +291,7 @@ class ChatChunk:
         }
         if self.usage is not None:
             wire["usage"] = self.usage.to_wire()
+        wire.update(self.extra)
         return wire
 
 

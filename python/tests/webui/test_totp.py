@@ -1,5 +1,9 @@
 """TOTP two-factor auth: enrollment, login challenge, backup codes, admin reset."""
 
+import hashlib
+import json
+import threading
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -8,7 +12,13 @@ import pytest
 
 import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
-from lite_server.webui.auth import COOKIE_NAME, UserStore
+from lite_server.webui.auth import (
+    COOKIE_NAME,
+    LOCK_THRESHOLD,
+    LOCK_WINDOW,
+    TOTP_CHALLENGE_MAX_ATTEMPTS,
+    UserStore,
+)
 from lite_server.webui.config import InstanceStore
 
 
@@ -175,3 +185,187 @@ def test_should_require_csrf_header_on_totp_verify(ctx):
     res = fresh.post("/api/auth/totp", json={"challenge": challenge, "code": "000000"})
     assert res.status_code == 403
     fresh.close()
+
+
+# ---- atomic TOTP state transitions (store-level) ----
+
+def _seed_backup_code(store: UserStore, username: str, code: str) -> None:
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    store._db.execute(
+        "UPDATE users SET backup_codes = ? WHERE username = ?",
+        (json.dumps([digest]), username),
+    )
+
+
+def test_backup_code_cannot_be_consumed_twice(ctx):
+    _seed_backup_code(ctx.store, "admin", "abcd1234")
+    assert ctx.store.consume_backup_code("admin", "abcd1234") is True
+    assert ctx.store.consume_backup_code("admin", "abcd1234") is False
+
+
+def test_concurrent_backup_code_consumption_succeeds_once(ctx):
+    """Two submissions of the same backup code must not both win.
+
+    The pre-fix implementation read the list, removed the hash, and wrote it
+    back as separate statements; the barrier below forces both readers to
+    observe the same list so the old code consumes it twice.
+    """
+    code = "deadbeef"
+    _seed_backup_code(ctx.store, "admin", code)
+
+    barrier = threading.Barrier(2)
+    real_query_one = ctx.store._db.query_one
+
+    def synchronized_query_one(sql, params=()):
+        row = real_query_one(sql, params)
+        if "SELECT backup_codes" in sql:
+            barrier.wait(timeout=5)
+        return row
+
+    ctx.store._db.query_one = synchronized_query_one
+    results: list[bool] = []
+
+    def consume() -> None:
+        results.append(ctx.store.consume_backup_code("admin", code))
+
+    threads = [threading.Thread(target=consume) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert results.count(True) == 1, results
+
+
+def test_challenge_attempts_are_capped(ctx):
+    challenge = ctx.store.create_challenge("admin")
+    seen = [
+        ctx.store.bump_challenge_attempts(challenge)
+        for _ in range(TOTP_CHALLENGE_MAX_ATTEMPTS + 3)
+    ]
+    assert max(seen) == TOTP_CHALLENGE_MAX_ATTEMPTS, seen
+
+
+# ---- failures are counted across challenges (not just per challenge) ----
+#
+# A password that verifies used to clear the failure record before the second
+# factor ran. Combined with the per-challenge attempt budget, an attacker who
+# knows the password could start a fresh challenge every five guesses forever,
+# and the account/IP lockouts never engaged.
+
+def test_should_lock_account_after_repeated_totp_failures(ctx):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(LOCK_THRESHOLD):
+        res = fresh.post("/api/auth/totp", headers=CSRF,
+                         json={"challenge": challenge, "code": "000000"})
+        assert res.status_code == 401
+    # The right password no longer helps: the account is locked.
+    res = login(fresh, "admin", "Admin-pass-1234")
+    assert res.status_code == 423
+    assert res.json()["error"] == "account_locked"
+    assert COOKIE_NAME not in fresh.cookies
+    fresh.close()
+
+
+def test_should_reject_old_challenge_once_account_locked(ctx):
+    """A challenge issued before the lock must not keep accepting guesses:
+    the second factor is re-checked against the account lock, not just the
+    per-challenge attempt budget."""
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    first = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    second = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(LOCK_THRESHOLD):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": first, "code": "000000"})
+    since = (datetime.now(timezone.utc) - LOCK_WINDOW).isoformat()
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == LOCK_THRESHOLD
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": second, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 423
+    assert res.json()["error"] == "account_locked"
+    assert "retryAfterSec" in res.json()
+    assert COOKIE_NAME not in fresh.cookies
+    # The blocked submission is neither verified nor recorded.
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == LOCK_THRESHOLD
+    fresh.close()
+
+
+def test_should_reject_old_challenge_once_ip_throttled(ctx, monkeypatch):
+    monkeypatch.setattr(auth_module, "IP_LOCK_THRESHOLD", 2)
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    first = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    second = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(2):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": first, "code": "000000"})
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": second, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 429
+    assert res.json()["error"] == "too_many_attempts"
+    assert "Retry-After" in res.headers
+    assert COOKIE_NAME not in fresh.cookies
+    fresh.close()
+
+
+def test_should_clear_failed_attempts_after_successful_totp(ctx):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    for _ in range(2):
+        fresh.post("/api/auth/totp", headers=CSRF,
+                   json={"challenge": challenge, "code": "000000"})
+    since = (datetime.now(timezone.utc) - LOCK_WINDOW).isoformat()
+    assert len(ctx.store.failed_attempts(username="admin", since=since)) == 2
+
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": challenge, "code": pyotp.TOTP(secret).now()})
+    assert res.status_code == 200
+    assert ctx.store.failed_attempts(username="admin", since=since) == []
+    fresh.close()
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_login_code_is_a_client_error(ctx, bad_code):
+    """A non-string code must not reach pyotp/backup-code logic, where
+    `code.encode()` would surface as an HTTP 500."""
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    fresh = httpx.Client(base_url=ctx.base_url)
+    challenge = login(fresh, "admin", "Admin-pass-1234").json()["challenge"]
+    res = fresh.post("/api/auth/totp", headers=CSRF,
+                     json={"challenge": challenge, "code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    fresh.close()
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_confirm_code_is_a_client_error(ctx, bad_code):
+    secret = enroll(ctx.client)
+    res = ctx.client.post("/api/auth/totp/confirm", headers=CSRF,
+                          json={"code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    # The pending enrollment is untouched, so a real code still confirms it.
+    confirm(ctx.client, secret)
+
+
+@pytest.mark.parametrize("bad_code", [123, {"a": 1}])
+def test_non_string_totp_disable_code_is_a_client_error(ctx, bad_code):
+    secret = enroll(ctx.client)
+    confirm(ctx.client, secret)
+    res = ctx.client.post("/api/auth/totp/disable", headers=CSRF,
+                          json={"code": bad_code})
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_code"
+    assert ctx.client.get("/api/auth/me").json()["user"]["totpEnabled"] is True

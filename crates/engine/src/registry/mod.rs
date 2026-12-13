@@ -418,10 +418,16 @@ impl ModelRegistry {
     /// original load timestamp. Clears any prior `last_failure` — a
     /// successful (re)load resolves the failure reason.
     ///
+    /// `Unloading` and `Failed` are torn-down states: a stale load completing
+    /// its warmup must not resurrect them. Those transitions are rejected
+    /// instead of silently flipping the version back to serving.
+    ///
     /// # Errors
     ///
-    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
-    /// [`AppError::VersionNotFound`] when the version is not loaded.
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry,
+    /// [`AppError::VersionNotFound`] when the version is not loaded, and
+    /// [`AppError::Internal`] when the version is already torn down
+    /// (`Unloading`/`Failed`).
     pub fn mark_ready(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -431,6 +437,7 @@ impl ModelRegistry {
             .versions
             .get_mut(version)
             .ok_or_else(|| AppError::version_not_found(model_name, version))?;
+        ensure_load_completion_allowed(model_name, version, mv.status)?;
         mv.status = VersionStatus::Ready;
         mv.last_failure = None;
         if mv.loaded_at.is_none() {
@@ -444,10 +451,16 @@ impl ModelRegistry {
     /// exclude this state. Idempotent re-entry preserves `loaded_at` (it is
     /// stamped at `Ready`, not here).
     ///
+    /// `Unloading` and `Failed` are torn-down states and are rejected, so a
+    /// stale load cannot re-enter warmup for a version another path disposed
+    /// of.
+    ///
     /// # Errors
     ///
-    /// Returns [`AppError::ModelNotFound`] when the model has no entry and
-    /// [`AppError::VersionNotFound`] when the version is not loaded.
+    /// Returns [`AppError::ModelNotFound`] when the model has no entry,
+    /// [`AppError::VersionNotFound`] when the version is not loaded, and
+    /// [`AppError::Internal`] when the version is already torn down
+    /// (`Unloading`/`Failed`).
     pub fn mark_warming_up(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         let mut entry = self
             .models
@@ -457,6 +470,7 @@ impl ModelRegistry {
             .versions
             .get_mut(version)
             .ok_or_else(|| AppError::version_not_found(model_name, version))?;
+        ensure_load_completion_allowed(model_name, version, mv.status)?;
         mv.status = VersionStatus::WarmingUp;
         Ok(())
     }
@@ -587,7 +601,17 @@ impl ModelRegistry {
         if mv.status != VersionStatus::Ready {
             return Ok(false);
         }
-        drop(entry);
+
+        // Keep the model shard read guard until the pin is written. `remove`
+        // must take the same shard's write lock before it can decide whether a
+        // pin needs clearing, so it cannot finish between this check and the
+        // insert and let the late write strand a pin for a deleted version.
+        // The acquire order stays models -> active (the order `get` and
+        // `lru_eviction_candidate` already use); no path takes an active write
+        // guard before a models write guard, so this nested acquire cannot
+        // deadlock. The guard drops at return, after the pin is visible.
+        #[cfg(test)]
+        activation_hook::pause_before_pin(model_name);
 
         self.active_versions
             .insert(model_name.to_string(), version.to_string());
@@ -609,6 +633,18 @@ impl ModelRegistry {
         self.active_versions.remove(model_name);
     }
 
+    /// Clear the active pin only when it still names `version`.
+    ///
+    /// A pin can name a version that was never loaded (cache_registry restore
+    /// seeds one for any version directory on disk). Deleting that version
+    /// never reaches the unload path that clears pins, so the delete paths call
+    /// this after removing the directory. Conditional removal keeps a pin that
+    /// already moved to a fallback or a concurrently activated version intact.
+    pub fn deactivate_if(&self, model_name: &str, version: &str) {
+        self.active_versions
+            .remove_if(model_name, |_, pinned| pinned == version);
+    }
+
     /// # Errors
     ///
     /// Infallible as written — removing an unknown model or version is a
@@ -619,22 +655,22 @@ impl ModelRegistry {
         self.ensemble_deps
             .remove(&Self::ensemble_deps_key(model_name, version));
 
-        // Step 1: Remove the version from the model entry
-        let mut should_remove_model = false;
-        {
-            let mut entry = match self.models.get_mut(model_name) {
-                Some(e) => e,
-                None => return Ok(()),
-            };
+        // Remove the version and, in the SAME shard critical section, the
+        // whole model entry when it was the last version. A conditional
+        // atomic deletion closes the old window between observing an empty
+        // entry (lock released) and removing it: a concurrent `register`
+        // inserting a new version there was silently erased.
+        //
+        // The strategy-weight key is dropped alongside the version —
+        // otherwise a dead key lingers in the weights map (a dirty read for
+        // direct weight readers).
+        #[cfg(test)]
+        removal_hook::pause_before_entry_removal(model_name);
+        self.models.remove_if_mut(model_name, |_name, entry| {
             entry.versions.remove(version);
-            // Drop the dead strategy-weight key alongside the version —
-            // otherwise the weights map keeps a stale entry for a version
-            // that no longer exists (a dirty read for direct weight readers).
             entry.weights.remove(version);
-            if entry.versions.is_empty() {
-                should_remove_model = true;
-            }
-        }
+            entry.versions.is_empty()
+        });
 
         // Step 2: Handle active version cleanup (no models lock held)
         let active_version = self.active_versions.get(model_name).map(|r| r.clone());
@@ -671,11 +707,6 @@ impl ModelRegistry {
             }
         }
 
-        // Step 3: Remove the model entry entirely if no versions left
-        if should_remove_model {
-            self.models.remove(model_name);
-        }
-
         Ok(())
     }
 
@@ -709,6 +740,20 @@ impl ModelRegistry {
                 mv.capabilities = Some(capabilities);
             }
         }
+    }
+
+    /// The capability intersection currently recorded for a loaded version.
+    /// A replacement worker must narrow this set, never replace it.
+    pub fn capabilities(
+        &self,
+        model_name: &str,
+        version: &str,
+    ) -> Option<crate::domain::CapabilitySet> {
+        self.models
+            .get(model_name)?
+            .versions
+            .get(version)?
+            .capabilities
     }
 
     /// Record the tensor metadata one of a version's workers advertised at
@@ -819,5 +864,89 @@ impl Default for ModelRegistry {
     }
 }
 
+/// Reject a load-completion transition for a version that has been torn
+/// down. `Unloading` means the teardown is in flight; `Failed` is the
+/// terminal load/warmup state that only a fresh register may replace. Both
+/// are non-serving, so a late load must fail rather than resurrect them.
+fn ensure_load_completion_allowed(
+    model_name: &str,
+    version: &str,
+    status: VersionStatus,
+) -> Result<(), AppError> {
+    if matches!(status, VersionStatus::Unloading | VersionStatus::Failed) {
+        return Err(AppError::Internal(format!(
+            "cannot complete load of {model_name}/{version}: version is {status:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Test-only pause point immediately before the atomic conditional delete of
+/// an emptied model entry. A test arms it, registers a new version while
+/// `remove` is parked, and then checks that the new version survived.
+#[cfg(test)]
+mod removal_hook {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// Armed by one test and matched by model name.
+    pub(super) struct Hook {
+        pub model: String,
+        pub reached: Sender<()>,
+        pub release: Receiver<()>,
+    }
+
+    pub(super) static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(super) fn pause_before_entry_removal(model: &str) {
+        let hook = {
+            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(h) if h.model == model => guard.take(),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            let _ = hook.reached.send(());
+            let _ = hook.release.recv();
+        }
+    }
+}
+
+/// Test-only pause point just before `activate_version` writes the active
+/// pin. A test parks activation there and runs a concurrent `remove`; the pin
+/// write must not land after the remove has already decided nothing needs
+/// clearing.
+#[cfg(test)]
+mod activation_hook {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// Armed by one test and matched by model name.
+    pub(super) struct Hook {
+        pub model: String,
+        pub reached: Sender<()>,
+        pub release: Receiver<()>,
+    }
+
+    pub(super) static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(super) fn pause_before_pin(model: &str) {
+        let hook = {
+            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(h) if h.model == model => guard.take(),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            let _ = hook.reached.send(());
+            let _ = hook.release.recv();
+        }
+    }
+}
+
+#[cfg(test)]
+mod removal_concurrency_tests;
 #[cfg(test)]
 mod tests;

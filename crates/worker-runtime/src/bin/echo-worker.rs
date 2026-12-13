@@ -9,6 +9,8 @@
 mod bidi_probe;
 #[path = "echo-worker/cb_probe.rs"]
 mod cb_probe;
+#[path = "echo-worker/decoupled_hold.rs"]
+mod decoupled_hold;
 #[path = "echo-worker/early_return_probe.rs"]
 mod early_return_probe;
 #[path = "echo-worker/stdout_probe.rs"]
@@ -209,7 +211,10 @@ impl Backend for Echo {
                 "unauthorized" => BackendError::unauthorized("unauthorized"),
                 "forbidden" => BackendError::forbidden("forbidden"),
                 "not_found" => BackendError::not_found("not found"),
-                "internal" => BackendError::internal("internal"),
+                // Author-declared 500 (Python `InternalServerError` parity):
+                // `BackendError::internal` is the *unexpected*-failure origin
+                // and its detail is sanitized by the core.
+                "internal" => BackendError::server_error("internal"),
                 "unavailable" => BackendError::unavailable("unavailable"),
                 "not_implemented" => BackendError::not_implemented("capability"),
                 "deadline_exceeded" => BackendError::deadline_exceeded("deadline exceeded"),
@@ -480,19 +485,10 @@ impl Backend for Echo {
     async fn predict_decoupled(
         &self,
         input: Self::Input,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         sender: ResponseSender<Self::Output>,
     ) -> Result<(), BackendError> {
-        // `{"decoupled": n}` controls the pushed chunk count.
-        let count = input
-            .get("decoupled")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .min(64) as usize;
-        for index in 0..count {
-            sender.send(json!({ "chunk": index })).await?;
-        }
-        sender.close().await
+        decoupled_hold::predict_decoupled(self, input, ctx, sender).await
     }
 
     fn bidi_stream(
@@ -835,8 +831,10 @@ impl ChatBackend for EchoOpenAi {
                     delta,
                     finish_reason: finish.map(str::to_string),
                     logprobs: logprobs.clone(),
+                    extra: Default::default(),
                 }],
                 usage,
+                extra: Default::default(),
             })
         };
         let chunks = if has_tools(&request) {
@@ -851,6 +849,7 @@ impl ChatBackend for EchoOpenAi {
                             "type": "function",
                             "function": {"name": "lookup", "arguments": ""}
                         })]),
+                        extra: Default::default(),
                     },
                     None,
                     None,
@@ -863,6 +862,7 @@ impl ChatBackend for EchoOpenAi {
                             "index": 0,
                             "function": {"arguments": "{\"q\":\"hi\"}"}
                         })]),
+                        extra: Default::default(),
                     },
                     Some("tool_calls"),
                     Some(ChatUsage::new(1, 2)),
@@ -883,6 +883,7 @@ impl ChatBackend for EchoOpenAi {
                             role: None,
                             content: Some(content.to_string()),
                             tool_calls: None,
+                            extra: Default::default(),
                         },
                         (index == 1).then_some("stop"),
                         (index == 1).then(|| ChatUsage::new(1, 2)),

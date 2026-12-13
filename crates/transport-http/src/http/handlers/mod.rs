@@ -32,7 +32,6 @@ fn status_family(status_code: i32) -> &'static str {
 /// into a standardized `AppError::InvalidRequestBody` response.
 pub struct ApiJson<T>(pub T);
 
-#[axum::async_trait]
 impl<S, T> axum::extract::FromRequest<S> for ApiJson<T>
 where
     S: Send + Sync,
@@ -58,7 +57,6 @@ where
 /// into a standardized `AppError::InvalidQueryParam` response.
 pub struct ApiQuery<T>(pub T);
 
-#[axum::async_trait]
 impl<S, T> axum::extract::FromRequestParts<S> for ApiQuery<T>
 where
     S: Send + Sync,
@@ -160,7 +158,6 @@ pub(crate) trait HasBodyLimit {
     fn max_body_bytes(&self) -> usize;
 }
 
-#[axum::async_trait]
 impl<S> axum::extract::FromRequest<S> for ApiBody
 where
     S: Send + Sync + HasBodyLimit,
@@ -247,7 +244,7 @@ where
                 let total = crate::protocol::kserve_codec::triton_binary_tail_sum(&bytes[..n])
                     .map_err(|message| pe(protocol, AppError::InvalidRequestBody(message)))?;
                 let tail_len = bytes.len() - n;
-                if total as usize != tail_len {
+                if !crate::protocol::kserve_codec::tail_len_matches(total, tail_len) {
                     return Err(pe(
                         protocol,
                         AppError::InvalidRequestBody(format!(
@@ -361,6 +358,8 @@ pub mod stats;
 pub use stats::*;
 pub mod logging;
 pub use logging::*;
+pub mod logs;
+pub use logs::*;
 
 #[cfg(test)]
 mod tests;

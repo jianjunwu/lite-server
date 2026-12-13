@@ -367,6 +367,124 @@ class TestCollectMetrics:
         return Dummy()
 
 
+class TestTokenUsageMetrics:
+    """report_token_usage / report_kv_cache_utilization + drain semantics."""
+
+    def _make_api(self):
+        from lite_server.api import LitAPI
+
+        class Dummy(LitAPI):
+            def setup(self, device): pass
+            def predict(self, x): return x
+
+        return Dummy()
+
+    def test_input_keeps_latest_and_output_accumulates(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_token_usage(input_tokens=10, output_tokens=1)
+        api.report_token_usage(output_tokens=2)
+        api.report_token_usage(input_tokens=12)
+
+        m = collect_metrics(api)
+        assert m.HasField("input_tokens")
+        assert m.input_tokens == 12
+        assert m.HasField("output_tokens")
+        assert m.output_tokens == 3
+
+    def test_none_and_negative_values_are_ignored(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_token_usage(input_tokens=None, output_tokens=None)
+        api.report_token_usage(input_tokens=-1, output_tokens=-5)
+        assert collect_metrics(api) is None
+
+    def test_reported_zero_keeps_presence(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_token_usage(input_tokens=0, output_tokens=0)
+
+        m = collect_metrics(api)
+        assert m.HasField("input_tokens") and m.input_tokens == 0
+        assert m.HasField("output_tokens") and m.output_tokens == 0
+
+    def test_absent_usage_stays_absent_in_proto(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        g = api.register_metric("g", "gauge")
+        api.report_metric(g, 1.0)
+
+        m = collect_metrics(api)
+        assert not m.HasField("input_tokens")
+        assert not m.HasField("output_tokens")
+        assert not m.HasField("kv_cache_utilization")
+
+    def test_drain_clears_token_usage(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_token_usage(input_tokens=1, output_tokens=2)
+        assert collect_metrics(api) is not None
+        assert api._reported_input_tokens is None
+        assert api._reported_output_tokens is None
+        assert collect_metrics(api) is None
+
+    def test_kv_cache_utilization_clamped_and_drained(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_kv_cache_utilization(1.5)
+        assert collect_metrics(api).kv_cache_utilization == 1.0
+
+        api.report_kv_cache_utilization(-0.5)
+        assert collect_metrics(api).kv_cache_utilization == 0.0
+
+        api.report_kv_cache_utilization(0.42)
+        m = collect_metrics(api)
+        assert m.HasField("kv_cache_utilization")
+        assert abs(m.kv_cache_utilization - 0.42) < 1e-6
+        assert collect_metrics(api) is None
+
+    def test_kv_cache_none_and_nan_are_ignored(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_kv_cache_utilization(None)
+        api.report_kv_cache_utilization(float("nan"))
+        assert collect_metrics(api) is None
+
+    def test_token_usage_alone_produces_metrics(self):
+        from lite_server.pipeline import collect_metrics
+
+        api = self._make_api()
+        api.report_token_usage(output_tokens=4)
+        m = collect_metrics(api)
+        assert m is not None
+        assert not m.HasField("input_tokens")
+        assert m.output_tokens == 4
+
+    def test_concurrent_reports_are_thread_safe(self):
+        import threading
+
+        api = self._make_api()
+
+        def report() -> None:
+            for _ in range(100):
+                api.report_token_usage(output_tokens=1)
+
+        threads = [threading.Thread(target=report) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert api._reported_output_tokens == 400
+
+
 class TestUnwrapResponse:
     """_unwrap_response: extract body and headers from after_encode_response result."""
 

@@ -105,8 +105,11 @@ fn cb_harness(override_body: Option<Value>) -> CbHarness {
             ..Default::default()
         },
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     });
@@ -376,8 +379,11 @@ fn cb_prefill_fault_harness() -> (
             ..Default::default()
         },
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(Some(CbState::default())),
         openai: None,
     });
@@ -476,6 +482,46 @@ async fn cb_add_prefill_error_replies_once_and_leaves_no_sequence() {
     assert!(
         !rx.try_recv().is_ok(),
         "the error travels as the single add reply, never as a loop frame"
+    );
+}
+
+#[tokio::test]
+async fn cb_add_duplicate_uid_is_rejected_and_keeps_the_live_sequence() {
+    let (state, _outbound, _rx) = cb_prefill_fault_harness();
+
+    let first = state
+        .handle_cb_add(
+            "cb-dup".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 1}"#),
+            },
+        )
+        .await;
+    assert!(matches!(first, Outcome::Consumed), "first add registers");
+
+    // A second add for the same uid must not replace the live sequence: the
+    // overwrite would drop its backend prefill state with no teardown path.
+    let outcome = state
+        .handle_cb_add(
+            "cb-dup".to_string(),
+            None,
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"max_tokens": 2}"#),
+            },
+        )
+        .await;
+    let single = cb_single_of(outcome);
+    assert_eq!(single.status_code, 400);
+    let body: Value = serde_json::from_slice(&single.data).expect("error body JSON");
+    assert_eq!(body["error"]["code"], "duplicate_sequence");
+
+    let guard = state.cb.lock().await;
+    let cb = guard.as_ref().expect("cb state");
+    assert_eq!(cb.active.len(), 1, "the live sequence must survive");
+    assert!(
+        cb.active.get("cb-dup").expect("live sequence").prefilled,
+        "the surviving sequence keeps its prefilled state"
     );
 }
 

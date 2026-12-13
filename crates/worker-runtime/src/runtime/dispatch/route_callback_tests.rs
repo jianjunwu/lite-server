@@ -343,8 +343,11 @@ fn route_harness(
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(None),
         openai: None,
     });

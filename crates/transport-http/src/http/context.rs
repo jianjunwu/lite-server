@@ -60,7 +60,6 @@ impl HttpProtocolHint {
 
 /// Handler/extractor-side hint extractor: prefer the middleware-filled value;
 /// without middleware, derive it from the parts by the same rule.
-#[axum::async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for HttpProtocolHint {
     type Rejection = std::convert::Infallible;
 
@@ -116,7 +115,6 @@ impl std::ops::Deref for HttpContext {
 /// Handler-side extractor: prefers the context filled by the middleware; when
 /// there is none (unit tests that mount the handler directly) it synthesizes one
 /// by the same rules, so handlers never panic.
-#[axum::async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for HttpContext {
     type Rejection = std::convert::Infallible;
 

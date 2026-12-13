@@ -47,7 +47,7 @@ fn test_app_state(repo_path: std::path::PathBuf, config: Config) -> Arc<AppState
 fn upload_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(
-            "/v2/repository/models/:model_name/versions/:version/upload",
+            "/v2/repository/models/{model_name}/versions/{version}/upload",
             axum::routing::post(upload_model_handler),
         )
         .with_state(state)

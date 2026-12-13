@@ -17,6 +17,7 @@ tests cannot catch a concurrent send/recv on the same socket, which is
 undefined behaviour in ZeroMQ.
 """
 
+import collections
 import json
 import logging
 import queue
@@ -27,7 +28,7 @@ import pytest
 import zmq
 
 from lite_server.api import LitAPI
-from lite_server.proto import Request, Response
+from lite_server.proto import BatchItem, BatchRequest, Request, Response
 from lite_server.worker.cb_loop import CBLoop
 
 log = logging.getLogger("test_cb_loop_lifecycle")
@@ -321,6 +322,54 @@ class TestCBExceptionCleanup:
         _join(runner, 3.0)
         assert cb._step_thread is not None and not cb._step_thread.is_alive()
         assert cb.loop.is_closed()
+
+
+# ---------------------------------------------------------------------------
+# Batch request defense
+# ---------------------------------------------------------------------------
+
+def _bare_cb_loop():
+    """Build a CBLoop without starting its threads.
+
+    ``_dispatch_request`` only touches the outbound queue and the stop event
+    for non-batch branches, so a bare instance is enough to drive the frame it
+    produces without a socket, model, or event loop.
+    """
+    cb = object.__new__(CBLoop)
+    cb.log = log
+    cb._stop = threading.Event()
+    cb._outbound = queue.Queue()
+    cb._pending_send = collections.deque()
+    cb._wakeup_send = None
+    return cb
+
+
+class TestCBBatchRequestDefense:
+    def test_batch_request_gets_one_501_item_per_uid(self):
+        """A CB worker cannot consume the protocol Batch shape, so a batch it
+        receives must fail fast per item instead of leaving every waiter to
+        time out. The items carry "internal" origin so the core does not score
+        this as a sick worker and eject it."""
+        cb = _bare_cb_loop()
+        request = Request(
+            uid="batch-1",
+            batch=BatchRequest(items=[BatchItem(uid="a"), BatchItem(uid="b")]),
+        )
+
+        cb._dispatch_request(request.SerializeToString())
+
+        raw = cb._outbound.get_nowait()
+        resp = Response()
+        resp.ParseFromString(raw)
+        assert resp.uid == "batch-1"
+        assert resp.HasField("batch")
+        assert [item.uid for item in resp.batch.items] == ["a", "b"]
+        for item in resp.batch.items:
+            assert item.data == b""
+            assert item.status_code == 501
+            assert item.status.code == "Error"
+            assert item.status.message
+            assert item.error_origin == "internal"
 
 
 # ---------------------------------------------------------------------------

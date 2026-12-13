@@ -1,6 +1,8 @@
 use super::*;
 use crate::inference_queue::recycle::record_dispatch_fields;
 
+mod cancel;
+mod error_origin;
 mod retry_recovery;
 mod seq_conflict;
 mod seq_lifecycle;
@@ -866,7 +868,7 @@ async fn batch_aggregate_metrics_are_recorded_once_not_per_item() {
     let series = output
         .lines()
         .find(|l| {
-            l.starts_with("lite_server_tokens_generated_total")
+            l.starts_with("liteserver_tokens_generated_total")
                 && l.contains("model=\"batch_metrics_once\"")
         })
         .unwrap_or_else(|| panic!("tokens_generated series must exist:\n{output}"));
@@ -909,7 +911,7 @@ async fn single_response_metrics_still_reach_the_waiter() {
     let output = crate::metrics::prometheus::gather_metrics();
     assert!(
         !output.lines().any(|l| {
-            l.starts_with("lite_server_tokens_generated_total")
+            l.starts_with("liteserver_tokens_generated_total")
                 && l.contains("model=\"single_metrics_waiter\"")
         }),
         "dispatch must not record single-response metrics; the waiter owns them"
@@ -1148,4 +1150,37 @@ async fn kserve_mapped_priorities_queue_behind_default_traffic() {
     assert_eq!(rx.recv().await.unwrap().uid, "default");
     assert_eq!(rx.recv().await.unwrap().uid, "triton-2");
     assert_eq!(rx.recv().await.unwrap().uid, "triton-3");
+}
+
+/// A successful rolling-recycle signal records the recycle counter with the
+/// closed "rolling_recycle" reason, so operators can alert on churn.
+#[tokio::test]
+async fn rolling_recycle_records_counter_and_signals_respawn() {
+    let transport = Arc::new(FakeTransport::default());
+    let mut dispatch = test_dispatch(vec![transport], "recycle_metric");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    dispatch.respawn_tx = Some(tx);
+    let dispatch = Arc::new(dispatch);
+    let counter = || {
+        crate::metrics::prometheus::WORKER_RECYCLES_TOTAL
+            .with_label_values(&["recycle_metric", "1", "rolling_recycle"])
+            .get()
+    };
+    let before = counter();
+
+    crate::inference_queue::recycle::recycle_worker(
+        dispatch.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        0,
+    )
+    .await;
+
+    let signal = rx.try_recv().expect("recycle must signal a respawn");
+    assert_eq!(signal.reason, "rolling_recycle");
+    assert!(signal.graceful);
+    assert_eq!(
+        counter(),
+        before + 1.0,
+        "the recycle counter must advance once"
+    );
 }

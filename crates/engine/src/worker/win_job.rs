@@ -2,42 +2,72 @@
 
 //! Per-worker process-tree supervision.
 //!
-//! Unix detaches each worker into its own process group and relies on
-//! SIGKILL via `kill_on_drop` (which crosses process groups), so no extra
-//! tree object exists there. Windows has no equivalent: `kill_on_drop` maps
-//! to `TerminateProcess` on the direct child only, so a worker's descendants
-//! (model servers, dataloader subprocesses) would outlive both the worker
-//! and the core. A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-//! closes that gap: the core owns the only handle, so the worker tree dies
-//! when the handle is closed — explicitly on kill paths, and implicitly by
-//! the OS when the core process exits for any reason (panic, abort,
-//! TerminateProcess), which `kill_on_drop` cannot cover because tokio's
-//! drop-based reaping never runs then.
+//! `kill_on_drop` maps to SIGKILL/TerminateProcess on the DIRECT child only,
+//! so a worker's descendants (model servers, dataloader subprocesses) would
+//! outlive both the worker and the core unless something supervises the tree.
+//!
+//! Unix: each worker is spawned as its own process-group leader
+//! (`process_group(0)`), and the guard records that group. Signalling `-pgid`
+//! reaches the worker and every descendant that stayed in the group; it runs
+//! on explicit kill paths, after a natural exit (a crashed worker may have
+//! forked helpers), and from the guard's `Drop` as the backstop.
+//!
+//! Windows: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes the
+//! same gap. The core owns the only handle, so the worker tree dies when the
+//! handle is closed — explicitly on kill paths, and implicitly by the OS when
+//! the core process exits for any reason (panic, abort, TerminateProcess),
+//! which `kill_on_drop` cannot cover because tokio's drop-based reaping never
+//! runs then.
 
 #[cfg(not(windows))]
 mod imp {
-    /// Unix no-op guard: process-group detach plus SIGKILL-on-drop already
-    /// provide the supervision a Job Object adds on Windows, so this type
-    /// only exists to keep the call sites platform-uniform.
+    /// Owns the worker's process-group id and signals the whole group.
+    ///
+    /// `kill_on_drop` alone only SIGKILLs the direct child; descendants that
+    /// stay in the group (the default for fork/exec'd helpers) need the
+    /// negative-pid signal handled here.
     #[derive(Debug)]
     pub(crate) struct WorkerJobGuard {
-        _private: (),
+        /// Process-group id, which equals the worker's pid because the launch
+        /// spec starts it with `process_group(0)`.
+        pgid: i32,
     }
 
     impl WorkerJobGuard {
-        /// No-op on Unix: there is no tree object to attach. Always succeeds.
+        /// Record the child's pid as the group to supervise later. A child
+        /// without an id is already reaped (nothing left to supervise), so
+        /// attach degrades to `None`.
         pub(crate) fn attach(
-            _child: &tokio::process::Child,
+            child: &tokio::process::Child,
             _model_name: &str,
             _version: &str,
             _worker_id: u32,
         ) -> Option<Self> {
-            Some(Self { _private: () })
+            child.id().map(|pid| Self { pgid: pid as i32 })
         }
 
-        /// No-op on Unix: the monitor's `child.kill()` (SIGKILL) is the kill
-        /// path, unchanged.
-        pub(crate) fn terminate_tree(&self) {}
+        /// SIGKILL every process in the worker's process group.
+        ///
+        /// Best-effort and idempotent: an already-empty group returns ESRCH,
+        /// which is the normal repeated-call case (explicit termination,
+        /// natural-exit cleanup, then the guard's Drop).
+        pub(crate) fn terminate_tree(&self) {
+            // SAFETY: a negative pid signals the process group; SIGKILL cannot
+            // be handled or ignored. A missing group (ESRCH) needs no action.
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    impl Drop for WorkerJobGuard {
+        fn drop(&mut self) {
+            // The monitor drops the guard after the direct child is reaped;
+            // descendants may still be alive (natural crash, OOM kill), so the
+            // group is signalled here too. A preceding explicit kill is
+            // repeated harmlessly.
+            self.terminate_tree();
+        }
     }
 }
 
@@ -197,15 +227,18 @@ pub(crate) fn close_job(job: Option<WorkerJobGuard>) {
     drop(job);
 }
 
-/// Unix has no job handle to close; the no-op guard can simply go away.
+/// Unix has no job handle; dropping the guard signals the process group
+/// (the natural-exit cleanup for descendants the dead worker left behind).
 #[cfg(not(windows))]
-pub(crate) fn close_job(_job: Option<WorkerJobGuard>) {}
+pub(crate) fn close_job(job: Option<WorkerJobGuard>) {
+    drop(job);
+}
 
 /// A spawned worker child bundled with its process-tree guard.
 ///
 /// Bundling makes "the guard rides wherever the child goes" structural: the
 /// monitor cannot be handed a child without its guard, and dropping the
-/// bundle (load-error unwinding, failed handshakes) releases the job after
+/// bundle (load-error unwinding, failed handshakes) releases the guard after
 /// the child's `kill_on_drop`, so the whole tree dies instead of just the
 /// direct child.
 pub(crate) struct SupervisedChild {
@@ -215,8 +248,8 @@ pub(crate) struct SupervisedChild {
 
 impl SupervisedChild {
     /// Wrap a freshly spawned child, attaching tree supervision (a Windows
-    /// Job Object; a Unix no-op). An attach failure is logged by
-    /// `WorkerJobGuard::attach` and degrades to the direct-child
+    /// Job Object or a Unix process-group guard). An attach failure is logged
+    /// by `WorkerJobGuard::attach` and degrades to the direct-child
     /// `kill_on_drop` fallback.
     pub(crate) fn supervise(
         child: tokio::process::Child,
@@ -261,9 +294,10 @@ impl SupervisedChild {
     }
 }
 
-/// Terminate the whole supervised tree when a guard is active; no-op
-/// otherwise (Unix, or a logged Windows assignment failure). The monitor's
-/// direct-child kill stays the universal fallback after this.
+/// Terminate the whole supervised tree when a guard is active; no-op when the
+/// guard is absent (a logged Windows assignment failure). On Unix this signals
+/// the worker's process group; on Windows it terminates the Job Object. The
+/// monitor's direct-child kill stays the universal fallback after this.
 pub(crate) fn terminate_tree(job: Option<&WorkerJobGuard>) {
     if let Some(job) = job {
         job.terminate_tree();
@@ -296,15 +330,15 @@ mod tests {
             .expect("spawn long-running child")
     }
 
-    /// Attach must never fail hard: on Unix it is a no-op guard, on Windows
-    /// a failure must degrade to None (kill_on_drop fallback) instead of an
-    /// error that would break the spawn path.
+    /// Attach must never fail hard: on Unix a fresh child always has a pid to
+    /// record, on Windows a failure must degrade to None (kill_on_drop
+    /// fallback) instead of an error that would break the spawn path.
     #[tokio::test]
     async fn attach_never_fails_the_spawn_path() {
         let mut child = long_running_child();
         let guard = WorkerJobGuard::attach(&child, "test_model", "1", 0);
         #[cfg(unix)]
-        assert!(guard.is_some(), "the Unix no-op guard always attaches");
+        assert!(guard.is_some(), "the Unix guard records the child's pid");
         #[cfg(windows)]
         assert!(
             guard.is_some(),
@@ -313,21 +347,122 @@ mod tests {
         let _ = child.kill().await;
     }
 
-    /// Dropping the guard must not disturb the platform behavior contract:
-    /// on Unix (no job semantics) the child keeps running; on Windows the
-    /// kill-on-close semantics are covered by the dedicated test below.
+    /// Unique per-test pid-file path so parallel runs never share state.
+    #[cfg(unix)]
+    fn unique_pid_file(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "lite-server-{tag}-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    /// A worker-shaped tree: `sh` is the process-group leader, backgrounds a
+    /// `sleep` grandchild, records its pid, then waits — mirroring a model
+    /// worker that forks dataloaders/helpers into its own group.
+    #[cfg(unix)]
+    fn long_running_tree(pid_file: &std::path::Path) -> tokio::process::Child {
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 300 & echo $! > '{}'; wait",
+                pid_file.display()
+            ))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .expect("spawn process tree")
+    }
+
+    #[cfg(unix)]
+    async fn grandchild_pid(pid_file: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(pid_file) {
+                if let Ok(pid) = contents.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild pid file never appeared"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes existence; ESRCH means the pid is gone.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Wait (bounded) for `pid` to disappear; kills it on failure so a failing
+    /// test never leaks the process it spawned.
+    #[cfg(unix)]
+    async fn assert_pid_gone(pid: i32, context: &str) {
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while pid_alive(pid) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if !gone {
+            // SAFETY: best-effort cleanup of our own descendant.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(gone, "grandchild pid {pid} survived {context}");
+    }
+
+    /// Explicit tree termination must reach descendants that `child.kill()`
+    /// misses: the worker's forked helpers stay in its process group, not in
+    /// the direct-child handle.
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_the_noop_guard_leaves_the_child_running() {
-        let mut child = long_running_child();
-        {
-            let _guard = WorkerJobGuard::attach(&child, "test_model", "1", 0);
-        }
-        assert!(
-            child.try_wait().expect("try_wait").is_none(),
-            "the Unix no-op guard must not kill the child on drop"
-        );
-        let _ = child.kill().await;
+    async fn terminate_tree_kills_child_and_grandchild() {
+        let pid_file = unique_pid_file("job-tree-terminate");
+        let _ = std::fs::remove_file(&pid_file);
+        let mut child = long_running_tree(&pid_file);
+        let guard = WorkerJobGuard::attach(&child, "test_model", "1", 0)
+            .expect("the Unix guard records the process group");
+        let grandchild = grandchild_pid(&pid_file).await;
+
+        guard.terminate_tree();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("direct child must die with its group")
+            .expect("wait on direct child");
+        assert_pid_gone(grandchild, "terminate_tree").await;
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// Dropping the guard must clean up descendants too: the monitor closes it
+    /// after a natural exit, when no explicit terminate_tree ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_guard_kills_child_and_grandchild() {
+        let pid_file = unique_pid_file("job-tree-drop");
+        let _ = std::fs::remove_file(&pid_file);
+        let mut child = long_running_tree(&pid_file);
+        let guard = WorkerJobGuard::attach(&child, "test_model", "1", 0)
+            .expect("the Unix guard records the process group");
+        let grandchild = grandchild_pid(&pid_file).await;
+
+        drop(guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("direct child must die when the guard drops")
+            .expect("wait on direct child");
+        assert_pid_gone(grandchild, "guard drop").await;
+        let _ = std::fs::remove_file(&pid_file);
     }
 
     /// KILL_ON_JOB_CLOSE: dropping the guard kills the whole tree — the

@@ -2,6 +2,7 @@
 // keep both files under the line ratchet. Included by `mod tests` there.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::stream::BoxStream;
@@ -18,6 +19,10 @@ use worker_sdk::wire::WorkerResponse;
 /// chunk — the wire shape of a model wrapping up inside a grace window.
 struct Probe {
     release: Arc<Notify>,
+    /// Backend entry-point counters: a cancel that wins the race against an
+    /// open must leave these at zero (the runtime never starts user code).
+    stream_predict_calls: Arc<AtomicUsize>,
+    predict_decoupled_calls: Arc<AtomicUsize>,
     /// Model-held sender clones, stashed so tests can push after the
     /// runtime reclaimed the stream.
     decoupled_stash: Arc<Mutex<Option<ResponseSender<Value>>>>,
@@ -79,6 +84,7 @@ impl Backend for Probe {
         input: Self::Input,
         ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<Self::Output, BackendError>> {
+        self.stream_predict_calls.fetch_add(1, Ordering::SeqCst);
         let gate = input
             .get("gate")
             .and_then(Value::as_str)
@@ -126,6 +132,7 @@ impl Backend for Probe {
         ctx: &RequestContext,
         sender: ResponseSender<Self::Output>,
     ) -> Result<(), BackendError> {
+        self.predict_decoupled_calls.fetch_add(1, Ordering::SeqCst);
         *self.decoupled_stash.lock().unwrap() = Some(sender.clone());
         let gate = input
             .get("gate")
@@ -141,6 +148,15 @@ impl Backend for Probe {
                 }
             }
             "token" => ctx.cancellation.cancelled().await,
+            // Keeps producing past any reasonable deadline, deliberately
+            // ignoring the cancellation token: only a deadline check in the
+            // driver loop can cut it.
+            "trickle" => {
+                for index in 0..100u64 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = sender.send(json!({ "trickle": index })).await;
+                }
+            }
             _ => {}
         }
         // Best-effort tail: after a forced cancel the sender is closed and
@@ -273,6 +289,7 @@ impl Drop for DropNote {
 /// again, so only an interruptible runtime wait can reclaim the stream.
 struct OpenAiProbe {
     drops: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    chat_stream_calls: Arc<AtomicUsize>,
 }
 
 fn openai_gate(extra: &serde_json::Map<String, Value>) -> String {
@@ -295,12 +312,47 @@ fn chat_chunk(content: &str) -> worker_protocol::ChatChunk {
                 role: None,
                 content: Some(content.to_string()),
                 tool_calls: None,
+                extra: serde_json::Map::new(),
             },
             finish_reason: None,
             logprobs: None,
+            extra: serde_json::Map::new(),
         }],
         usage: None,
+        extra: serde_json::Map::new(),
     }
+}
+
+/// A chunk carrying the vendor extensions a provider may emit at every level:
+/// delta fields, the choice, the chunk top level, and usage detail maps.
+fn extension_chunk() -> worker_protocol::ChatChunk {
+    let mut chunk = chat_chunk("extended");
+    let choice = &mut chunk.choices[0];
+    choice
+        .delta
+        .extra
+        .insert("reasoning_content".to_string(), json!("because"));
+    choice
+        .delta
+        .extra
+        .insert("refusal".to_string(), Value::Null);
+    choice
+        .extra
+        .insert("service_tier".to_string(), json!("default"));
+    chunk
+        .extra
+        .insert("system_fingerprint".to_string(), json!("fp_123"));
+    let mut usage = worker_protocol::ChatUsage::new(2, 4);
+    usage.extra.insert(
+        "prompt_tokens_details".to_string(),
+        json!({"cached_tokens": 1}),
+    );
+    usage.extra.insert(
+        "completion_tokens_details".to_string(),
+        json!({"reasoning_tokens": 3}),
+    );
+    chunk.usage = Some(usage);
+    chunk
 }
 
 fn completion_chunk(text: &str) -> worker_protocol::CompletionChunk {
@@ -322,10 +374,27 @@ fn completion_chunk(text: &str) -> worker_protocol::CompletionChunk {
 impl worker_backend::chat::ChatBackend for OpenAiProbe {
     fn chat<'a>(
         &'a self,
-        _request: ChatRequest,
+        request: ChatRequest,
         _ctx: &'a RequestContext,
     ) -> worker_backend::chat::OpenAiFuture<'a, worker_protocol::ChatResponse> {
-        async { Err(BackendError::not_implemented("chat")) }.boxed()
+        async move {
+            let usage = request
+                .extra
+                .get("usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                .then(|| worker_protocol::ChatUsage::new(3, 5));
+            Ok(worker_protocol::ChatResponse {
+                id: "chatcmpl-1".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "echo".to_string(),
+                choices: Vec::new(),
+                usage,
+                extra: serde_json::Map::new(),
+            })
+        }
+        .boxed()
     }
 
     fn chat_stream<'a>(
@@ -333,6 +402,7 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
         request: ChatRequest,
         ctx: &'a RequestContext,
     ) -> BoxStream<'a, Result<worker_protocol::ChatChunk, BackendError>> {
+        self.chat_stream_calls.fetch_add(1, Ordering::SeqCst);
         let gate = openai_gate(&request.extra);
         let token = ctx.cancellation.clone();
         let note = DropNote {
@@ -347,6 +417,16 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
                     1 if gate == "token" => {
                         token.cancelled().await;
                         Some((Ok(chat_chunk("late")), (2, gate, token, note)))
+                    }
+                    1 if gate == "usage" => Some((
+                        Ok(worker_protocol::ChatChunk {
+                            usage: Some(worker_protocol::ChatUsage::new(3, 5)),
+                            ..chat_chunk("done")
+                        }),
+                        (2, gate, token, note),
+                    )),
+                    1 if gate == "extensions" => {
+                        Some((Ok(extension_chunk()), (2, gate, token, note)))
                     }
                     1 if gate == "park" => {
                         futures::future::pending::<()>().await;
@@ -392,6 +472,9 @@ struct Harness {
     closes: UnboundedReceiver<StreamCloseReason>,
     openai_drops: UnboundedReceiver<&'static str>,
     release: Arc<Notify>,
+    stream_predict_calls: Arc<AtomicUsize>,
+    predict_decoupled_calls: Arc<AtomicUsize>,
+    chat_stream_calls: Arc<AtomicUsize>,
     decoupled_stash: Arc<Mutex<Option<ResponseSender<Value>>>>,
     bidi_stash: Arc<Mutex<Option<BidiSender<Value>>>>,
     bidi_close_calls: Arc<Mutex<usize>>,
@@ -409,6 +492,9 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
     let release = Arc::new(Notify::new());
     let (close_tx, closes) = tokio::sync::mpsc::unbounded_channel();
     let (drop_tx, openai_drops) = tokio::sync::mpsc::unbounded_channel();
+    let stream_predict_calls = Arc::new(AtomicUsize::new(0));
+    let predict_decoupled_calls = Arc::new(AtomicUsize::new(0));
+    let chat_stream_calls = Arc::new(AtomicUsize::new(0));
     let decoupled_stash = Arc::new(Mutex::new(None));
     let bidi_stash = Arc::new(Mutex::new(None));
     let bidi_close_calls = Arc::new(Mutex::new(0));
@@ -419,6 +505,8 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
     let state = Arc::new(RuntimeState {
         backend: Arc::new(tokio::sync::RwLock::new(Probe {
             release: release.clone(),
+            stream_predict_calls: stream_predict_calls.clone(),
+            predict_decoupled_calls: predict_decoupled_calls.clone(),
             decoupled_stash: decoupled_stash.clone(),
             bidi_stash: bidi_stash.clone(),
             bidi_close_calls: bidi_close_calls.clone(),
@@ -429,10 +517,16 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         metrics: MetricsHandle::default(),
         config: worker_sdk::context::WorkerConfig::default(),
         streams: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
+        cancel_tombstones: Default::default(),
         pending_commands: Mutex::new(HashMap::new()),
-        opening: Mutex::new(HashSet::new()),
+        opening: Mutex::new(HashMap::new()),
+        grace_tasks: Default::default(),
         cb: tokio::sync::Mutex::new(None),
-        openai: Some(Arc::new(OpenAiProbe { drops: drop_tx })),
+        openai: Some(Arc::new(OpenAiProbe {
+            drops: drop_tx,
+            chat_stream_calls: chat_stream_calls.clone(),
+        })),
     });
     let (outbound, frames, zmq_context) = crate::runtime::outbound::test_channel(64);
     Harness {
@@ -442,6 +536,9 @@ fn harness_with(extra: Vec<Arc<dyn Callback<Probe>>>) -> Harness {
         closes,
         openai_drops,
         release,
+        stream_predict_calls,
+        predict_decoupled_calls,
+        chat_stream_calls,
         decoupled_stash,
         bidi_stash,
         bidi_close_calls,
@@ -906,6 +1003,38 @@ async fn chat_stream_cancel_between_chunks_emits_no_late_frames() {
     // The backend stream yields one more chunk after the token flips; a
     // cancelled stream must ship neither it nor a Done.
     assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn chat_stream_forwards_vendor_extension_fields() {
+    let mut h = harness();
+    spawn_open_with_meta(
+        &h,
+        "c1",
+        json!({"gate": "extensions"}),
+        open_meta(Some("chat"), None),
+    );
+    // The opening backend chunk is forwarded verbatim.
+    let first = recv_chunk(&mut h.frames).await;
+    assert_eq!(first["choices"][0]["delta"]["content"], json!("zero"));
+
+    let extended = recv_chunk(&mut h.frames).await;
+    let delta = &extended["choices"][0]["delta"];
+    assert_eq!(delta["content"], json!("extended"));
+    assert_eq!(delta["reasoning_content"], json!("because"));
+    assert!(delta["refusal"].is_null());
+    assert_eq!(extended["choices"][0]["service_tier"], json!("default"));
+    assert_eq!(extended["system_fingerprint"], json!("fp_123"));
+    assert_eq!(
+        extended["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(1)
+    );
+    assert_eq!(
+        extended["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        json!(3)
+    );
+    assert_eq!(extended["usage"]["total_tokens"], json!(6));
+    recv_done(&mut h.frames).await;
 }
 
 #[tokio::test]

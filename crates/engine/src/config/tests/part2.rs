@@ -753,6 +753,28 @@ fn test_negative_float_tunable_is_rejected_at_config_boundary() {
 }
 
 #[test]
+fn decoupled_idle_timeout_secs_is_validated_before_duration_conversion() {
+    // `server.decoupled_idle_timeout_secs` reaches `Duration::from_secs_f32`
+    // in the gRPC startup path; an infinite/negative value panics there. It
+    // must be rejected at the config boundary like every other duration.
+    let mut cfg = Config::default();
+    cfg.server.decoupled_idle_timeout_secs = f32::INFINITY;
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("decoupled_idle_timeout_secs"),
+        "validation should name the offending field; got: {err}"
+    );
+
+    cfg.server.decoupled_idle_timeout_secs = -1.0;
+    assert!(cfg.validate().is_err());
+
+    // 0 means "disabled" and stays valid.
+    cfg.server.decoupled_idle_timeout_secs = 0.0;
+    assert!(cfg.validate().is_ok());
+    assert!(Config::default().validate().is_ok());
+}
+
+#[test]
 fn model_config_rejects_devices_zero_to_avoid_spawn_loop_panic() {
     // `devices: 0` passes ModelConfig::validate() today,
     // but worker/lifecycle.rs:247 computes `worker_id % devices` inside the
@@ -1125,4 +1147,41 @@ fn validation_error_names_the_offending_field() {
     let err = cfg.validate().unwrap_err();
     assert_eq!(err.field(), Some("server.timeout"));
     assert!(err.to_string().contains("server.timeout"), "{err}");
+}
+
+#[test]
+fn logging_format_defaults_to_text_and_parses_json() {
+    assert_eq!(Config::default().logging.format, LogFormat::Text);
+    let parsed: Config = serde_yaml::from_str("logging:\n  format: json\n").unwrap();
+    assert_eq!(parsed.logging.format, LogFormat::Json);
+    assert!(
+        serde_yaml::from_str::<Config>("logging:\n  format: logfmt\n").is_err(),
+        "unknown log formats must fail fast at parse time"
+    );
+}
+
+#[test]
+fn cli_log_format_override_wins() {
+    let mut cfg = Config::default();
+    cfg.apply_overrides(&CliOverrides {
+        log_format: Some("json".to_string()),
+        ..CliOverrides::default()
+    });
+    assert_eq!(cfg.logging.format, LogFormat::Json);
+
+    cfg.apply_overrides(&CliOverrides {
+        log_format: Some("text".to_string()),
+        ..CliOverrides::default()
+    });
+    assert_eq!(cfg.logging.format, LogFormat::Text);
+}
+
+#[test]
+fn readiness_policy_defaults_to_any_and_parses_all() {
+    assert_eq!(
+        Config::default().health.readiness_policy,
+        ReadinessPolicy::Any
+    );
+    let parsed: Config = serde_yaml::from_str("health:\n  readiness_policy: all\n").unwrap();
+    assert_eq!(parsed.health.readiness_policy, ReadinessPolicy::All);
 }

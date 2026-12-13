@@ -282,8 +282,8 @@ model_repository:
 | [CLI 参考](docs/zh/cli.md) | 全部 CLI 命令与参数 |
 | [迁移指南](docs/zh/migration.md) | 破坏性变更与升级路径 |
 | [流式](docs/streaming.md) | 双向流式（WS `/stream`、h2 `/bidi`）、decoupled 流式（SSE `/decoupled`、WS `/decoupled-stream`） |
-| [协议兼容](docs/protocol.md) | Raw Bytes / Tensor 请求、Triton Binary 扩展、openai-compact、与 KServe V2 / Triton 的已知偏差 |
-| [可观测性](docs/observability.md) | Prometheus 指标参考、OpenTelemetry |
+| [协议兼容](docs/zh/protocol.md) | Raw Bytes / Tensor 请求、Triton Binary 扩展、openai-compact、与 KServe V2 / Triton 的已知偏差 |
+| [可观测性](docs/zh/observability.md) | Prometheus 指标参考、OpenTelemetry |
 | [部署](docs/deployment.md) | 优雅停机、滚动更新、KEDA 自动扩缩容 |
 | [基准](docs/benchmark.md) | 基准测试方法与结果 |
 | [对比](docs/comparison.md) | lite-server 与其他推理框架对比 |

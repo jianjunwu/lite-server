@@ -68,10 +68,10 @@ impl PyModelRegistry {
 
     /// get(name, version=None) -> dict | None
     #[pyo3(signature = (name, version=None))]
-    fn get(&self, name: &str, version: Option<&str>) -> PyResult<Option<PyObject>> {
+    fn get(&self, name: &str, version: Option<&str>) -> PyResult<Option<Py<PyAny>>> {
         let mv = self.inner.get(name, version);
         match mv {
-            Some(mv) => Python::with_gil(|py| {
+            Some(mv) => Python::attach(|py| {
                 let dict = PyDict::new(py);
                 dict.set_item("version", mv.version.as_str())?;
                 dict.set_item("status", format!("{:?}", mv.status))?;
@@ -117,9 +117,9 @@ impl PyModelRegistry {
     }
 
     /// list_loaded() -> list[dict]
-    fn list_loaded(&self) -> PyResult<Vec<PyObject>> {
+    fn list_loaded(&self) -> PyResult<Vec<Py<PyAny>>> {
         let loaded = self.inner.list_loaded();
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let mut result = Vec::with_capacity(loaded.len());
             for (name, version, mv) in loaded {
                 let dict = PyDict::new(py);
@@ -133,9 +133,9 @@ impl PyModelRegistry {
     }
 
     /// list_versions(name) -> list[dict]
-    fn list_versions(&self, name: &str) -> PyResult<Vec<PyObject>> {
+    fn list_versions(&self, name: &str) -> PyResult<Vec<Py<PyAny>>> {
         let versions = self.inner.list_versions(name);
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let mut result = Vec::with_capacity(versions.len());
             for mv in versions {
                 let dict = PyDict::new(py);

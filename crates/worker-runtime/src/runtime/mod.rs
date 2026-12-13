@@ -18,12 +18,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prost::Message;
+use tracing::Instrument;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
 use worker_protocol::{
     BackendKind, CapabilitySet, MetricSpec, RouteDecl, WorkerHandshakeV2, WorkerMetadata,
-    WORKER_PROTOCOL_VERSION_V2,
+    WORKER_PROTOCOL_VERSION_V3,
 };
 
 use crate::pb::liteserver as pb;
@@ -192,8 +193,11 @@ impl<B: Backend> WorkerBuilder<B> {
             metrics: metrics.clone(),
             config: config.clone(),
             streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+            inflight: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cancel_tombstones: Default::default(),
             pending_commands: std::sync::Mutex::new(std::collections::HashMap::new()),
-            opening: std::sync::Mutex::new(std::collections::HashSet::new()),
+            opening: std::sync::Mutex::new(std::collections::HashMap::new()),
+            grace_tasks: Default::default(),
             cb: tokio::sync::Mutex::new(config.continuous_batching.then(CbState::default)),
             openai: self.openai,
         });
@@ -210,17 +214,47 @@ impl<B: Backend> WorkerBuilder<B> {
             .join()
             .map_err(|_| WorkerError::Transport("socket thread panicked".to_string()))??;
 
-        // Teardown needs `&mut B`; unwrap the last owners. Streams may still
-        // hold clones; they are cancelled at process exit, so a failed unwrap
-        // only skips teardown.
-        if let Some(state) = Arc::into_inner(state) {
-            if let Some(backend) = Arc::into_inner(state.backend) {
-                let mut backend = backend.into_inner();
-                handle.block_on(dispatch::teardown(
-                    &mut backend,
-                    state.callbacks.as_slice(),
-                    &state.config,
-                    &state.metrics,
+        // Teardown needs `&mut B`. The socket loop cancels and joins every
+        // task that can hold a clone, so the unwrap normally succeeds. If a
+        // task still lingers, run teardown through the shared backend write
+        // lock with a bounded wait instead of silently skipping it: the
+        // backend stays reachable by design, and process exit must not hang
+        // on a wedged request.
+        match Arc::try_unwrap(state) {
+            Ok(owned) => {
+                let RuntimeState {
+                    backend,
+                    callbacks,
+                    config,
+                    metrics,
+                    ..
+                } = owned;
+                match Arc::try_unwrap(backend) {
+                    Ok(backend) => {
+                        let mut backend = backend.into_inner();
+                        handle.block_on(dispatch::teardown(
+                            &mut backend,
+                            callbacks.as_slice(),
+                            &config,
+                            &metrics,
+                        ));
+                    }
+                    Err(backend) => {
+                        handle.block_on(teardown_through_lock(
+                            &backend,
+                            callbacks.as_slice(),
+                            &config,
+                            &metrics,
+                        ));
+                    }
+                }
+            }
+            Err(shared) => {
+                handle.block_on(teardown_through_lock(
+                    &shared.backend,
+                    shared.callbacks.as_slice(),
+                    &shared.config,
+                    &shared.metrics,
                 ));
             }
         }
@@ -238,6 +272,31 @@ impl<B: Backend> WorkerBuilder<B> {
 /// failures from running the worker.
 pub fn run<B: Backend>(backend: B) -> Result<(), WorkerError> {
     WorkerBuilder::new(backend).run()
+}
+
+/// How long the defense teardown path waits for the backend lock before
+/// giving up, so a request task that ignores cancellation cannot hang exit.
+const TEARDOWN_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run backend teardown through the shared backend write lock.
+///
+/// The normal path unwraps the uniquely owned backend and calls teardown with
+/// `&mut B`. When a task that outlived the receive loop still owns a handle,
+/// the backend itself is still reachable through the lock, so teardown can
+/// run without ownership. The bounded acquisition keeps a stuck read guard
+/// from blocking process exit.
+async fn teardown_through_lock<B: Backend>(
+    backend: &tokio::sync::RwLock<B>,
+    callbacks: &[Arc<dyn Callback<B>>],
+    config: &WorkerConfig,
+    metrics: &MetricsHandle,
+) {
+    match tokio::time::timeout(TEARDOWN_LOCK_TIMEOUT, backend.write()).await {
+        Ok(mut backend) => dispatch::teardown(&mut *backend, callbacks, config, metrics).await,
+        Err(_) => tracing::warn!(
+            "backend lock still held after stop; skipping teardown to keep exit bounded"
+        ),
+    }
 }
 
 async fn setup_backend<B: Backend>(
@@ -290,11 +349,17 @@ fn build_handshake<B: Backend>(
         })
         .collect();
     let mut capabilities = B::CAPABILITIES.with_unary_fallbacks();
+    // The legacy parser derives these flags from the declared lists, and the
+    // core trusts the handshake: a backend that declares a route (or a metric)
+    // without flipping the flag would register an endpoint that always 404s.
+    // Preserve an explicit declaration and derive the rest from the lists.
+    capabilities.custom_routes |= !custom_routes.is_empty();
+    capabilities.custom_metrics |= !metric_specs.is_empty();
     if let Some(openai) = openai {
         capabilities.openai = openai.chat_capabilities();
     }
     WorkerHandshakeV2 {
-        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        protocol_version: WORKER_PROTOCOL_VERSION_V3,
         backend_kind: BackendKind::Rust,
         status: "ready".to_string(),
         worker_id,
@@ -308,13 +373,13 @@ fn build_handshake<B: Backend>(
 
 /// Failure handshake emitted on stdout when backend setup fails.
 ///
-/// Mirrors the Python worker's error line: a v2 handshake with an `error`
+/// Mirrors the Python worker's error line: a v3 handshake with an `error`
 /// status and an actionable message, so the core reports the setup cause
 /// instead of an opaque crash. Capabilities/metadata are empty — the worker is
 /// not serving.
 fn build_error_handshake(worker_id: u32, message: &str) -> WorkerHandshakeV2 {
     WorkerHandshakeV2 {
-        protocol_version: WORKER_PROTOCOL_VERSION_V2,
+        protocol_version: WORKER_PROTOCOL_VERSION_V3,
         backend_kind: BackendKind::Rust,
         status: "error".to_string(),
         worker_id,
@@ -480,8 +545,12 @@ fn socket_loop<B: Backend>(
                 // gets an explicit internal error and the worker keeps serving
                 // (the supervisor owns crash/respawn for process-level faults).
                 use futures::FutureExt;
+                // Correlate every log line emitted while handling this frame
+                // with the originating request/trace (see LevelPrefix).
+                let span = request_context_span(request.meta.as_ref());
                 let outcome = std::panic::AssertUnwindSafe(state.handle(&outbound, request))
                     .catch_unwind()
+                    .instrument(span)
                     .await;
                 match outcome {
                     Ok(Outcome::Reply(response)) => outbound.send(response.encode_to_vec()),
@@ -514,16 +583,40 @@ fn socket_loop<B: Backend>(
             break;
         }
     }
-    while let Ok(bytes) = outbound_rx.try_recv() {
-        let _ = socket.send(&bytes, 0);
+    // Reclaim every task that can hold a `RuntimeState` clone before
+    // `run_with_args` unwraps the state for teardown:
+    // - abort and join the per-frame tasks (uni/typed/route streams and any
+    //   request still running),
+    // - cancel the detached decoupled/bidi sessions so their drivers run the
+    //   cancellation tail,
+    // - abort the grace-cancel sleeps, which hold a clone for their window,
+    // - abort the continuous-batching step loop.
+    for task in pending.drain(..) {
+        task.abort();
+        let _ = handle.block_on(task);
     }
-
-    // The step loop has no shutdown signal of its own: abort it and wait for
-    // the drop so its `RuntimeState` clone releases before `run_with_args`
-    // unwraps the state for teardown (a live clone skips teardown entirely).
+    state.cancel_all_streams();
+    state.abort_grace_tasks(&handle);
     if let Some(task) = cb_task {
         task.abort();
         let _ = handle.block_on(task);
+    }
+
+    // Detached session drivers unwind asynchronously after the token flips.
+    // Wait a bounded time for them to drop their clones, flushing any
+    // terminal frames meanwhile. Two strong references are the baseline for
+    // this shutdown (`run_with_args` plus this thread).
+    let session_deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < session_deadline && Arc::strong_count(&state) > 2 {
+        while let Ok(bytes) = outbound_rx.try_recv() {
+            let _ = socket.send(&bytes, 0);
+        }
+        zmq::poll(&mut [wake_rx.as_poll_item(zmq::POLLIN)], 10).ok();
+        while wake_rx.recv_bytes(zmq::DONTWAIT).is_ok() {}
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while let Ok(bytes) = outbound_rx.try_recv() {
+        let _ = socket.send(&bytes, 0);
     }
 
     result
@@ -558,8 +651,75 @@ where
     ) -> std::fmt::Result {
         write!(writer, "[{}] ", event.metadata().level().as_str())?;
         ctx.field_format().format_fields(writer.by_ref(), event)?;
+        // Request correlation: the dispatch entry wraps each request in a
+        // `request_context` span. Append its non-empty fields so worker logs
+        // join the originating request/trace without every call site passing
+        // ids explicitly.
+        if let Some(current) = ctx.lookup_current() {
+            for span in current.scope() {
+                if span.name() != "request_context" {
+                    continue;
+                }
+                if let Some(fields) = span
+                    .extensions()
+                    .get::<tracing_subscriber::fmt::FormattedFields<N>>()
+                {
+                    let ids: Vec<&str> = fields
+                        .as_str()
+                        .split_whitespace()
+                        .filter(|kv| !kv.ends_with('='))
+                        .collect();
+                    if !ids.is_empty() {
+                        write!(writer, " {}", ids.join(" "))?;
+                    }
+                }
+                break;
+            }
+        }
         writeln!(writer)
     }
+}
+
+/// Build the per-request correlation span from the wire metadata.
+///
+/// The trace id is the W3C `traceparent` trace segment; malformed or all-zero
+/// values are dropped (the same W3C rule the core applies). An absent id
+/// renders as an empty field, which the formatter filters out.
+fn request_context_span(meta: Option<&pb::RequestMeta>) -> tracing::Span {
+    let request_id = meta.map(|m| m.request_id.as_str()).unwrap_or("");
+    let trace_id = meta
+        .and_then(|m| m.headers.get("traceparent"))
+        .and_then(|value| traceparent_trace_id(value))
+        .unwrap_or("");
+    tracing::info_span!(
+        "request_context",
+        request_id = %request_id,
+        trace_id = %trace_id,
+    )
+}
+
+/// Extract the 32-hex trace id from a valid W3C `traceparent`.
+fn traceparent_trace_id(value: &str) -> Option<&str> {
+    let mut parts = value.trim().split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some()
+        || version.len() != 2
+        || trace_id.len() != 32
+        || parent_id.len() != 16
+        || flags.len() != 2
+        || !version.chars().all(|c| c.is_ascii_hexdigit())
+        || !trace_id.chars().all(|c| c.is_ascii_hexdigit())
+        || !parent_id.chars().all(|c| c.is_ascii_hexdigit())
+        || !flags.chars().all(|c| c.is_ascii_hexdigit())
+        || trace_id.chars().all(|c| c == '0')
+        || parent_id.chars().all(|c| c == '0')
+    {
+        return None;
+    }
+    Some(trace_id)
 }
 
 /// Convenience for the reference backend: translate a method string.
@@ -630,6 +790,82 @@ mod tests {
     }
 
     #[test]
+    fn handshake_advertises_protocol_v3() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&UnaryOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+
+        let error = build_error_handshake(0, "setup failed");
+        assert_eq!(error.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+    }
+
+    /// Declares a custom route while leaving the capability flags at their
+    /// defaults; the handshake must derive the flag from the declaration.
+    struct RouteOnly;
+
+    impl Backend for RouteOnly {
+        type Input = ();
+        type Output = ();
+        type BatchedInput = ();
+        type BatchedOutput = ();
+        const CAPABILITIES: CapabilitySet = CapabilitySet {
+            unary: true,
+            ..CapabilitySet::none()
+        };
+
+        async fn decode_request(
+            &self,
+            request: InboundRequest,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<StageOutcome<Self::Input>, BackendError> {
+            UnaryOnly.decode_request(request, ctx).await
+        }
+
+        async fn predict(
+            &self,
+            input: Self::Input,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<StageOutcome<Self::Output>, BackendError> {
+            UnaryOnly.predict(input, ctx).await
+        }
+
+        async fn encode_response(
+            &self,
+            output: Self::Output,
+            ctx: &worker_sdk::context::RequestContext,
+        ) -> Result<WorkerResponse, BackendError> {
+            UnaryOnly.encode_response(output, ctx).await
+        }
+
+        fn routes(&self) -> Vec<worker_sdk::route::RouteDef> {
+            vec![worker_sdk::route::RouteDef {
+                method: Method::Get,
+                path: "/probe",
+            }]
+        }
+    }
+
+    #[test]
+    fn handshake_derives_custom_capabilities_from_declarations() {
+        let metrics = MetricsHandle::new();
+        let handshake = build_handshake(&RouteOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(
+            handshake.capabilities.custom_routes,
+            "a declared route must set the capability the core gates registration on"
+        );
+        assert!(
+            !handshake.capabilities.custom_metrics,
+            "no registered metric means no custom-metrics capability"
+        );
+        assert_eq!(handshake.custom_routes.len(), 1);
+
+        // A registered metric sets the custom-metrics flag the same way.
+        let _ = metrics.register_metric("probe", worker_sdk::metrics::MetricKind::Counter);
+        let handshake = build_handshake(&RouteOnly, None, 0, WorkerMetadata::default(), &metrics);
+        assert!(handshake.capabilities.custom_metrics);
+    }
+
+    #[test]
     fn handshake_advertises_the_unary_fallbacks() {
         let metrics = MetricsHandle::new();
         let handshake = build_handshake(&UnaryOnly, None, 0, WorkerMetadata::default(), &metrics);
@@ -678,6 +914,36 @@ mod tests {
         assert!(
             cb_loop_unexpected_exit(None).is_none(),
             "non-CB workers have no step loop to watch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::traceparent_trace_id;
+
+    #[test]
+    fn traceparent_trace_id_accepts_valid_header() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let header = format!("00-{trace}-00f067aa0ba902b7-01");
+        assert_eq!(traceparent_trace_id(&header), Some(trace));
+    }
+
+    #[test]
+    fn traceparent_trace_id_rejects_invalid_headers() {
+        assert!(traceparent_trace_id("").is_none());
+        assert!(traceparent_trace_id("00-short-00f067aa0ba902b7-01").is_none());
+        assert!(traceparent_trace_id(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+        )
+        .is_none());
+        assert!(
+            traceparent_trace_id("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+                .is_none()
+        );
+        assert!(
+            traceparent_trace_id("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+                .is_none()
         );
     }
 }

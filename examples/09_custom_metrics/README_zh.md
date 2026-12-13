@@ -24,10 +24,10 @@ done
 
 # 在 Prometheus 输出中查看自定义指标
 curl -s http://localhost:8000/metrics | grep demo_
-# => lite_server_demo_batch_size{model="metrics_demo"} 1
-# => lite_server_demo_predictions_total_total{model="metrics_demo"} 10
-# => lite_server_demo_inference_ms_count{model="metrics_demo"} 10
-# => lite_server_demo_inference_ms_sum{model="metrics_demo"} ...
+# => liteserver_demo_batch_size{model="metrics_demo"} 1
+# => liteserver_demo_predictions_total{model="metrics_demo"} 10
+# => liteserver_demo_inference_ms_count{model="metrics_demo"} 10
+# => liteserver_demo_inference_ms_sum{model="metrics_demo"} ...
 ```
 
 ## 学习要点

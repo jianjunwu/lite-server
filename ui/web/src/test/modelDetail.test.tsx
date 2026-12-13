@@ -1,18 +1,23 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntdApp } from 'antd';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { ModelDetailPage } from '../pages/ModelDetailPage';
 import type { MergedVersionsResult } from '../api/hooks';
+import type { HealthSummary } from '../api/types';
 
+const mockMergedRefetch = vi.fn();
 const mockMerged: MergedVersionsResult = {
   versions: [],
   activeVersion: null,
   isLoading: false,
   inRepo: true,
   hasLoaded: false,
+  isError: false,
+  error: null,
+  refetch: mockMergedRefetch,
 };
 
 const mockModelsList = {
@@ -44,11 +49,13 @@ const mockTimelineAll: {
   error: Error | null;
 } = { data: undefined, isLoading: false, error: null };
 let mockAlerts: { alerts: { model: string; rule: string; severity: string; threshold: number }[] } = { alerts: [] };
+let mockHealthSummary: HealthSummary | undefined;
 
 vi.mock('../api/hooks', () => ({
   useMergedModels: () => mockModelsList,
   useMergedVersions: () => mockMerged,
   useModelHealth: () => mockHealth,
+  useHealthSummary: () => ({ data: mockHealthSummary, isLoading: false }),
   useTimelineAll: () => mockTimelineAll,
   useAlerts: () => ({ data: mockAlerts }),
   useInstanceName: () => 'Prod',
@@ -121,6 +128,41 @@ function renderPage(model = 'ghost', fetchImpl?: (url: string) => Response) {
   );
 }
 
+/** Renders the page with a button that navigates to another model on the
+ * same /models/:name route, mirroring a GlobalSearch jump. */
+function renderNavigablePage(model = 'echo', other = 'other') {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: 'not found' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    ),
+  );
+  function GoToOther() {
+    const navigate = useNavigate();
+    return (
+      <button onClick={() => navigate(`/models/${other}?i=prod`)}>go-other-model</button>
+    );
+  }
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <MemoryRouter initialEntries={[`/models/${model}?i=prod`]}>
+      <QueryClientProvider client={queryClient}>
+        <AntdApp>
+          <GoToOther />
+          <Routes>
+            <Route path="/models/:name" element={<ModelDetailPage />} />
+          </Routes>
+        </AntdApp>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -129,11 +171,15 @@ afterEach(() => {
   mockMerged.isLoading = false;
   mockMerged.inRepo = true;
   mockMerged.hasLoaded = false;
+  mockMerged.isError = false;
+  mockMerged.error = null;
+  mockMergedRefetch.mockClear();
   mockHealth.data = undefined;
   mockTimelineAll.data = undefined;
   mockTimelineAll.isLoading = false;
   mockTimelineAll.error = null;
   mockAlerts = { alerts: [] };
+  mockHealthSummary = undefined;
   echartOptions.mockClear();
   uploadProps.mockClear();
 });
@@ -230,6 +276,19 @@ describe('ModelDetailPage unloaded model', () => {
     renderPage('nope');
     expect(screen.getByText(/not found/i)).toBeTruthy();
     expect(screen.getByRole('link', { name: /Models/ })).toBeTruthy();
+  });
+
+  it('should_show_an_error_panel_instead_of_not_found_when_the_repository_scan_fails', () => {
+    mockMerged.inRepo = false;
+    mockMerged.isError = true;
+    mockMerged.error = new Error('repository index unavailable');
+    renderPage('echo');
+
+    expect(screen.getByText('Could not load this data')).toBeTruthy();
+    expect(screen.getByText('repository index unavailable')).toBeTruthy();
+    expect(screen.queryByText(/not found/i)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(mockMergedRefetch).toHaveBeenCalled();
   });
 
   it('should_list_model_grants_in_the_access_tab_for_instance_admins', async () => {
@@ -392,11 +451,13 @@ describe('ModelDetailPage metrics tab', () => {
     expect(screen.queryByText('CPU')).toBeNull();
   });
 
-  it('should_draw_alert_thresholds_on_the_p99_chart', () => {
+  it('should_draw_alert_thresholds_for_the_legacy_p99_latency_rule', () => {
+    // The backend still emits `p99_latency` while it migrates to `p99_ms`;
+    // mocking only the new name would mask the mismatch.
     loadEcho();
     timelineWith({ qps: 1.2, p99_ms: 1.8 });
     mockAlerts = {
-      alerts: [{ model: 'echo', rule: 'p99_ms', severity: 'critical', threshold: 5 }],
+      alerts: [{ model: 'echo', rule: 'p99_latency', severity: 'critical', threshold: 5 }],
     };
     renderPage('echo');
     fireEvent.click(screen.getByRole('tab', { name: 'Metrics' }));
@@ -404,6 +465,43 @@ describe('ModelDetailPage metrics tab', () => {
     const serialized = JSON.stringify(echartOptions.mock.calls.map((c) => c[0]));
     expect(serialized).toContain('critical threshold');
     expect(serialized).toContain('5');
+  });
+
+  it('should_draw_alert_thresholds_for_the_current_p99_ms_rule', () => {
+    loadEcho();
+    timelineWith({ qps: 1.2, p99_ms: 1.8 });
+    mockAlerts = {
+      alerts: [{ model: 'echo', rule: 'p99_ms', severity: 'warning', threshold: 3 }],
+    };
+    renderPage('echo');
+    fireEvent.click(screen.getByRole('tab', { name: 'Metrics' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Latency' }));
+    const serialized = JSON.stringify(echartOptions.mock.calls.map((c) => c[0]));
+    expect(serialized).toContain('warning threshold');
+    expect(serialized).toContain('3');
+  });
+
+  it('should_dedupe_legacy_and_current_p99_alerts_by_severity_and_threshold', () => {
+    loadEcho();
+    timelineWith({ qps: 1.2, p99_ms: 1.8 });
+    mockAlerts = {
+      alerts: [
+        { model: 'echo', rule: 'p99_latency', severity: 'critical', threshold: 5 },
+        { model: 'echo', rule: 'p99_ms', severity: 'critical', threshold: 5 },
+      ],
+    };
+    renderPage('echo');
+    fireEvent.click(screen.getByRole('tab', { name: 'Metrics' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Latency' }));
+    const withLabel = echartOptions.mock.calls
+      .map((c) => JSON.stringify(c[0]))
+      .filter((serialized) => serialized.includes('critical threshold 5'));
+    expect(withLabel.length).toBeGreaterThan(0);
+    // Both aliases collapse into one line: the label appears exactly once per
+    // rendered option, never twice for the same severity+threshold.
+    for (const serialized of withLabel) {
+      expect(serialized.split('critical threshold 5').length - 1).toBe(1);
+    }
   });
 
   it('should_state_which_version_is_faster_in_the_comparison_line', () => {
@@ -469,6 +567,26 @@ describe('ModelDetailPage information architecture', () => {
   });
 });
 
+describe('ModelDetailPage model switch', () => {
+  it('should_reset_page_local_state_when_navigating_to_another_model', async () => {
+    loadEcho();
+    renderNavigablePage('echo', 'other');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Versions' }));
+    await waitFor(() =>
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toBe('Versions'),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'go-other-model' }));
+
+    // A different model on the same route must not inherit the previous
+    // model's selected tab (or any other page-local draft).
+    await waitFor(() =>
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toBe('Metrics'),
+    );
+  });
+});
+
 describe('ModelDetailPage version cards', () => {
   function twoVersionsWithMetrics() {
     mockMerged.versions = [loadedVersionRow('v1', 70, false), loadedVersionRow('v2', 30, true)];
@@ -502,5 +620,35 @@ describe('ModelDetailPage version cards', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Versions' }));
     const link = screen.getByRole('link', { name: 'v2' });
     expect(link.getAttribute('href')).toBe('/models/echo/versions/v2?i=prod');
+  });
+});
+
+describe('ModelDetailPage last failure', () => {
+  const healthWith = (lastFailure: string | null): HealthSummary => ({
+    status: 'not_ready',
+    models: [
+      {
+        name: 'echo',
+        active_version: '1',
+        versions: [{ version: '1', status: 'failed', workers: 0, loaded_at: null, last_failure: lastFailure }],
+      },
+    ],
+  });
+
+  it('should_render_the_last_failure_reason_for_the_affected_version', () => {
+    loadEcho();
+    mockHealthSummary = healthWith('cuda oom during warmup');
+    renderPage('echo');
+    fireEvent.click(screen.getByRole('tab', { name: 'Versions' }));
+    expect(screen.getByText('Last failure')).toBeTruthy();
+    expect(screen.getByText('cuda oom during warmup')).toBeTruthy();
+  });
+
+  it('should_show_a_clear_empty_state_when_no_version_reports_a_failure', () => {
+    loadEcho();
+    mockHealthSummary = healthWith(null);
+    renderPage('echo');
+    fireEvent.click(screen.getByRole('tab', { name: 'Versions' }));
+    expect(screen.getByText('No recorded failures')).toBeTruthy();
   });
 });

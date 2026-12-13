@@ -179,7 +179,7 @@ remain 0.9.x, E8 stays folded into H13a, and E9/H14 move to 0.10.
 | Wire/error snapshot stability | `insta` with `INSTA_UPDATE=no` in CI |
 | Untrusted input | `cargo-fuzz` targets for codecs, multipart, gzip, protobuf frames |
 | Test effectiveness | `cargo-mutants --in-diff` on PRs, full run nightly |
-| Faster CI | `cargo-nextest` profiles; doctests run separately |
+| Faster CI | default `cargo test` libtest parallelism; doctests included |
 | Illegal states fail to compile | `trybuild` |
 
 - Use the testkit fakes for application tests; no real ZMQ or spawned process
@@ -229,7 +229,7 @@ remain 0.9.x, E8 stays folded into H13a, and E9/H14 move to 0.10.
 ### Phase placement
 
 - **Phase 6 tail (zero-conflict prep).** Add the lint baseline, CI tools
-  (nextest/insta/fuzz/mutants), and snapshot harness. No hot-file edits.
+  (insta/fuzz/mutants), and snapshot harness. No hot-file edits.
 - **Phase 7 (0.9.0 gate).** E1-E5.
 - **0.9.x.** Complete E6/E7.
 - **0.10.** E8 (if not already covered by H13a), E9, H14, and adaptive
@@ -288,8 +288,10 @@ and wire the exporter at composition.
 - E4-E7 are tracked for 0.9.x; E8-E9 for 0.10. No E slice is silently dropped.
   **Update (2026-12-03):** E4/E5 gate 0.9.0, E6/E7 are 0.9.x, E8 is folded
   into H13a, and E9/H14 are 0.10.
-- E6 adds nextest, insta, fuzz targets, mutation in-diff, and trybuild;
-  doctests run separately; snapshots never auto-update in CI.
+- E6 adds insta, fuzz targets, mutation in-diff, and trybuild; snapshots never
+  auto-update in CI. **Update (2026-12-12):** E6's process-per-test runner was
+  removed; CI uses `cargo test`, which includes doctests. See
+  [the default cargo test runner note](../testing/2026-12-12-cargo-test-default-runner.md).
 - E7 adds span fields, traceparent propagation, collector-based export with
   fail-open behavior, sampling, and a low-cardinality metric-name contract.
 - Every E slice ships regression tests and records a benchmark result where it
@@ -305,9 +307,9 @@ and wire the exporter at composition.
 - **Cancellation audit churn.** Many `select!` sites change mechanically.
   Mitigation: separate behavior-preserving commits, testkit fakes, and a
   checklist rather than a rewrite.
-- **Tool flakiness and CI cost.** nextest, fuzz, and mutants can be slow or
-  noisy. Mitigation: nextest profiles, fuzz corpus caching, mutants in-diff on
-  PRs and full runs nightly.
+- **Tool flakiness and CI cost.** Fuzz and mutants can be slow or noisy.
+  Mitigation: fuzz corpus caching, mutants in-diff on PRs and full runs
+  nightly; known-flaky Rust targets have a dedicated retry job.
 - **Typed-boundary churn.** Newtypes and `#[non_exhaustive]` can break public
   APIs. Mitigation: facade re-exports, deprecation windows, and semver checks.
 - **Test migration cost.** Two-thirds of the tree is tests. Mitigation: move

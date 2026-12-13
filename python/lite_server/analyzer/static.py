@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -225,6 +227,26 @@ class AnalysisReport:
             "findings": [f.to_dict() for f in self.findings],
             "checks_passed": self.checks_passed,
         }
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill a deep-import subprocess and everything it spawned.
+
+    The child is started in its own session, so its pid is the process-group
+    id. Killing only the direct child orphans any worker processes the model
+    started at import time. Fall back to ``proc.kill()`` where process groups
+    are unavailable (non-POSIX) or already gone.
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 class StaticAnalyzer:
@@ -781,13 +803,24 @@ class StaticAnalyzer:
             "__MODEL_PY__", str(version_dir / "model.py")
         )
         sys_path_json = json.dumps(sys.path)
+        # Own session/process group: on timeout the whole tree the model
+        # spawned at import time must die, not just the direct child.
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, sys_path_json],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=str(self._repo_root), **popen_kwargs,
+        )
         try:
-            proc = subprocess.run(
-                [sys.executable, "-c", code, sys_path_json],
-                capture_output=True, text=True, timeout=timeout,
-                cwd=str(self._repo_root),
-            )
+            stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
             report.findings.append(Finding(
                 "LS203", "warning",
                 f"deep import timed out after {timeout:g}s; model code did not finish loading",
@@ -795,7 +828,7 @@ class StaticAnalyzer:
             ))
             return
         if proc.returncode != 0:
-            detail = proc.stderr.strip()[-300:] if proc.stderr else ""
+            detail = stderr.strip()[-300:] if stderr else ""
             report.findings.append(Finding(
                 "LS203", "warning",
                 f"deep import failed (exit {proc.returncode}): {detail}",
@@ -803,9 +836,9 @@ class StaticAnalyzer:
             ))
             return
         try:
-            result = json.loads(proc.stdout)
+            result = json.loads(stdout)
         except json.JSONDecodeError:
-            detail = (proc.stdout + proc.stderr).strip()[-300:]
+            detail = (stdout + stderr).strip()[-300:]
             report.findings.append(Finding(
                 "LS203", "warning",
                 f"deep import produced invalid output: {detail}",

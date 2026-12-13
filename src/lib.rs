@@ -67,10 +67,39 @@ pub use engine::worker;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
-#[cfg(feature = "python")]
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::oneshot;
 use tracing::info;
+
+/// Process-lifetime owner of the logging writer guards.
+///
+/// `logging::init` installs the global tracing subscriber once and returns
+/// `WorkerGuard`s that own its non-blocking file-writer threads. A second
+/// in-process `serve()` reuses that subscriber (`logging::init` returns a noop
+/// guard), so letting the first serve's guard drop when `run_server` returns
+/// leaves the live subscriber writing to closed writers — every log line of
+/// the second run silently vanishes. Keep the first real guard for the process;
+/// a re-serve's noop guard must never replace it.
+static SERVE_LOG_GUARD: OnceLock<Mutex<Option<logging::LogGuard>>> = OnceLock::new();
+
+/// Store `guard` unless a guard is already held, returning whether this call
+/// installed it. The first serve stores the real writer guards; later calls
+/// see the slot occupied and leave them untouched.
+fn retain_log_guard(guard: logging::LogGuard) -> bool {
+    let slot = SERVE_LOG_GUARD.get_or_init(|| Mutex::new(None));
+    store_once(slot, guard)
+}
+
+/// Single-writer store used by [`retain_log_guard`]; generic so the
+/// first-call-wins policy is unit-testable without a live subscriber.
+fn store_once<T>(slot: &Mutex<Option<T>>, value: T) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(value);
+    true
+}
 
 /// CLI overrides grouped to keep `run_server`'s signature readable
 /// (clippy::too_many_arguments). Mirrors the `serve()` pyo3 kwargs.
@@ -82,6 +111,7 @@ pub struct ServerOptions {
     pub threads: Option<usize>,
     pub timeout: Option<f32>,
     pub log_level: Option<String>,
+    pub log_format: Option<String>,
     pub log_info_output: Option<String>,
     pub log_error_output: Option<String>,
     pub log_rotation: Option<String>,
@@ -134,6 +164,7 @@ pub fn run_server(
         threads,
         timeout,
         log_level,
+        log_format,
         log_info_output,
         log_error_output,
         log_rotation,
@@ -169,6 +200,7 @@ pub fn run_server(
         threads,
         timeout,
         log_level,
+        log_format,
         log_info_output,
         log_error_output,
         log_rotation,
@@ -203,6 +235,8 @@ pub fn run_server(
             worker_kill_timeout,
             respawn_max_retries,
             hook_http_timeout,
+            // Resilience knobs without CLI flags (config.yaml/model_defaults).
+            ..Default::default()
         },
     };
     // One resolver owns precedence and validation; a bad float tunable fails
@@ -212,19 +246,21 @@ pub fn run_server(
     let cfg = resolved.config();
 
     // Build the OTel layer (if enabled + feature) BEFORE logging::init so
-    // it is attached in the same subscriber. No runtime context needed — the 0.30
-    // BatchSpanProcessor runs on its own dedicated thread (opentelemetry-rust #2715
-    // decoupled). Returns None (zero overhead) when telemetry is off.
-    // The OTLP exporter is built with tonic connect_lazy, which spawns a
-    // background task on the current reactor: build the runtime first and call
-    // init inside its context (enter, not block_on).
+    // it is attached in the same subscriber. A re-serve reuses the subscriber
+    // installed by the first serve(): building a second OTel layer would be
+    // discarded by `logging::init` (its early return) while `telemetry::init`
+    // replaced the provider the installed layer is bound to. `telemetry::init`
+    // builds its exporters on a process-lifetime runtime, so the reused
+    // provider keeps exporting after the first serve's runtime is dropped.
     let rt = build_runtime(cfg.server.threads);
-    let otel_layer = {
-        let _rt_guard = rt.enter();
+    let otel_layer = if logging::installed() {
+        None
+    } else {
         telemetry::init(&cfg.telemetry)
     };
-    let (_log_guard, log_control) = logging::init(
+    let (log_guard, log_control) = logging::init(
         &cfg.logging.level,
+        cfg.logging.format,
         cfg.logging.info_output.as_deref(),
         cfg.logging.error_output.as_deref(),
         &cfg.logging.rotation,
@@ -233,6 +269,11 @@ pub fn run_server(
         cfg.logging.hostname_in_log_name,
         otel_layer,
     );
+    // Keep the first serve's writer threads alive across a re-serve.
+    let _ = retain_log_guard(log_guard);
+    // The Python-embedded CLI (`lite-server serve`) reaches this path instead
+    // of main.rs; report the same legacy config shapes it does.
+    preflight::warn_startup_preflight(cfg);
     info!("Starting lite-server v{}", env!("CARGO_PKG_VERSION"));
     info!("HTTP port: {}", cfg.server.http_port);
     if cfg.metrics.enabled {
@@ -280,32 +321,233 @@ fn build_runtime(threads: Option<usize>) -> tokio::runtime::Runtime {
 // ---------------------------------------------------------------------------
 // Process-global slot tracking the running serve() instance.
 //
-// Holds the Sender half of a oneshot channel that `stop_server()` signals to
-// trigger graceful shutdown, and doubles as the re-entrancy guard: Some(tx)
-// means a serve() is running, so a second serve() fails fast (before it can
-// race on the bind and wedge the tokio runtime drop on the Python CLI path).
+// The slot holds the Sender half of a oneshot channel that `stop_server()`
+// signals to trigger graceful shutdown, and doubles as the re-entrancy guard:
+// an occupied slot means a serve() is running, so a second serve() fails fast
+// (before it can race on the bind and wedge the tokio runtime drop on the
+// Python CLI path). The slot stays occupied until the serve() thread exits —
+// including the drain window after stop_server() — so a stop-then-serve
+// sequence cannot overlap two listeners on the same ports.
+//
+// Each claim carries a unique token; the guard clears only its own token, so
+// a stale guard from a finished serve can never clear a newer serve's claim.
 // ---------------------------------------------------------------------------
-#[cfg(feature = "python")]
-static SERVE_SLOT: OnceLock<Mutex<Option<oneshot::Sender<()>>>> = OnceLock::new();
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
+mod serve_slot {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::oneshot;
 
-#[cfg(feature = "python")]
-fn serve_slot() -> &'static Mutex<Option<oneshot::Sender<()>>> {
-    SERVE_SLOT.get_or_init(|| Mutex::new(None))
+    pub(super) struct Claim {
+        token: u64,
+        shutdown: Option<oneshot::Sender<()>>,
+    }
+
+    static SLOT: OnceLock<Mutex<Option<Claim>>> = OnceLock::new();
+    // Monotonic claim identity; wraps only after 2^64 serves.
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn slot() -> &'static Mutex<Option<Claim>> {
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Guard for one serve() claim. Clears the slot on drop only when the slot
+    /// still carries this claim, so a stale guard cannot clear a newer serve.
+    pub(crate) struct ServeSlotGuard {
+        token: u64,
+    }
+
+    impl ServeSlotGuard {
+        /// Claim the slot, or return None when another serve() (including one
+        /// that is draining after stop_server()) still owns it.
+        pub(crate) fn claim(shutdown: oneshot::Sender<()>) -> Option<Self> {
+            let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                return None;
+            }
+            let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+            *slot = Some(Claim {
+                token,
+                shutdown: Some(shutdown),
+            });
+            Some(Self { token })
+        }
+    }
+
+    impl Drop for ServeSlotGuard {
+        fn drop(&mut self) {
+            // Recover from a poisoned mutex (mirrors ShutdownState) so a panic
+            // while the slot was held does not wedge every later serve()
+            // behind a claim that can never be cleared.
+            let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|claim| claim.token == self.token) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Signal the live serve() without releasing its claim: the slot stays
+    /// occupied through the drain window so a second serve() cannot overlap
+    /// the first on the same ports. Returns whether a live sender existed.
+    pub(crate) fn signal() -> bool {
+        let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(claim) = slot.as_mut() else {
+            return false;
+        };
+        match claim.shutdown.take() {
+            Some(tx) => {
+                let _ = tx.send(());
+                true
+            }
+            None => false,
+        }
+    }
 }
 
-/// Clears the serve slot when serve() unwinds through any path (Ok, `?`-Err, or
-/// a server-thread panic propagating through join). Recovers from a poisoned
-/// mutex (mirrors ShutdownState at server/mod.rs:42) so a panic does not wedge
-/// the slot permanently and a later serve() can still run.
-#[cfg(feature = "python")]
-struct ServeSlotGuard;
+#[cfg(test)]
+mod serve_slot_tests {
+    use super::serve_slot::{signal, ServeSlotGuard};
+    use tokio::sync::oneshot;
 
-#[cfg(feature = "python")]
-impl Drop for ServeSlotGuard {
-    fn drop(&mut self) {
-        if let Ok(mut s) = serve_slot().lock() {
-            *s = None;
-        }
+    /// Reset between tests; these exercise one process-global slot.
+    fn reset() {
+        let mut slot = super::serve_slot::slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        drop(slot);
+        // A test deliberately poisons the mutex; clear the flag so it cannot
+        // leak into the next test in this group.
+        super::serve_slot::slot().clear_poison();
+    }
+
+    #[test]
+    #[serial_test::serial(serve_slot)]
+    fn drop_recovers_a_poisoned_slot_and_clears_the_claim() {
+        reset();
+        let (tx, _rx) = oneshot::channel();
+        let guard = ServeSlotGuard::claim(tx).expect("claim");
+
+        // Poison the process-global slot mutex: the helper thread panics
+        // while holding the lock, exactly the failure Drop must survive.
+        let poisoned = std::thread::spawn(|| {
+            let _held = super::serve_slot::slot().lock().expect("lock");
+            panic!("poison the serve slot");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the helper thread must panic");
+        assert!(
+            super::serve_slot::slot().is_poisoned(),
+            "precondition: the slot mutex is poisoned"
+        );
+
+        // Dropping the guard must recover the poisoned lock and clear the
+        // matching claim, or every later serve() reports "already running".
+        drop(guard);
+        let (after, _rx_after) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(after).is_some(),
+            "a guard dropped after poisoning must release the slot"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serve_slot)]
+    fn claim_rejects_a_second_serve_while_held() {
+        reset();
+        let (tx, _rx) = oneshot::channel();
+        let guard = ServeSlotGuard::claim(tx).expect("first claim succeeds");
+        let (tx2, _rx2) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(tx2).is_none(),
+            "a second serve must be rejected while the first holds the slot"
+        );
+        drop(guard);
+        let (tx3, _rx3) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(tx3).is_some(),
+            "a finished serve must release the slot"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serve_slot)]
+    fn signal_keeps_the_slot_claimed_until_the_serve_guard_drops() {
+        reset();
+        let (tx, mut rx) = oneshot::channel();
+        let guard = ServeSlotGuard::claim(tx).expect("claim");
+        assert!(signal(), "a live claim must be signalled");
+        assert!(rx.try_recv().is_ok(), "the stop trigger must fire");
+        assert!(!signal(), "a second stop must report no live claim");
+
+        // While the first serve drains, a second serve must not be admitted.
+        let (tx2, _rx2) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(tx2).is_none(),
+            "the slot must stay occupied through the drain window"
+        );
+
+        drop(guard);
+        let (tx3, _rx3) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(tx3).is_some(),
+            "the slot frees only after the serving thread exits"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serve_slot)]
+    fn stale_guard_does_not_clear_a_newer_claim() {
+        reset();
+        let (tx, _rx) = oneshot::channel();
+        let stale = ServeSlotGuard::claim(tx).expect("claim");
+
+        // Simulate the slot being released out from under the first serve and
+        // a newer serve claiming its own token.
+        reset();
+        let (tx2, _rx2) = oneshot::channel();
+        let newer = ServeSlotGuard::claim(tx2).expect("second claim");
+
+        drop(stale);
+        let (tx3, _rx3) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(tx3).is_none(),
+            "a stale guard must not clear a newer serve's claim"
+        );
+        assert!(
+            signal(),
+            "the newer serve must still be stoppable after a stale guard drops"
+        );
+        drop(newer);
+    }
+}
+
+#[cfg(test)]
+mod log_guard_tests {
+    use super::store_once;
+    use std::sync::Mutex;
+
+    /// A serve/stop/serve cycle reaches the storage helper twice. The first
+    /// call holds the real writer guards (they own the non-blocking file
+    /// sinks); the re-serve call must never replace them, or the installed
+    /// subscriber is left writing to a closed writer.
+    #[test]
+    #[serial_test::serial(serve_log_guard)]
+    fn a_second_retain_does_not_replace_the_first_guard() {
+        let slot = Mutex::new(None);
+        assert!(
+            store_once(&slot, 7_u32),
+            "the first serve must install its guard"
+        );
+        assert!(
+            !store_once(&slot, 8_u32),
+            "a re-serve must not replace the live guard"
+        );
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(7),
+            "the original guard must stay in the slot"
+        );
     }
 }
 
@@ -336,6 +578,7 @@ impl Drop for ServeSlotGuard {
     threads=None,
     timeout=None,
     log_level=None,
+    log_format=None,
     log_info_output=None,
     log_error_output=None,
     log_rotation=None,
@@ -373,6 +616,7 @@ fn serve(
     threads: Option<usize>,
     timeout: Option<f32>,
     log_level: Option<String>,
+    log_format: Option<String>,
     log_info_output: Option<String>,
     log_error_output: Option<String>,
     log_rotation: Option<String>,
@@ -403,24 +647,19 @@ fn serve(
 ) -> PyResult<()> {
     // Re-entrancy guard + stop trigger. Claim the process-global slot before
     // anything that could wedge: a second serve() racing on the bind deadlocks
-    // the tokio runtime drop on this Python CLI path. The slot holds the Sender
-    // stop_server() signals; ServeSlotGuard clears it on every exit path.
+    // the tokio runtime drop on this Python CLI path. The slot stays claimed
+    // through the drain window; the guard releases it when this serve() exits.
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    {
-        let mut slot = serve_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "lite-server is already running; call stop_server() or wait for the running instance to finish",
-            ));
-        }
-        *slot = Some(shutdown_tx);
-    }
-    let _guard = ServeSlotGuard;
+    let Some(_guard) = serve_slot::ServeSlotGuard::claim(shutdown_tx) else {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "lite-server is already running; call stop_server() or wait for the running instance to finish",
+        ));
+    };
 
     // The tokio runtime runs on a dedicated OS thread; the calling (Python)
     // thread blocks here in join() with the GIL released.
-    pyo3::Python::with_gil(|py| {
-        py.allow_threads(|| {
+    pyo3::Python::attach(|py| {
+        py.detach(|| {
             std::thread::Builder::new()
                 .name("lite-server-main".into())
                 .spawn(move || {
@@ -433,6 +672,7 @@ fn serve(
                             threads,
                             timeout,
                             log_level,
+                            log_format,
                             log_info_output,
                             log_error_output,
                             log_rotation,
@@ -483,17 +723,7 @@ fn serve(
 #[cfg(feature = "python")]
 #[pyfunction]
 fn stop_server() -> bool {
-    match serve_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        Some(tx) => {
-            let _ = tx.send(());
-            true
-        }
-        None => false,
-    }
+    serve_slot::signal()
 }
 
 /// Validate a server config file with the same serde path used at startup,

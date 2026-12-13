@@ -7,34 +7,53 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::warn;
 
+/// Insertion-count threshold that triggers a sweep of dead (no-strong-ref)
+/// lock entries. Reaching it prunes released keys; keys still held are
+/// always retained, so a burst of live locks may temporarily exceed it.
+const OP_LOCK_PRUNE_THRESHOLD: usize = 256;
+
 /// Per-(model, version) mutex serializing directory-level mutations:
-/// the upload commit path's exists-check + commit + artifact housekeeping on
-/// one side, version deletion's unload + removal on the other. Entries are
-/// insert-ONLY: the key space is bounded by repo contents, and removing an
-/// entry would reintroduce the classic dashmap removal/waiter race (a
-/// waiter on the old Arc and a newcomer on a fresh Arc could enter the
-/// critical section together).
+/// the upload path's exists-check + commit + artifact housekeeping + auto-load
+/// on one side, version deletion's unload + removal on the other. The map values
+/// are `Weak`, so a version that stops being mutated does not pin its mutex:
+/// released entries are swept once the map crosses `OP_LOCK_PRUNE_THRESHOLD`.
+/// Upgrade and install happen under the entry's shard lock, so a caller never
+/// sees a fresh `Arc` while another caller still holds the old one for the
+/// same key.
 ///
 /// Lock order everywhere: the per-model RwLock (below) first, then this
 /// version mutex — never the reverse.
-pub type VersionOpLocks = dashmap::DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+pub type VersionOpLocks =
+    dashmap::DashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// Per-model RwLock serializing whole-model deletes against in-flight
 /// uploads of any of its versions: whole-model delete holds the WRITE guard
 /// across unload + directory removal + artifact sweeps, while uploads and
-/// version deletion hold a READ guard. Insert-only for the same dashmap
-/// removal/waiter reason as `VersionOpLocks`.
-type ModelOpLocks = dashmap::DashMap<String, Arc<tokio::sync::RwLock<()>>>;
+/// version deletion hold a READ guard. `Weak` values for the same reason as
+/// `VersionOpLocks`.
+type ModelOpLocks = dashmap::DashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>;
+
+/// Acquire (creating on first use) the RwLock for one model. Upgrade and
+/// install both happen under the entry's shard lock; once the map crosses
+/// the threshold, released entries are swept (live ones are kept).
+fn model_op_lock_in(locks: &ModelOpLocks, model: &str) -> Arc<tokio::sync::RwLock<()>> {
+    if locks.len() >= OP_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mut slot = locks.entry(model.to_string()).or_default();
+    if let Some(lock) = slot.upgrade() {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    *slot = Arc::downgrade(&lock);
+    lock
+}
 
 /// Clone the Arc'd RwLock for one model; the caller holds a read or write
 /// guard across its critical section.
 pub fn model_op_lock(model: &str) -> Arc<tokio::sync::RwLock<()>> {
     static LOCKS: std::sync::OnceLock<ModelOpLocks> = std::sync::OnceLock::new();
-    LOCKS
-        .get_or_init(dashmap::DashMap::new)
-        .entry(model.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
-        .clone()
+    model_op_lock_in(LOCKS.get_or_init(dashmap::DashMap::new), model)
 }
 
 pub fn version_op_locks() -> &'static VersionOpLocks {
@@ -42,13 +61,63 @@ pub fn version_op_locks() -> &'static VersionOpLocks {
     LOCKS.get_or_init(dashmap::DashMap::new)
 }
 
-/// Clone the Arc'd mutex for one (model, version) op; the caller holds the
-/// guard across its critical section.
-pub async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mutex<()>> {
-    version_op_locks()
+/// Acquire (creating on first use) the mutex for one (model, version) op;
+/// the caller holds the guard across its critical section.
+fn version_op_lock_in(
+    locks: &VersionOpLocks,
+    model: &str,
+    version: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    if locks.len() >= OP_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mut slot = locks
         .entry((model.to_string(), version.to_string()))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .or_default();
+    if let Some(lock) = slot.upgrade() {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    *slot = Arc::downgrade(&lock);
+    lock
+}
+
+/// Clone the Arc'd mutex for one (model, version) op.
+pub async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mutex<()>> {
+    version_op_lock_in(version_op_locks(), model, version)
+}
+
+/// Test-only interleaving points for the upload/delete race tests. Compiled
+/// only for unit tests (`cfg(test)`), so no production path can block here.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::OnceLock;
+    use tokio::sync::Notify;
+
+    pub(crate) struct AutoLoadGate {
+        model: String,
+        /// Signalled once auto-load has been reached and the caller holds the
+        /// version lock.
+        pub(crate) entered: Notify,
+        /// Awaited before auto-load proceeds; the test releases it explicitly.
+        pub(crate) release: Notify,
+    }
+
+    static AUTO_LOAD_GATE: OnceLock<AutoLoadGate> = OnceLock::new();
+
+    /// Install (or return) the gate for `model`. Other models are unaffected.
+    pub(crate) fn install_auto_load_gate(model: &str) -> &'static AutoLoadGate {
+        AUTO_LOAD_GATE.get_or_init(|| AutoLoadGate {
+            model: model.to_string(),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    /// The installed gate when it targets `model`, else `None`.
+    pub(crate) fn auto_load_gate(model: &str) -> Option<&'static AutoLoadGate> {
+        AUTO_LOAD_GATE.get().filter(|gate| gate.model == model)
+    }
 }
 
 /// Auto-load an uploaded version (shared by both upload endpoints and the
@@ -63,6 +132,13 @@ impl AdminUseCase {
     ) -> Option<String> {
         if !auto_load {
             return None;
+        }
+        // Test-only interleaving point: lets the race regression test hold the
+        // auto-load here while a concurrent delete attempts the same version.
+        #[cfg(test)]
+        if let Some(gate) = test_hooks::auto_load_gate(model_name) {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         let load_dir = self.repo_path.join(model_name).join(version);
         let config_path = load_dir.join("config.yaml");
@@ -338,19 +414,30 @@ impl AdminUseCase {
             }
         }
 
+        // The Python unpacker confines manifest paths to the declared
+        // version layout, but `commit_staging` moves every top-level
+        // directory into the repository with swap semantics. Reject any
+        // staged entry that is not this version (or a known model-root
+        // file) before the overwrite guard can even be asked about it, so a
+        // crafted artifact cannot replace a sibling version as a side
+        // effect of uploading this one.
+        if has_lma {
+            validate_staging_layout(staging, &effective_version)?;
+        }
+
         // Overwrite guard + commit under the op locks. Lock order: the model
-        // READ guard first (held to the end of the function, across the
-        // auto-load below), then the version mutex — delete_model_core holds
-        // the model WRITE guard across unload + directory removal, so a
-        // whole-model delete cannot interleave between "version committed"
-        // and "model loaded" and resurrect the model on disk + registry.
+        // READ guard first, then the version mutex (never the reverse).
+        // delete_model_core holds the model WRITE guard across unload +
+        // directory removal, and delete_version_impl holds the same version
+        // mutex across unload + removal; both are excluded until the
+        // auto-load below has registered the version.
         // Without force, committing onto an existing version directory is
         // refused — the committed content is someone's truth, never silently
         // clobbered.
         let model_lock = model_op_lock(model_name);
         let _model_guard = model_lock.read().await;
         let version_lock = version_op_lock(model_name, &effective_version).await;
-        let version_guard = version_lock.lock().await;
+        let _version_guard = version_lock.lock().await;
 
         if !force
             && self
@@ -407,14 +494,14 @@ impl AdminUseCase {
                 .await;
         }
 
-        // Artifact retention and the drift patch above stay INSIDE the version
-        // lock: delete_version_impl removes exactly those artifacts under the
-        // same lock, so a delete can never slip between commit and housekeeping
-        // and leave an orphan .lma that would resurrect the version on restart.
-        // Auto-load runs outside the version lock but still under the model
-        // read guard — delete_model_core cannot interleave here either.
-        drop(version_guard);
-
+        // Artifact retention, the drift patch, AND auto-load all stay INSIDE
+        // the version lock: delete_version_impl removes exactly those
+        // artifacts and the version directory under the same lock, so it
+        // cannot slip between commit and housekeeping (leaving an orphan .lma
+        // that resurrects the version on restart) or observe the version as
+        // unloaded before the auto-load has registered it (loading from a
+        // deleted directory, or reporting a delete that raced the load).
+        // Holding the lock across the load serializes the two operations.
         let load_error = self
             .auto_load_uploaded(model_name, &effective_version, load)
             .await;
@@ -623,6 +710,64 @@ async fn swap_dir_into(src: &std::path::Path, dst: &std::path::Path) -> Result<(
     }
 }
 
+/// Root files an artifact (or a raw upload) may stage at the staging root.
+/// `.lma` archives are the upload source itself, which `commit_staging`
+/// skips; they are allowed by suffix instead of by name.
+const STAGING_ROOT_FILES: &[&str] = &[
+    "manifest.json",
+    "requirements.txt",
+    "README.md",
+    "readme.md",
+];
+
+/// Reject staged content that does not match the artifact layout contract.
+///
+/// Top-level directories must be the expected version, bare or `v`-prefixed;
+/// top-level files must be a known model-root file or the staged `.lma`.
+///
+/// The Python unpacker confines manifest paths to this layout, but
+/// `commit_staging` moves every top-level directory into the model
+/// repository with swap semantics. Without this check, a manifest naming a
+/// sibling version (or a raw file staged under one) could replace it without
+/// `force`. This is defense in depth on the core side of the boundary.
+///
+/// # Errors
+///
+/// Returns [`AppError::Validation`] naming the first offending entry, or
+/// [`AppError::Io`] when the staging directory cannot be read.
+pub fn validate_staging_layout(
+    staging: &std::path::Path,
+    expected_version: &str,
+) -> Result<(), AppError> {
+    let prefixed = format!("v{expected_version}");
+    for entry in std::fs::read_dir(staging).map_err(AppError::Io)? {
+        let entry = entry.map_err(AppError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry.file_type().map_err(AppError::Io)?;
+        let allowed = if file_type.is_dir() {
+            // Both spellings are legitimate: artifact content uses the
+            // manifest's normalized version dir, while a mixed raw upload
+            // may have staged its files under the raw URL spelling.
+            name == expected_version || name == prefixed
+        } else {
+            STAGING_ROOT_FILES.contains(&name.as_str()) || name.ends_with(".lma")
+        };
+        if !allowed {
+            let kind = if file_type.is_dir() {
+                "directory"
+            } else {
+                "file"
+            };
+            return Err(AppError::Validation(format!(
+                "artifact layout mismatch: unexpected {kind} '{name}' in upload staging \
+                 (expected the version directory '{expected_version}' or '{prefixed}', \
+                 a model-root file, or the .lma artifact)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Move all staged content into the model directory: directories become
 /// version dirs (swap semantics), files (manifest.json, requirements.txt)
 /// overwrite their model-root counterparts.
@@ -677,5 +822,306 @@ impl Drop for StagingGuard {
         crate::task_scope::spawn_observed("staging-cleanup", async move {
             let _ = tokio::fs::remove_dir_all(&path).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_control::AccessControl;
+    use crate::callback::{CallbackRunner, Protocol};
+    use crate::config::{CliOverrides, Config};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-upload-layout-test-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_foreign_version_dir() {
+        let dir = TempDir::new("foreign");
+        std::fs::create_dir(dir.path().join("2")).unwrap();
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        match err {
+            AppError::Validation(msg) => assert!(msg.contains("'2'"), "message: {msg}"),
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_foreign_v_prefixed_dir() {
+        let dir = TempDir::new("foreign-v");
+        std::fs::create_dir(dir.path().join("v2")).unwrap();
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        assert!(matches!(err, AppError::Validation(ref msg) if msg.contains("'v2'")));
+    }
+
+    #[test]
+    fn validate_staging_layout_accepts_bare_and_v_prefixed_expected_dir() {
+        let dir = TempDir::new("expected");
+        std::fs::create_dir(dir.path().join("1")).unwrap();
+        std::fs::create_dir(dir.path().join("v1")).unwrap();
+
+        assert!(validate_staging_layout(dir.path(), "1").is_ok());
+    }
+
+    #[test]
+    fn validate_staging_layout_accepts_whitelisted_root_files_and_lma() {
+        let dir = TempDir::new("root-files");
+        for name in [
+            "manifest.json",
+            "requirements.txt",
+            "README.md",
+            "readme.md",
+        ] {
+            touch(&dir.path().join(name));
+        }
+        touch(&dir.path().join("model_v1.lma"));
+
+        assert!(validate_staging_layout(dir.path(), "1").is_ok());
+    }
+
+    #[test]
+    fn validate_staging_layout_rejects_arbitrary_root_file() {
+        let dir = TempDir::new("evil-root");
+        touch(&dir.path().join("evil_root.py"));
+
+        let err = validate_staging_layout(dir.path(), "1").unwrap_err();
+        match err {
+            AppError::Validation(msg) => {
+                assert!(msg.contains("'evil_root.py'"), "message: {msg}")
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    /// While a (model, version) lock is held, lookups must reuse the same
+    /// allocation; after release a fresh one replaces the dead Weak.
+    #[tokio::test]
+    async fn version_op_lock_shares_arc_then_replaces_after_release() {
+        let locks = VersionOpLocks::new();
+        let first = version_op_lock_in(&locks, "m", "1");
+        let guard = first.clone().lock_owned().await;
+        let while_held = version_op_lock_in(&locks, "m", "1");
+        assert!(Arc::ptr_eq(&first, &while_held));
+
+        let weak_before = Arc::downgrade(&first);
+        drop(while_held);
+        drop(first);
+        drop(guard);
+        assert!(weak_before.upgrade().is_none());
+
+        let fresh = version_op_lock_in(&locks, "m", "1");
+        let stored = locks
+            .get(&("m".to_string(), "1".to_string()))
+            .and_then(|weak| weak.upgrade())
+            .expect("the fresh lock must be installed in the map");
+        assert!(Arc::ptr_eq(&fresh, &stored));
+    }
+
+    /// Concurrent callers of the same key share one lock even while it is
+    /// already held.
+    #[tokio::test]
+    async fn version_op_lock_concurrent_callers_share_one_arc() {
+        let locks = Arc::new(VersionOpLocks::new());
+        let first = version_op_lock_in(&locks, "m", "1");
+        let guard = first.clone().lock_owned().await;
+
+        let locks2 = locks.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let lock = version_op_lock_in(&locks2, "m", "1");
+            tx.send(Arc::as_ptr(&lock) as usize).unwrap();
+            let _guard = lock.lock_owned().await;
+        });
+
+        let waited = rx.await.unwrap();
+        assert_eq!(waited, Arc::as_ptr(&first) as usize);
+        assert!(!waiter.is_finished());
+        drop(guard);
+        waiter.await.unwrap();
+    }
+
+    /// A sweep triggered by many released model locks keeps a live one.
+    #[test]
+    fn model_op_lock_prune_keeps_held_entry() {
+        let locks = ModelOpLocks::new();
+        let held = model_op_lock_in(&locks, "held");
+        for i in 0..(OP_LOCK_PRUNE_THRESHOLD * 2) {
+            drop(model_op_lock_in(&locks, &format!("dead{i}")));
+        }
+        let len = locks.len();
+        assert!(
+            len <= OP_LOCK_PRUNE_THRESHOLD,
+            "released model op locks accumulated: {len} entries"
+        );
+        let again = model_op_lock_in(&locks, "held");
+        assert!(Arc::ptr_eq(&held, &again));
+    }
+
+    /// Historical (model, version) uploads/deletes must not accumulate lock
+    /// entries once their critical sections ended.
+    #[tokio::test]
+    async fn version_op_locks_do_not_grow_with_released_history() {
+        let model = format!("prune-version-{}", uuid::Uuid::new_v4());
+        for i in 0..(OP_LOCK_PRUNE_THRESHOLD * 3) {
+            drop(version_op_lock(&model, &i.to_string()).await);
+            drop(model_op_lock(&format!("{model}-{i}")));
+        }
+        let len = version_op_locks().len();
+        assert!(
+            len <= OP_LOCK_PRUNE_THRESHOLD * 2,
+            "released version op locks accumulated: {len} entries"
+        );
+    }
+
+    fn use_case(repo: PathBuf) -> AdminUseCase {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue,
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        AdminUseCase::new(
+            registry,
+            worker_manager,
+            Config::default(),
+            repo,
+            CliOverrides::default(),
+            Arc::new(AtomicBool::new(false)),
+            callback_runner,
+        )
+    }
+
+    /// A delete of the same version must not run while the upload's auto-load
+    /// is still in flight. Before the fix, `finalize_upload` released the
+    /// per-version lock before auto-loading, so the delete saw the version as
+    /// unloaded, removed its directory, and reported success while the
+    /// auto-load went on to load from a deleted directory.
+    ///
+    /// The upload is parked inside `auto_load_uploaded` (via the test gate)
+    /// with the version lock in whatever scope the implementation gives it;
+    /// the delete is then started and must remain blocked for the duration of
+    /// the gate. An invalid `config.yaml` makes the load fail without spawning
+    /// a worker, so the lock is still held across a real failure path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_version_cannot_interleave_with_upload_auto_load() {
+        let repo = TempDir::new("auto-load-race");
+        let staging = TempDir::new("auto-load-race-staging");
+        let model = format!("race-model-{}", uuid::Uuid::new_v4());
+        let version = "1";
+
+        // Raw (non-.lma) version upload: commit_staging moves `staging/1/`
+        // into `repo/<model>/1/`.
+        let staged_dir = staging.path().join(version);
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let model_file = staged_dir.join("model.py");
+        std::fs::write(&model_file, b"x = 1").unwrap();
+        std::fs::write(
+            staged_dir.join("config.yaml"),
+            b"model_paths: [unterminated\n",
+        )
+        .unwrap();
+
+        let gate = super::test_hooks::install_auto_load_gate(&model);
+        let uc = use_case(repo.path().to_path_buf());
+        let staged = vec![StagedUploadFile {
+            name: "model.py".to_string(),
+            path: model_file,
+            is_lma: false,
+        }];
+
+        let upload = tokio::spawn({
+            let uc = uc.clone();
+            let staging = staging.path().to_path_buf();
+            let model = model.clone();
+            async move {
+                uc.finalize_upload(&model, &staging, &staged, Some(version), true, false)
+                    .await
+            }
+        });
+
+        // The version is committed and auto-load has been reached while the
+        // per-version lock is (once fixed) still held.
+        gate.entered.notified().await;
+
+        let delete = tokio::spawn({
+            let uc = uc.clone();
+            let model = model.clone();
+            async move {
+                uc.delete_version(
+                    &AccessControl::default(),
+                    None,
+                    Protocol::Http,
+                    &model,
+                    version,
+                    true,
+                )
+                .await
+            }
+        });
+
+        // The delete must stay blocked on the version lock for the whole time
+        // the auto-load is parked.
+        let completed_while_loading = tokio::time::timeout(Duration::from_millis(500), async {
+            while !delete.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            !completed_while_loading,
+            "delete_version ran to completion while the upload auto-load was in flight; \
+             the per-version lock must be held across auto_load_uploaded"
+        );
+
+        gate.release.notify_one();
+
+        let outcome = upload.await.unwrap().unwrap();
+        assert!(
+            outcome.load_error.is_some(),
+            "the invalid config.yaml must surface a load error"
+        );
+        delete.await.unwrap().unwrap();
+        assert!(
+            !repo.path().join(&model).join(version).exists(),
+            "delete_version must remove the version after the auto-load finishes"
+        );
     }
 }

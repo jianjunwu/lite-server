@@ -78,6 +78,40 @@ def test_should_record_lockout_once(ctx):
     assert len(audit_rows(ctx.store, "account_locked")) == 1
 
 
+def test_should_audit_ip_throttle_once_not_per_rejected_request(ctx, monkeypatch):
+    """Once a source IP is throttled, every rejected request used to append a
+    login_throttled row; an unauthenticated client could grow the audit table
+    without bound. Audit the threshold crossing only."""
+    monkeypatch.setattr(auth_module, "IP_LOCK_THRESHOLD", 3)
+    # Distinct unknowns avoid the per-account lockout at LOCK_THRESHOLD.
+    for i in range(3):
+        assert login(ctx.client, f"ghost{i}", "wrong-pass-1").status_code == 401
+    assert len(audit_rows(ctx.store, "login_throttled")) == 1
+
+    rows_before = len(audit_rows(ctx.store))
+    for _ in range(10):
+        res = login(ctx.client, "another-ghost", "wrong-pass-1")
+        assert res.status_code == 429
+    assert len(audit_rows(ctx.store)) == rows_before
+    assert len(audit_rows(ctx.store, "login_throttled")) == 1
+
+
+def test_should_truncate_overlong_fields_at_the_audit_boundary(ctx):
+    overlong = "z" * 1000
+    ctx.store.record_audit("probe", actor=overlong, target=overlong, ip=overlong)
+    row = audit_rows(ctx.store, "probe")[-1]
+    assert len(row["actor"]) == auth_module.AUDIT_FIELD_MAX
+    assert len(row["target"]) == auth_module.AUDIT_FIELD_MAX
+    assert len(row["ip"]) == auth_module.AUDIT_FIELD_MAX
+
+
+def test_should_not_store_an_overlong_username_as_the_audit_target(ctx):
+    res = login(ctx.client, "x" * 1000, "wrong-pass-1")
+    assert res.status_code == 401
+    row = audit_rows(ctx.store, "login_failure")[-1]
+    assert len(row["target"]) <= auth_module.AUDIT_FIELD_MAX
+
+
 def test_should_record_user_crud_password_change_and_session_revoke(ctx):
     login(ctx.client, "admin", "Admin-pass-1234")
     ctx.client.post("/api/users", headers=CSRF,
@@ -105,6 +139,20 @@ def test_should_serve_audit_entries_to_admin(ctx):
     assert res.status_code == 200
     entries = res.json()["entries"]
     assert any(e["action"] == "login_success" for e in entries)
+
+
+def test_audit_failure_does_not_turn_a_committed_mutation_into_a_500(ctx, monkeypatch):
+    """The mutation already committed upstream; a failing audit insert must
+    be logged and swallowed, not escape the middleware as a 500."""
+    login(ctx.client, "admin", "Admin-pass-1234")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("audit store gone")
+
+    monkeypatch.setattr(ctx.store, "record_audit", _boom)
+    res = ctx.client.post("/api/i/plain/v2/models/m/infer", headers=CSRF,
+                          json={"input": 1})
+    assert res.status_code == 200, res.text
 
 
 @pytest.fixture

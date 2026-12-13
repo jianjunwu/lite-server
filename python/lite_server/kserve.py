@@ -80,6 +80,25 @@ def _decode_bytes_elements(mv: memoryview, name: str) -> list[bytes]:
     return out
 
 
+def _declared_shape(inp: dict, name: str) -> list[int] | None:
+    """The head's `shape` for an input, validated as an array of ints.
+
+    The Triton head parser only deserialises
+    name/data/parameters.binary_data_size, so shape and datatype arrive here
+    verbatim; a non-int dimension (e.g. ["2"]) made reshape raise TypeError
+    and escape as a 500."""
+    shape = inp.get("shape")
+    if shape is not None and (
+        not isinstance(shape, list)
+        or not all(isinstance(d, int) and not isinstance(d, bool) for d in shape)
+    ):
+        raise HTTPException(
+            400, f"input {name}: shape must be an array of integers, got {shape!r}",
+            error_type="invalid_request_error", code="invalid_triton_binary_head",
+        )
+    return shape
+
+
 def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
     """`ctx.binary_data` (memoryview view) -> `{name: np.ndarray}` view
     (BYTES -> `list[bytes]`, symmetric with the Rust response side).
@@ -106,7 +125,24 @@ def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
                 error_type="invalid_request_error", code="invalid_triton_binary_head",
             )
         if datatype == "BYTES":
-            result[name] = _decode_bytes_elements(mv, name)
+            shape = _declared_shape(inp, name)
+            elements = _decode_bytes_elements(mv, name)
+            # BYTES carries no numpy dtype to reshape; validate the declared
+            # element count explicitly so a shape-vs-count mismatch (which
+            # would mislead a backend reshaping by shape) is a 400.
+            if shape is not None:
+                product = 1
+                for dim in shape:
+                    product *= dim
+                if product != len(elements):
+                    raise HTTPException(
+                        400,
+                        f"input {name} data does not match declared datatype/shape: "
+                        f"shape {shape!r} implies {product} elements, got {len(elements)}",
+                        error_type="invalid_request_error",
+                        code="invalid_triton_binary_head",
+                    )
+            result[name] = elements
             continue
         dtype = _NP_DTYPE.get(datatype)
         if dtype is None:
@@ -114,19 +150,7 @@ def parse_inputs(ctx) -> dict[str, np.ndarray | list[bytes]]:
                 400, f"unsupported datatype {datatype!r} for input {name}",
                 error_type="invalid_request_error", code="invalid_triton_binary_head",
             )
-        # shape must be an array of ints. The Triton head parser only
-        # deserialises name/data/parameters.binary_data_size, so shape and
-        # datatype arrive here verbatim; a non-int dimension (e.g. ["2"])
-        # made reshape raise TypeError and escape as a 500.
-        shape = inp.get("shape")
-        if shape is not None and (
-            not isinstance(shape, list)
-            or not all(isinstance(d, int) and not isinstance(d, bool) for d in shape)
-        ):
-            raise HTTPException(
-                400, f"input {name}: shape must be an array of integers, got {shape!r}",
-                error_type="invalid_request_error", code="invalid_triton_binary_head",
-            )
+        shape = _declared_shape(inp, name)
         try:
             arr = np.frombuffer(mv, dtype=dtype)  # zero-copy view
             if shape is not None:

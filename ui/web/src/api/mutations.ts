@@ -66,6 +66,23 @@ export function setKeyRequester(requester: KeyRequester | null) {
 }
 
 /**
+ * Resolve the admin key for a transfer whose body cannot be replayed after a
+ * 401. Reuses the stored key, otherwise prompts before any bytes are sent.
+ * Returns null when the user dismissed the prompt (abort the transfer) and
+ * undefined when no provider is mounted, so the request proceeds anonymously.
+ */
+export async function resolveAdminKeyForTransfer(
+  instanceId: string,
+): Promise<string | null | undefined> {
+  const stored = getAdminKey(instanceId);
+  if (stored) return stored;
+  if (!keyRequester) return undefined;
+  const key = await keyRequester(instanceId);
+  if (key) setAdminKey(instanceId, key);
+  return key;
+}
+
+/**
  * Run an admin mutation; on the first 401, prompt for the instance admin key
  * (sessionStorage), then retry exactly once.
  */
@@ -117,47 +134,75 @@ export function uploadModelFiles(
   const xhr = new XMLHttpRequest();
   const load = opts.load ?? true;
   const url = `/api/i/${enc(instanceId)}/v2/repository/models/${enc(model)}/versions/${enc(version)}/upload?load=${load}${opts.force ? '&force=true' : ''}`;
+  let aborted = false;
 
   const promise = new Promise<UploadResult>((resolve, reject) => {
-    xhr.upload.addEventListener('progress', (e) => {
-      if (e.lengthComputable && opts.onProgress) {
-        opts.onProgress(Math.round((e.loaded / e.total) * 100), e.loaded, e.total);
+    const start = (adminKey: string | null | undefined) => {
+      if (aborted || adminKey === null) {
+        reject(new ApiError(0, null, null, 'upload cancelled'));
+        return;
       }
-    });
-    xhr.addEventListener('load', () => {
-      let body: unknown = null;
-      try {
-        body = JSON.parse(xhr.responseText);
-      } catch {
-        // Non-JSON error body.
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(body as UploadResult);
-      } else {
-        // XHR bypasses client.ts — report an expired BFF session here.
-        notifyBffUnauthorized(xhr.status, body);
-        // Share the envelope parser: `error` is an object on the instance
-        // wire, and String(error) would render "[object Object]".
-        reject(new ApiError(
-          xhr.status,
-          xhr.getResponseHeader('x-request-id'),
-          body,
-          errorMessage(body, xhr.status),
-        ));
-      }
-    });
-    xhr.addEventListener('error', () => reject(new ApiError(0, null, null, 'network error')));
-    xhr.addEventListener('abort', () => reject(new ApiError(0, null, null, 'upload cancelled')));
+      xhr.upload.addEventListener('progress', (e) => {
+        if (e.lengthComputable && opts.onProgress) {
+          opts.onProgress(Math.round((e.loaded / e.total) * 100), e.loaded, e.total);
+        }
+      });
+      xhr.addEventListener('load', () => {
+        let body: unknown = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          // Non-JSON error body.
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(body as UploadResult);
+        } else {
+          // XHR bypasses client.ts — report an expired BFF session here.
+          notifyBffUnauthorized(xhr.status, body);
+          // Share the envelope parser: `error` is an object on the instance
+          // wire, and String(error) would render "[object Object]".
+          reject(new ApiError(
+            xhr.status,
+            xhr.getResponseHeader('x-request-id'),
+            body,
+            errorMessage(body, xhr.status),
+          ));
+        }
+      });
+      xhr.addEventListener('error', () => reject(new ApiError(0, null, null, 'network error')));
+      xhr.addEventListener('abort', () => reject(new ApiError(0, null, null, 'upload cancelled')));
 
-    const form = new FormData();
-    for (const file of files) form.append('files', file, file.name);
+      const form = new FormData();
+      for (const file of files) form.append('files', file, file.name);
 
-    xhr.open('POST', url);
-    xhr.setRequestHeader('x-requested-with', 'lite-ui');
-    const key = getAdminKey(instanceId);
-    if (key) xhr.setRequestHeader('x-admin-key', key);
-    xhr.send(form);
+      xhr.open('POST', url);
+      xhr.setRequestHeader('x-requested-with', 'lite-ui');
+      if (adminKey) xhr.setRequestHeader('x-admin-key', adminKey);
+      xhr.send(form);
+    };
+
+    const stored = getAdminKey(instanceId);
+    const requester = keyRequester;
+    if (stored) {
+      start(stored);
+    } else if (!requester) {
+      // No provider to ask: send anonymously, as before.
+      start(undefined);
+    } else {
+      // The multipart body cannot be replayed after a 401, so ask for the key
+      // before any bytes leave the browser instead of retrying the upload.
+      requester(instanceId).then((key) => {
+        if (key) setAdminKey(instanceId, key);
+        start(key);
+      }, reject);
+    }
   });
 
-  return { promise, abort: () => xhr.abort() };
+  return {
+    promise,
+    abort: () => {
+      aborted = true;
+      xhr.abort();
+    },
+  };
 }

@@ -76,6 +76,7 @@ async fn unary_panic_containment(request: Request, next: Next) -> Response {
     match AssertUnwindSafe(next.run(request)).catch_unwind().await {
         Ok(response) => response,
         Err(payload) => {
+            crate::metrics::prometheus::record_panic("http_unary");
             // The payload can carry internal state — log it, never echo it.
             let panic = payload
                 .downcast_ref::<&str>()
@@ -149,6 +150,9 @@ mod tests {
     /// serving afterwards.
     #[tokio::test]
     async fn panicking_unary_handler_returns_500_and_server_survives() {
+        let panic_counter =
+            || crate::metrics::prometheus::PANICS_TOTAL.with_label_values(&["http_unary"]);
+        let before = panic_counter().get();
         let app = guarded_router();
         let response = app
             .clone()
@@ -162,6 +166,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            panic_counter().get() >= before + 1.0,
+            "a contained unary panic must be counted"
+        );
         let body = body_string(response).await;
         assert_eq!(body, r#"{"error":"internal server error"}"#);
         assert!(

@@ -11,10 +11,12 @@ import type {
   ModelList,
   ReadyResponse,
   RepoIndexResponse,
+  RepositoryDriftResponse,
   ServerInfo,
   TimelineAllResponse,
   TimelineSnapshot,
   VersionsResponse,
+  WorkerLogsResponse,
 } from './types';
 
 export function useInstances() {
@@ -61,7 +63,7 @@ export function useModels(instanceId: string | null) {
   });
 }
 
-export function useVersions(instanceId: string | null, model: string) {
+export function useVersions(instanceId: string | null, model: string, active = true) {
   return useQuery({
     queryKey: [instanceId, 'versions', model],
     queryFn: async (): Promise<VersionsResponse | null> => {
@@ -73,8 +75,10 @@ export function useVersions(instanceId: string | null, model: string) {
         throw err;
       }
     },
-    // An empty model would poll /v2/models//versions (404) forever.
-    enabled: instanceId !== null && model !== '',
+    // An empty model would poll /v2/models//versions (404) forever. `active`
+    // lets the models page skip the runtime probe for collapsed/unloaded
+    // cards (the repository scan already supplies their rows).
+    enabled: instanceId !== null && model !== '' && active,
     refetchInterval: 10_000,
   });
 }
@@ -90,12 +94,34 @@ export function useRepoIndex(instanceId: string | null) {
   });
 }
 
+/** Config-vs-disk drift report (read-only): versions configured but absent
+ * on disk, and disk versions nothing references. Admin-gated on the instance,
+ * hence the `active` switch so viewers never poll it. */
+export function useRepositoryDrift(
+  instanceId: string | null,
+  refetchInterval: number | false = 10_000,
+  active = true,
+) {
+  return useQuery({
+    queryKey: [instanceId, 'repository-drift'],
+    queryFn: () => apiFetch<RepositoryDriftResponse>(instanceId!, '/v2/repository/drift'),
+    enabled: instanceId !== null && active,
+    refetchInterval,
+    retry: 1,
+  });
+}
+
 export interface MergedModelsResult {
   data: MergedModel[];
   isLoading: boolean;
   /** True on older servers without /v2/repository/index — the list then
    * degrades to the loaded-only view. */
   repoUnavailable: boolean;
+  /** A source query settled in error. Callers must render an error state
+   * instead of an empty/not-found state. */
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
 }
 
 /** Models page data: every model in the repository plus runtime state. */
@@ -110,6 +136,12 @@ export function useMergedModels(instanceId: string | null): MergedModelsResult {
     data,
     isLoading: modelsQuery.isLoading || repoQuery.isLoading,
     repoUnavailable: repoQuery.isError,
+    isError: modelsQuery.isError || repoQuery.isError,
+    error: modelsQuery.error ?? repoQuery.error,
+    refetch: () => {
+      void modelsQuery.refetch();
+      void repoQuery.refetch();
+    },
   };
 }
 
@@ -119,12 +151,23 @@ export interface MergedVersionsResult extends MergedVersions {
   inRepo: boolean;
   /** At least one version is currently loaded. */
   hasLoaded: boolean;
+  /** A source query settled in error. Callers must render an error state
+   * instead of an empty/not-found state. */
+  isError: boolean;
+  error: Error | null;
+  refetch: () => void;
 }
 
-/** One model's versions: registry state overlaid on the repository scan. */
-export function useMergedVersions(instanceId: string | null, model: string): MergedVersionsResult {
+/** One model's versions: registry state overlaid on the repository scan.
+ * `active=false` keeps repository rows but stops polling the runtime
+ * /versions endpoint (unloaded cards would 404 forever). */
+export function useMergedVersions(
+  instanceId: string | null,
+  model: string,
+  active = true,
+): MergedVersionsResult {
   const repoQuery = useRepoIndex(instanceId);
-  const versionsQuery = useVersions(instanceId, model);
+  const versionsQuery = useVersions(instanceId, model, active);
   const merged = useMemo(
     () =>
       mergeVersionList(
@@ -138,6 +181,12 @@ export function useMergedVersions(instanceId: string | null, model: string): Mer
     isLoading: versionsQuery.isLoading || repoQuery.isLoading,
     inRepo: (repoQuery.data?.models ?? []).some((e) => e.name === model),
     hasLoaded: merged.versions.some((v) => v.loaded),
+    isError: versionsQuery.isError || repoQuery.isError,
+    error: versionsQuery.error ?? repoQuery.error,
+    refetch: () => {
+      void versionsQuery.refetch();
+      void repoQuery.refetch();
+    },
   };
 }
 
@@ -162,6 +211,29 @@ export function useModelHealth(instanceId: string | null, model: string, version
     queryFn: () => apiFetch<ModelHealth>(instanceId!, path),
     enabled: instanceId !== null && active,
     refetchInterval: 10_000,
+  });
+}
+
+/** Recent worker stderr lines for one version, optionally filtered to one
+ * worker. Read-only admin data: callers gate it on `active`. */
+export function useWorkerLogs(
+  instanceId: string | null,
+  model: string,
+  version: string,
+  workerId: number | null,
+  limit = 200,
+  active = true,
+) {
+  const params = new URLSearchParams();
+  if (workerId !== null) params.set('worker_id', String(workerId));
+  params.set('limit', String(limit));
+  const path = `/v2/models/${encodeURIComponent(model)}/versions/${encodeURIComponent(version)}/logs?${params.toString()}`;
+  return useQuery({
+    queryKey: [instanceId, 'worker-logs', model, version, workerId, limit],
+    queryFn: () => apiFetch<WorkerLogsResponse>(instanceId!, path),
+    enabled: instanceId !== null && model !== '' && version !== '' && active,
+    refetchInterval: 10_000,
+    retry: 1,
   });
 }
 

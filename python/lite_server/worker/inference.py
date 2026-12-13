@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -26,12 +27,18 @@ import zmq
 from lite_server.api import LitAPI
 from lite_server.callbacks import load_callbacks
 from lite_server.chat import openai_capabilities
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    current_request,
+)
 from lite_server.exceptions import HTTPException
 from lite_server.pipeline import (
     Pipeline,
     extract_response_meta,
 )
+from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (  # noqa: F401 — re-export; the
 # historical ``lite_server.worker.inference.X`` path keeps working.
     _build_single_response,
@@ -79,7 +86,13 @@ def parse_args():
 
 
 class _LevelPrefixFormatter(logging.Formatter):
-    """Formatter that outputs [WARN] instead of [WARNING] to align with Rust stderr parser."""
+    """Formatter that outputs [WARN] instead of [WARNING] to align with Rust stderr parser.
+
+    When a request is bound (see ``lite_server.context.request_context``), the
+    message line is enriched with ``request_id=`` / ``trace_id=`` so worker
+    logs correlate with the originating request. The ``[LEVEL]`` prefix stays
+    on every line, including multi-line traceback lines.
+    """
 
     _LEVEL_MAP = {
         logging.DEBUG: "DEBUG",
@@ -92,6 +105,17 @@ class _LevelPrefixFormatter(logging.Formatter):
     def format(self, record):
         prefix = self._LEVEL_MAP.get(record.levelno, record.levelname)
         s = f"{record.pathname}:{record.lineno} {record.getMessage()}"
+        # Enrich the message line with the bound request identity. Empty ids
+        # are omitted so an unbound (or empty-meta) context adds no noise.
+        snapshot = current_request()
+        if snapshot is not None:
+            ids = []
+            if snapshot.request_id:
+                ids.append(f"request_id={snapshot.request_id}")
+            if snapshot.trace_id:
+                ids.append(f"trace_id={snapshot.trace_id}")
+            if ids:
+                s = f"{s} {' '.join(ids)}"
         if record.exc_info:
             if not record.exc_text:
                 record.exc_text = self.formatException(record.exc_info)
@@ -188,7 +212,18 @@ def _discover_routes(instance: LitAPI) -> None:
     instance._route_handlers = {p: (h, ms) for p, (h, ms) in handlers.items()}
 
 
-def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
+def _safe_teardown(lit_api, log: logging.Logger | None) -> None:
+    """Best-effort teardown; a teardown failure never masks the reason it was
+    invoked (load error or shutdown request)."""
+    logger = log or logging.getLogger(__name__)
+    try:
+        _run_teardown(lit_api, logger)
+    except BaseException as e:
+        logger.error("teardown failed: %s", _format_exc_brief(e))
+
+
+def load_litapi(model_py_path: str, config: dict, device: str = "cpu", *,
+                log: logging.Logger | None = None):
     model_dir = os.path.dirname(os.path.abspath(model_py_path))
 
     # Protect stdout during model module import and setup.
@@ -238,7 +273,15 @@ def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
 
         pipeline.trigger_lifecycle("before_setup", config, device)
         instance.setup(device)
-        pipeline.trigger_lifecycle("after_setup", instance)
+        # Attach before the post-setup steps so a teardown after a later
+        # failure can run lifecycle hooks as well as LitAPI.teardown().
+        instance._pipeline = pipeline
+        try:
+            pipeline.trigger_lifecycle("after_setup", instance)
+        except BaseException:
+            # setup() completed, so release whatever it acquired.
+            _safe_teardown(instance, log)
+            raise
 
     # Store pipeline on the instance for later use
     instance._pipeline = pipeline
@@ -246,22 +289,29 @@ def load_litapi(model_py_path: str, config: dict, device: str = "cpu"):
     # Discover @route handlers and build the shared route pipeline (reuses the
     # model's global callback chain; per-route callbacks are out of scope —
     # constraint #3, gateway concern).
-    _discover_routes(instance)
-    if instance._route_handlers:
-        instance._route_pipeline = Pipeline.for_route(callbacks)
+    try:
+        _discover_routes(instance)
+        if instance._route_handlers:
+            instance._route_pipeline = Pipeline.for_route(callbacks)
+    except BaseException:
+        # Same contract: after a successful setup, a route-discovery failure
+        # still tears the model down before propagating.
+        _safe_teardown(instance, log)
+        raise
 
     return instance
 
 
 def _start_parent_watchpoint(log: logging.Logger, server_pid=None):
-    """Best-effort 1Hz self-terminate if our parent (the server) dies.
+    """Test-only asyncio-task watchpoint, superseded by the OS-thread variant.
 
-    Production-default (was test-only, gated by LITESERVER_DIE_WITH_PARENT).
-    Covers SIGKILL / abort of the server — paths its own watchdog and
-    ``kill_on_drop`` cannot reach. ``os._exit`` is intentional: the ZMQ sockets
-    are dead once the server is gone, so graceful teardown would just hang.
-    Best-effort 1Hz — inference must yield to the asyncio loop for the tick to
-    fire. Returns the watcher task (caller holds the strong ref) or exits the
+    Production uses :func:`_start_parent_watchpoint_sync` on both the async
+    and continuous-batching worker paths: an asyncio task only ticks when the
+    event loop yields, so a synchronous ``LitAPI`` method running inline would
+    delay orphan detection. This variant is kept because the legacy tests pin
+    its ``server_pid`` semantics; new production code must not call it.
+
+    Returns the watcher task (caller holds the strong ref) or exits the
     process immediately if already orphaned at startup.
 
     *server_pid* is the pid of the server process captured when ``worker_main``
@@ -309,11 +359,14 @@ def _start_parent_watchpoint(log: logging.Logger, server_pid=None):
 
 
 def _start_parent_watchpoint_sync(log: logging.Logger, server_pid=None, stop_event=None):
-    """Daemon-thread variant of :func:`_start_parent_watchpoint` for use with
-    the synchronous CB loop.  Same semantics: compare *server_pid* against the
-    live ``getppid()``; return a started daemon thread that exits the process
-    if the parent ever changes.  See the async version for details on the
-    *server_pid* contract.
+    """Daemon-thread parent watchpoint used by both worker paths.
+
+    The async loop calls this instead of the legacy asyncio-task variant so a
+    synchronous ``LitAPI`` method blocking the event loop cannot delay orphan
+    detection.  Semantics: compare *server_pid* against the live ``getppid()``;
+    return a started daemon thread that exits the process if the parent ever
+    changes.  See :func:`_start_parent_watchpoint` for the *server_pid*
+    contract.
 
     *stop_event* is a test hook: when given, the 1 Hz tick waits on it and the
     thread returns cleanly once set — letting tests ``join()`` the thread
@@ -339,6 +392,12 @@ def _start_parent_watchpoint_sync(log: logging.Logger, server_pid=None, stop_eve
         while True:
             if stop_event is not None:
                 if stop_event.wait(1):
+                    return
+                # Re-check after the timed wait: a stop set while the wait
+                # timed out must win over the ppid comparison, so a test that
+                # is tearing its monkeypatches down can never leak this thread
+                # into a spurious os._exit.
+                if stop_event.is_set():
                     return
             else:
                 time.sleep(1)
@@ -382,20 +441,27 @@ def _track_task(pending_tasks: dict, active_streams: dict, uid: str, task: async
     task.add_done_callback(_on_done)
 
 
-async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.Logger, server_pid=None, _pending=None):
+async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.Logger, server_pid=None, _pending=None, _watchpoint_stop=None):
     """Handle single + batch + stream requests asynchronously.
 
     *_pending* is a test hook: when given, it replaces the loop's internal
-    pending-task map so tests can observe reaping. Production never passes
-    it (mirrors the ``stop_event`` hook on ``_start_parent_watchpoint_sync``).
+    pending-task map so tests can observe reaping. *_watchpoint_stop* is a
+    test hook forwarded to the OS-thread parent watchpoint so the thread can
+    be joined before monkeypatch teardown. Production passes neither (it
+    mirrors the ``stop_event`` hook on ``_start_parent_watchpoint_sync``).
     """
     pending_tasks: dict[str, asyncio.Task] = _pending if _pending is not None else {}
     active_streams: dict[str, asyncio.Task] = {}
 
     # Self-terminate if the server (our parent) dies — including SIGKILL, which
-    # the server's own watchdog can't catch. Production-default (was test-only).
-    # Hold a strong reference so the watcher task isn't garbage-collected.
-    _parent_watcher = _start_parent_watchpoint(log, server_pid=server_pid)
+    # the server's own watchdog can't catch. Run this on a daemon OS thread,
+    # not an asyncio task: a synchronous LitAPI method executes inline on this
+    # event loop, and a blocked loop must not delay orphan detection. The
+    # thread is started exactly once here; the CB path starts its own.
+    _watchpoint_stop = _watchpoint_stop if _watchpoint_stop is not None else threading.Event()
+    _parent_watcher = _start_parent_watchpoint_sync(
+        log, server_pid=server_pid, stop_event=_watchpoint_stop,
+    )
 
     cancelled = False
     try:
@@ -411,7 +477,17 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                 request = Request()
                 request.ParseFromString(req_bytes)
             except Exception as e:
-                await socket.send(_make_error_response("", f"Protobuf parse: {e}").SerializeToString())
+                await socket.send(
+                    _make_error_response(
+                        "", f"Protobuf parse: {e}", origin="worker"
+                    ).SerializeToString()
+                )
+                continue
+
+            if request.HasField("cancel"):
+                # Mark the in-flight uid; the pipeline stops at its next stage
+                # boundary. Unknown uids are late frames and a no-op.
+                CANCEL_REGISTRY.cancel(request.uid)
                 continue
 
             if request.HasField("stop"):
@@ -443,11 +519,24 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
                     _handle_request_async(lit_api, request, socket, log,
                                           active_streams)
                 )
+                # A route call registers its (possible) stream under the
+                # request uid, but this task has not run yet. Register it
+                # synchronously here — before the loop reads the next frame —
+                # so a StreamCancel the receive loop handles inline finds the
+                # task instead of being silently dropped. The done callback
+                # and the route path's finally reclaim the alias.
+                if request.HasField("route_call"):
+                    active_streams[request.uid] = task
                 _track_task(pending_tasks, active_streams, request.uid, task, log)
     except asyncio.CancelledError:
         # Task cancelled (e.g. asyncio.run SIGINT shutdown): fall through to
         # the shutdown cleanup below instead of skipping it, then re-raise.
         cancelled = True
+    except BaseException:
+        # Any other escape (unexpected receiver failure) must not leak the
+        # watcher thread past this loop.
+        _watchpoint_stop.set()
+        raise
 
     # Cancel any pending tasks on shutdown
     for uid, t in list(pending_tasks.items()):
@@ -472,9 +561,29 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
     # per-session resources (on_close is exception-isolated).
     for sid, entry in list(active_streams.items()):
         if isinstance(entry, _BidiSession):
+            # The snapshot predates the awaits below: a grace timer may have
+            # terminalized this session (and fired its hooks) while an earlier
+            # session was being swept. Re-check ownership and claim the hooks
+            # synchronously before the first await; otherwise both paths fire
+            # on_close / on_stream_close for one stream.
+            if active_streams.get(sid) is not entry or not _claim_bidi_terminal(entry):
+                active_streams.pop(sid, None)
+                continue
+            entry.closed = True
             await _close_bidi_quietly(entry.on_close, entry.ctx, sid, log)
+            # Mirror decoupled/uni shutdown: the stream is terminal, so the
+            # on_stream_close hook fires once with "cancel".
+            pipe = _get_pipeline(lit_api)
+            if pipe is not None:
+                await pipe.run_on_stream_close(entry.ctx, "cancel")
             active_streams.pop(sid, None)
         elif isinstance(entry, _DecoupledSession):
+            # A background push may have closed/cancelled the session (and
+            # fired "done"/"cancel") while an earlier session was being
+            # swept. Its terminal paths pop the session, so a missing entry
+            # means it already terminated; do not fire the hook again.
+            if active_streams.get(sid) is not entry:
+                continue
             # Signal the decoupled sender so the model's push loop can
             # release resources (cooperative cancel, no StreamDone).
             entry.sender.cancel()
@@ -486,6 +595,10 @@ async def run_async_loop(lit_api: LitAPI, socket, model_name: str, log: logging.
             if pipe is not None:
                 await pipe.run_on_stream_close(entry.ctx, "cancel")
             active_streams.pop(sid, None)
+
+    # Stop the watchpoint thread on every loop exit (graceful stop, ETERM, or
+    # cancellation). In production this only runs during worker shutdown.
+    _watchpoint_stop.set()
 
     if cancelled:
         raise asyncio.CancelledError()
@@ -576,12 +689,86 @@ def _run_teardown(lit_api, log):
             pipe.trigger_lifecycle("after_teardown", lit_api)
     if pipe is not None:
         pipe.close()
+    # Bound worker exit: a route handler thread may still be finishing a
+    # loopback inference. Disposing the pool without waiting keeps shutdown
+    # from being held open by that in-flight request.
+    from lite_server.server_proxy import shutdown_infer_executor
+    shutdown_infer_executor()
+
+
+def _handle_sigterm(ready: threading.Event | None,
+                    pending: threading.Event | None) -> None:
+    """React to SIGTERM: record it while loading, interrupt once serving.
+
+    There is no safe teardown point mid-load, so a signal arriving before
+    *ready* is latched in *pending* instead of interrupting model setup. The
+    post-load check then tears down and exits rather than serving a worker the
+    core already asked to stop. Once ready, raising ``KeyboardInterrupt`` on
+    the main thread reuses the teardown arms in :func:`worker_main`.
+    """
+    if ready is not None and not ready.is_set():
+        if pending is not None:
+            pending.set()
+        return
+    raise KeyboardInterrupt
+
+
+def _honor_pending_sigterm(ready: threading.Event, pending: threading.Event,
+                           lit_api, log: logging.Logger) -> None:
+    """Make SIGTERM actionable after load and honor one received mid-load.
+
+    Sets *ready* so later signals interrupt the serve loop. If a signal was
+    latched while loading, runs a best-effort teardown and exits without
+    serving. A signal delivered between ``ready.set()`` and the latch check
+    raises ``KeyboardInterrupt``; treat that as the same stop request.
+    """
+    try:
+        ready.set()
+        stop_requested = pending.is_set()
+    except KeyboardInterrupt:
+        stop_requested = True
+    if not stop_requested:
+        return
+    log.info("SIGTERM received during model load; shutting down")
+    _safe_teardown(lit_api, log)
+    sys.exit(0)
+
+
+def _install_sigterm_handler(ready: threading.Event | None = None,
+                             pending: threading.Event | None = None):
+    """Route SIGTERM into the KeyboardInterrupt teardown path.
+
+    The core stops workers with SIGTERM. Raising ``KeyboardInterrupt`` on the
+    main thread reuses the ``except KeyboardInterrupt`` arms in
+    :func:`worker_main`, so ``_run_teardown`` (``LitAPI.teardown`` plus the
+    lifecycle callbacks) runs instead of the interpreter exiting without it.
+
+    *ready* lets ``worker_main`` install the handler before model loading and
+    latch signals into *pending* until loading completes (see
+    :func:`_handle_sigterm`). ``None`` means always ready.
+
+    Returns ``True`` when a handler was installed. Platforms without SIGTERM
+    and calls from non-main threads keep the interpreter/default behavior;
+    ``signal.signal`` itself is also rejected off the main thread.
+    """
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None or threading.current_thread() is not threading.main_thread():
+        return False
+
+    def _handle(_signum, _frame):
+        _handle_sigterm(ready, pending)
+
+    try:
+        signal.signal(sigterm, _handle)
+    except (ValueError, OSError):
+        return False
+    return True
 
 
 def worker_main():
     # Capture the server pid *before* anything else — model loading may take
     # many seconds and the server could die in that window.  When we reach
-    # _start_parent_watchpoint we compare the live ppid against this snapshot
+    # _start_parent_watchpoint_sync we compare the live ppid against this snapshot
     # to decide whether we were orphaned during init.  Using a snapshot also
     # fixes the ppid==1 false-positive when lite-server itself is pid 1 in a
     # container (docker commit / docker run without --init).
@@ -595,23 +782,41 @@ def worker_main():
 
     log.info(f"Worker {args.worker_id} starting, device={args.device}, endpoint={args.endpoint}")
 
+    # Install early so SIGTERM during loading is not handled by the default
+    # handler (which would skip any teardown). Until the worker is ready the
+    # handler latches the request in sigterm_pending because there is no safe
+    # mid-load teardown point; the post-load check honors it.
+    sigterm_ready = threading.Event()
+    sigterm_pending = threading.Event()
+    _install_sigterm_handler(sigterm_ready, sigterm_pending)
+
+    lit_api = None
     try:
         config = load_model_config(args.config)
-        lit_api = load_litapi(args.model_py, config, device=args.device)
+        lit_api = load_litapi(args.model_py, config, device=args.device, log=log)
         # Inside the try: a malformed metadata() declaration fails the load
         # with the same error handshake as any other startup failure.
         declared_metadata = worker_metadata(lit_api)
         log.info("Model loaded successfully")
     except Exception as e:
         log.error(f"Failed to load model: {e}")
+        # load_litapi already tears down failures after setup(); metadata
+        # discovery happens here, so cover that case too. Never mask the
+        # original load error.
+        if lit_api is not None:
+            _safe_teardown(lit_api, log)
         print(json.dumps({
-            "protocol_version": 2,
+            "protocol_version": 3,
             "backend_kind": "python",
             "status": "error",
             "worker_id": args.worker_id,
             "message": str(e),
         }), flush=True)
         sys.exit(1)
+
+    # A SIGTERM during load was latched, not raised. Now that setup completed,
+    # honor it instead of serving a worker the core already asked to stop.
+    _honor_pending_sigterm(sigterm_ready, sigterm_pending, lit_api, log)
 
     # One ServerProxy per worker, shared by all @route calls (cheap: no I/O
     # at construction; queries go out lazily per call).
@@ -647,7 +852,7 @@ def worker_main():
         "openai": openai_capabilities(lit_api),
     }
     ready_payload = json.dumps({
-        "protocol_version": 2,
+        "protocol_version": 3,
         "backend_kind": "python",
         "status": "ready",
         "worker_id": args.worker_id,
@@ -676,8 +881,9 @@ def worker_main():
             # doesn't out-wait its sndtimeo racing a not-yet-connected peer.
             print(ready_payload, flush=True)
             log.info(f"Connected ZMQ PAIR to {args.endpoint}")
-            # Start the parent watcher as a daemon thread (CB is sync ZMQ —
-            # no asyncio event loop, so we can't use _start_parent_watchpoint).
+            # Start the parent watcher as a daemon thread. The async path uses
+            # the same OS-thread variant so a blocking sync LitAPI method
+            # cannot delay orphan detection there either.
             _watcher_thread = _start_parent_watchpoint_sync(log, server_pid)
             run_cb_loop(lit_api, socket, args.model_name, log)
         except KeyboardInterrupt:
@@ -725,6 +931,7 @@ from lite_server.worker.dispatch import (  # noqa: E402,F401
 from lite_server.worker.cb_loop import CBLoop, run_cb_loop  # noqa: E402,F401
 from lite_server.worker.streaming import (  # noqa: E402,F401
     _BidiSession,
+    _claim_bidi_terminal,
     _close_bidi_quietly,
     _consume_stream,
     _DecoupledSession,

@@ -14,11 +14,11 @@ mod version_routing_tests {
     use crate::registry::types::ModelType;
     use crate::registry::ModelRegistry;
     use crate::worker::WorkerManager;
-    use axum::body::Body;
     use axum::http::{HeaderName, HeaderValue, Request, StatusCode};
-    use axum::Router;
+    use axum::{body::Body, Router};
     use tower::ServiceExt;
 
+    mod worker_slot_health;
     fn test_state() -> Arc<AppState> {
         test_state_with(Config::default())
     }
@@ -269,12 +269,12 @@ mod version_routing_tests {
         assert_eq!(pin.as_deref(), Some("2"));
     }
 
-    // ===== PUT /v2/models/:m/routing =====
+    // ===== PUT /v2/models/{m}/routing =====
 
     fn routing_router(state: Arc<AppState>) -> Router {
         Router::new()
             .route(
-                "/v2/models/:model_name/routing",
+                "/v2/models/{model_name}/routing",
                 axum::routing::put(set_routing_handler),
             )
             .with_state(state)
@@ -353,7 +353,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/versions/:version/activate",
+                "/v2/models/{model_name}/versions/{version}/activate",
                 axum::routing::post(activate_version_handler),
             )
             .with_state(state.clone());
@@ -389,7 +389,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/unload",
+                "/v2/repository/models/{model_name}/unload",
                 axum::routing::post(unload_model_handler),
             )
             .with_state(state.clone());
@@ -422,7 +422,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/repository/models/:model_name/versions/:version/unload",
+                "/v2/repository/models/{model_name}/versions/{version}/unload",
                 axum::routing::post(unload_version_handler),
             )
             .with_state(state.clone());
@@ -461,7 +461,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/health",
+                "/v2/models/{model_name}/health",
                 axum::routing::get(model_health_handler),
             )
             .with_state(state.clone());
@@ -491,7 +491,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/versions/:version/ready",
+                "/v2/models/{model_name}/versions/{version}/ready",
                 axum::routing::get(model_ready_version_handler),
             )
             .with_state(state.clone());
@@ -522,7 +522,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/metrics/timeline/:model_name",
+                "/metrics/timeline/{model_name}",
                 axum::routing::get(timeline_model_handler),
             )
             .with_state(state.clone());
@@ -566,7 +566,7 @@ mod version_routing_tests {
     #[tokio::test]
     async fn timeline_versioned_step_zero_is_rejected() {
         let app = Router::new().route(
-            "/metrics/timeline/:model_name/versions/:version",
+            "/metrics/timeline/{model_name}/versions/{version}",
             axum::routing::get(timeline_model_version_handler),
         );
         let resp = get(app, "/metrics/timeline/m/versions/1?step=0").await;
@@ -715,7 +715,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/versions",
+                "/v2/models/{model_name}/versions",
                 axum::routing::get(list_versions_handler),
             )
             .with_state(state.clone());
@@ -820,7 +820,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/versions/:version/infer",
+                "/v2/models/{model_name}/versions/{version}/infer",
                 axum::routing::post(infer_version_handler),
             )
             .layer(axum::middleware::from_fn_with_state(
@@ -873,7 +873,7 @@ mod version_routing_tests {
         );
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/infer",
+                "/v2/models/{model_name}/infer",
                 axum::routing::post(infer_handler),
             )
             .layer(axum::middleware::from_fn_with_state(
@@ -925,7 +925,7 @@ mod version_routing_tests {
         );
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/infer",
+                "/v2/models/{model_name}/infer",
                 axum::routing::post(infer_handler),
             )
             .layer(axum::middleware::from_fn_with_state(
@@ -981,7 +981,7 @@ mod version_routing_tests {
         );
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/infer",
+                "/v2/models/{model_name}/infer",
                 axum::routing::post(infer_handler),
             )
             .layer(axum::middleware::from_fn_with_state(
@@ -1048,7 +1048,7 @@ mod version_routing_tests {
 
         let app = Router::new()
             .route(
-                "/v2/models/:model_name/stream",
+                "/v2/models/{model_name}/stream",
                 axum::routing::get(ws_stream_handler),
             )
             .with_state(state);

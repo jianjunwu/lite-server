@@ -35,8 +35,38 @@ impl std::ops::Deref for ApiError {
     }
 }
 
+/// Map an [`AppError`] to the closed rejection-reason label set
+/// (`auth`/`rate_limit`/`not_ready`/`queue_full`/`max_inflight`/
+/// `concurrency_limit`/`timeout`/`validation`/`other`). Mapping happens before
+/// `into_canonical` because the canonical error no longer carries the variant.
+pub(crate) fn rejection_reason(error: &AppError) -> &'static str {
+    match error {
+        AppError::Unauthorized(_) => "auth",
+        AppError::RateLimitExceeded { .. } => "rate_limit",
+        // A loading/crashed/upstream-unavailable model is transiently unable
+        // to serve; clients should retry rather than treat it as a bug.
+        AppError::ModelNotReady(_) | AppError::WorkerRecycling(_) | AppError::Unavailable(_) => {
+            "not_ready"
+        }
+        AppError::QueueFull(_) => "queue_full",
+        AppError::InferenceTimeout(_) | AppError::IdleTimeout(_) => "timeout",
+        AppError::StreamingCapacityExceeded(_) => "concurrency_limit",
+        // Malformed request shape (body/query/framing/range/media type) shares
+        // the validation bucket.
+        AppError::Validation(_)
+        | AppError::InvalidRequestBody(_)
+        | AppError::InvalidQueryParam(_)
+        | AppError::PayloadTooLarge { .. }
+        | AppError::FrameTooLarge
+        | AppError::RangeNotSatisfiable { .. }
+        | AppError::UnsupportedMediaType(_) => "validation",
+        _ => "other",
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        crate::metrics::prometheus::record_request_rejection("http", rejection_reason(&self.0));
         render(self.0.into_canonical(), ApiProtocol::Legacy)
     }
 }
@@ -60,6 +90,7 @@ impl From<AppError> for ProtocolError {
 
 impl IntoResponse for ProtocolError {
     fn into_response(self) -> Response {
+        crate::metrics::prometheus::record_request_rejection("http", rejection_reason(&self.error));
         render(self.error.into_canonical(), self.protocol)
     }
 }
@@ -507,6 +538,54 @@ mod tests {
         });
         assert_eq!(c.error, 0);
         assert_eq!(c.info, 1);
+    }
+
+    #[test]
+    fn rejection_reason_maps_the_closed_label_set() {
+        use super::rejection_reason;
+        let cases = [
+            (AppError::Unauthorized("x".into()), "auth"),
+            (
+                AppError::RateLimitExceeded {
+                    retry_after_secs: 1,
+                },
+                "rate_limit",
+            ),
+            (AppError::ModelNotReady("x".into()), "not_ready"),
+            (AppError::QueueFull("x".into()), "queue_full"),
+            (AppError::InferenceTimeout("x".into()), "timeout"),
+            (AppError::IdleTimeout("x".into()), "timeout"),
+            (
+                AppError::StreamingCapacityExceeded("x".into()),
+                "concurrency_limit",
+            ),
+            (AppError::InvalidRequestBody("x".into()), "validation"),
+            (AppError::WorkerCrashed("x".into()), "other"),
+        ];
+        for (error, want) in cases {
+            assert_eq!(
+                rejection_reason(&error),
+                want,
+                "unexpected reason for {error:?}"
+            );
+        }
+    }
+
+    /// Rendered errors count against the centralized rejection counter using
+    /// the mapped reason (the canonical error no longer carries the variant).
+    #[tokio::test]
+    async fn into_response_records_rejection_counter() {
+        use axum::response::IntoResponse;
+        let counter = || {
+            crate::metrics::prometheus::REQUESTS_REJECTED_TOTAL
+                .with_label_values(&["http", "validation"])
+        };
+        let before = counter().get();
+        let _ = ApiError::from(AppError::InvalidRequestBody("bad".into())).into_response();
+        assert!(
+            counter().get() >= before + 1.0,
+            "a rendered validation error must be counted as a rejection"
+        );
     }
 
     #[tokio::test]

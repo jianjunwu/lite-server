@@ -28,6 +28,8 @@ use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+mod upload_receive;
+
 pub use pb::admin_server::{Admin, AdminServer};
 
 pub struct GrpcAdminService {
@@ -293,14 +295,18 @@ impl Admin for GrpcAdminService {
             .version_worker_health(&model_name, &resolved)
             .map_err(to_status)?;
         let total = health.workers.len();
-        // The gRPC surface reports ejection only (no dead/Stopped rollup).
+        // Parity with HTTP model health: a slot is healthy only when it is
+        // neither ejected, dead (the crash monitor observed the worker
+        // process exit), nor Stopped — routing skips all three. With no
+        // outlier state the dead/ejected facts stay false, so one predicate
+        // covers both branches.
         let workers: Vec<pb::WorkerHealth> = health
             .workers
             .iter()
             .enumerate()
             .map(|(i, fact)| pb::WorkerHealth {
                 worker_id: i as u32,
-                healthy: !fact.ejected,
+                healthy: !fact.ejected && !fact.dead && !fact.stopped,
                 ejected: fact.ejected,
             })
             .collect();
@@ -703,13 +709,12 @@ impl Admin for GrpcAdminService {
     ) -> Result<Response<pb::UploadModelResponse>, Status> {
         let cx = req.extensions().get::<RequestContext>().cloned();
         let mut stream = req.into_inner();
+        let receive_timeout = upload_receive::receive_timeout(&self.app_state);
 
         // Loose-field wire: the FIRST message carries the metadata;
         // every subsequent message carries file content.
-        let first = stream
-            .message()
-            .await
-            .map_err(|e| to_status(AppError::Transport(format!("read upload stream: {}", e))))?
+        let first = upload_receive::recv_message(&mut stream, receive_timeout)
+            .await?
             .ok_or_else(|| to_status(AppError::Validation("empty upload stream".to_string())))?;
         // Reject file content on the metadata message outright — silently
         // dropping it would corrupt the upload without any error signal.
@@ -753,11 +758,7 @@ impl Admin for GrpcAdminService {
         let mut closed: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut lma_count = 0usize;
 
-        while let Some(msg) = stream
-            .message()
-            .await
-            .map_err(|e| to_status(AppError::Transport(format!("read upload stream: {}", e))))?
-        {
+        while let Some(msg) = upload_receive::recv_message(&mut stream, receive_timeout).await? {
             let file_name = msg.file_name.clone();
             if file_name.is_empty() {
                 return Err(to_status(AppError::InvalidRequestBody(
@@ -1130,6 +1131,9 @@ impl Admin for GrpcAdminService {
 }
 
 #[cfg(test)]
+mod worker_health_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::callback::CallbackRunner;
@@ -1141,9 +1145,11 @@ mod tests {
     use crate::worker::WorkerManager;
     use std::sync::atomic::AtomicBool;
 
+    mod upload_timeout;
+
     /// A two-version registry (v1, v2) both Ready; v1 active. For outlier-backed
     /// ModelHealth tests pass `with_queue=true` to register a queue.
-    fn two_version_registry(model: &str) -> Arc<ModelRegistry> {
+    pub(super) fn two_version_registry(model: &str) -> Arc<ModelRegistry> {
         let reg = Arc::new(ModelRegistry::new());
         for v in ["1", "2"] {
             reg.register(
@@ -1160,7 +1166,7 @@ mod tests {
         reg
     }
 
-    fn build_admin_service(registry: Arc<ModelRegistry>) -> GrpcAdminService {
+    pub(super) fn build_admin_service(registry: Arc<ModelRegistry>) -> GrpcAdminService {
         build_admin_service_with_repo(registry, std::env::temp_dir())
     }
 
@@ -1368,20 +1374,6 @@ mod tests {
         assert_eq!(resp.total_workers, 0);
         assert_eq!(resp.healthy_workers, 0);
         assert!(resp.workers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn model_health_unknown_version_is_not_found() {
-        let reg = two_version_registry("mh404_m");
-        let svc = build_admin_service(reg);
-        let err = svc
-            .model_health(Request::new(pb::ModelHealthRequest {
-                model_name: "mh404_m".to_string(),
-                version: Some("9".to_string()),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
     // ===== ActivateVersion =====

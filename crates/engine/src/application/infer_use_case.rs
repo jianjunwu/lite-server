@@ -269,6 +269,10 @@ impl InferUseCase {
                 }
             }
         };
+        // Keep the generated uid after the item takes ownership: the
+        // cancellation/timeout branches below need it to tell the worker to
+        // stop computing for a waiter that is already gone.
+        let request_uid = uid.clone();
         let (response_tx, response_rx) = oneshot::channel();
         let item = QueueItem {
             uid,
@@ -326,6 +330,12 @@ impl InferUseCase {
             biased;
             _ = t3.cancellation().cancelled() => {
                 tracing::error!("Inference request cancelled");
+                self.deps.inference_queue.cancel_request(
+                    t2.model.as_str(),
+                    t2.version.as_str(),
+                    &request_uid,
+                    "client_cancel",
+                );
                 let error = AppError::InferenceTimeout("request cancelled".to_string());
                 self.record_failure(t2, started_at, &error);
                 return Err(error);
@@ -347,6 +357,12 @@ impl InferUseCase {
                     timeout_secs = %remaining.unwrap_or_default().as_secs(),
                     elapsed_ms = %started_at.elapsed().as_millis(),
                     "Inference request timed out"
+                );
+                self.deps.inference_queue.cancel_request(
+                    t2.model.as_str(),
+                    t2.version.as_str(),
+                    &request_uid,
+                    "timeout",
                 );
                 let error = AppError::InferenceTimeout("request timeout".to_string());
                 self.record_failure(t2, started_at, &error);

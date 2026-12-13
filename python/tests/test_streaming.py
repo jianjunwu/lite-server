@@ -20,6 +20,7 @@ from lite_server.proto import (
     Request,
     Response,
     RequestMeta as ProtoMeta,
+    StopRequest,
     StreamCancel,
     StreamClose,
     StreamOpen,
@@ -1337,6 +1338,42 @@ class TestBidiSessionLifecycle:
         await inference.run_async_loop(BidiAPI(), sock, "test-model", log)
         assert closed == [True]
 
+    @pytest.mark.asyncio
+    async def test_shutdown_fires_on_stream_close_for_bidi(self):
+        """The shutdown sweep closes bidi sessions like any other cancel: the
+        on_close handler runs AND on_stream_close("cancel") fires exactly
+        once (mirroring decoupled and message-path cancellation)."""
+        calls = []
+        closed = []
+
+        class H(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            def on_close(self):
+                closed.append(True)
+
+        class BidiAPI(EchoAPI):
+            def bidi_stream(self):
+                return H()
+
+        api = BidiAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        api._pipeline = Pipeline.build(api, [])
+        api._pipeline._stream_hooks.append(recorder)
+
+        sock = _LoopSocket([_open_bytes("s-shutdown-hook")])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert closed == [True]
+        assert calls == ["cancel"]
+
 
 # ---------------------------------------------------------------------------
 # Decoupled streaming (predict_decoupled / DecoupledInfer)
@@ -1583,6 +1620,259 @@ class TestDecoupledStreaming:
         # Past the would-be grace expiry: the disarmed timer must not fire.
         await asyncio.sleep(0.3)
         assert calls == ["cancel"], f"on_stream_close must fire exactly once, got {calls}"
+
+
+class TestBidiGraceCancel:
+    """Rolling-recycle eviction (cancel with grace_ms) must also reach a live
+    bidi session: the session is closed to in-flight chunks immediately and a
+    deferred hard close fires on_stream_close("cancel") once after the window,
+    unless the stream ended normally first."""
+
+    @staticmethod
+    def _fake_session(closed):
+        async def on_close(ctx):
+            closed.append(True)
+
+        ctx = RequestContext(
+            meta=RequestMeta(
+                route="/", headers=Headers(), client_ip="",
+                request_id="r-bidi", timestamp_ns=0,
+            ),
+            request={}, mode="bidi",
+        )
+        return inference._BidiSession(None, None, on_close, ctx)
+
+    @pytest.mark.asyncio
+    async def test_grace_cancel_defers_hard_close_and_fires_hook_once(self):
+        calls = []
+        closed = []
+        api = EchoAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+        session = self._fake_session(closed)
+        active = {"s-bg": session}
+        sock = AsyncSocket()
+
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(
+                stream_id="s-bg",
+                cancel=StreamCancel(reason="recycle", grace_ms=20),
+            )),
+            sock, active, log,
+        )
+
+        # Immediate: in-flight chunk processing stops, but the session stays
+        # registered for the deferred hard close.
+        assert session.closed is True
+        assert active.get("s-bg") is session
+        assert calls == []
+
+        await asyncio.sleep(0.15)
+        assert calls == ["cancel"]
+        assert closed == [True]
+        assert "s-bg" not in active
+
+    @pytest.mark.asyncio
+    async def test_normal_close_before_expiry_disarms_deferred_hard_close(self):
+        calls = []
+        closed = []
+        api = EchoAPI()
+
+        async def recorder(ctx, reason):
+            calls.append(reason)
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+        session = self._fake_session(closed)
+        active = {"s-bg": session}
+
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(
+                stream_id="s-bg",
+                cancel=StreamCancel(reason="recycle", grace_ms=50),
+            )),
+            AsyncSocket(), active, log,
+        )
+        assert session.closed is True
+
+        # The model wraps up inside the window and the client closes normally.
+        await inference._handle_stream_async(
+            api,
+            Request(stream=StreamRequest(stream_id="s-bg", close=StreamClose())),
+            AsyncSocket(), active, log,
+        )
+        assert calls == ["done"]
+        assert closed == [True]
+
+        await asyncio.sleep(0.2)
+        assert calls == ["done"], (
+            "the deferred hard close fired after the session ended normally")
+        assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_shutdown_sweep_does_not_double_fire_grace_session(self):
+        """The shutdown sweep must not re-fire hooks for a grace-window
+        session whose timer already took over while the sweep was awaiting
+        an earlier session.
+
+        The sweep snapshots ``active_streams`` and awaits each entry in turn.
+        While it awaits session A, B's grace timer fires, terminalizes B and
+        schedules the deferred hard close. The sweep must notice B was
+        claimed (not trust the stale snapshot) or B's on_close /
+        on_stream_close fire twice.
+        """
+        calls = []
+        closed = {"a": 0, "b": 0}
+        b_hooks_fired = asyncio.Event()
+
+        class SlowCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            async def on_close(self):
+                closed["a"] += 1
+                # Hold the sweep until B's grace timer has terminalized B.
+                await asyncio.wait_for(b_hooks_fired.wait(), 5)
+
+        class FastCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            def on_close(self):
+                closed["b"] += 1
+                b_hooks_fired.set()
+
+        handlers = iter([SlowCloseH(), FastCloseH()])
+
+        class TwoSessionAPI(EchoAPI):
+            def bidi_stream(self):
+                return next(handlers)
+
+        api = TwoSessionAPI()
+
+        async def recorder(ctx, reason):
+            calls.append((ctx.meta.request_id, reason))
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+
+        def _open_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        sock = _LoopSocket([
+            _open_with_meta("a", "a"),
+            _open_with_meta("b", "b"),
+            Request(stream=StreamRequest(
+                stream_id="b",
+                cancel=StreamCancel(reason="recycle", grace_ms=50),
+            )).SerializeToString(),
+            Request(stop=StopRequest()).SerializeToString(),
+        ])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert closed == {"a": 1, "b": 1}
+        assert [reason for rid, reason in calls if rid == "b"] == ["cancel"]
+        assert [reason for rid, reason in calls if rid == "a"] == ["cancel"]
+        # A cancel is terminal without a Done/Error frame for either session.
+        assert not any(
+            _is_done(r, sid) or _is_error(r, sid)
+            for r in sock.sent for sid in ("a", "b")
+        )
+
+    @pytest.mark.asyncio
+    async def test_shutdown_sweep_does_not_reclose_decoupled_session(self):
+        """A decoupled session that finishes (sender.close) while the sweep
+        awaits an earlier session must not be swept again: its close already
+        sent Done and fired on_stream_close("done")."""
+        calls = []
+        a_entered = asyncio.Event()
+        b_closed = asyncio.Event()
+
+        class SlowCloseH(BidiStreamHandler):
+            def on_open(self, initial_data):
+                return None
+
+            def on_chunk(self, chunk):
+                return None
+
+            async def on_close(self):
+                # Yield to the decoupled push task and wait for its close.
+                a_entered.set()
+                await asyncio.wait_for(b_closed.wait(), 5)
+
+        class BidiAPI(EchoAPI):
+            def bidi_stream(self):
+                return SlowCloseH()
+
+        class DecoupledAPI(BidiAPI):
+            async def predict_decoupled(self, data, sender):
+                async def _push():
+                    await a_entered.wait()
+                    await sender.close()
+                    b_closed.set()
+
+                asyncio.create_task(_push())
+
+        api = DecoupledAPI()
+
+        async def recorder(ctx, reason):
+            calls.append((ctx.meta.request_id, reason))
+
+        inference._get_pipeline(api)._stream_hooks.append(recorder)
+
+        def _open_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        def _decoupled_with_meta(stream_id: str, request_id: str) -> bytes:
+            return Request(
+                uid=f"open-{stream_id}",
+                stream=StreamRequest(
+                    stream_id=stream_id,
+                    open=StreamOpen(
+                        data=b"{}",
+                        decoupled=True,
+                        meta=ProtoMeta(request_id=request_id),
+                    ),
+                ),
+            ).SerializeToString()
+
+        sock = _LoopSocket([
+            _open_with_meta("a", "a"),
+            _decoupled_with_meta("b", "b"),
+            Request(stop=StopRequest()).SerializeToString(),
+        ])
+        await inference.run_async_loop(api, sock, "test-model", log)
+
+        assert [reason for rid, reason in calls if rid == "b"] == ["done"]
+        assert [reason for rid, reason in calls if rid == "a"] == ["cancel"]
+        assert sum(1 for r in sock.sent if _is_done(r, "b")) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2181,6 +2471,49 @@ class TestStreamTokensGenerated:
         assert metrics.tokens_generated == 4
 
     @pytest.mark.asyncio
+    async def test_reported_token_usage_accumulates_on_done(self):
+        """A model reporting per-chunk output tokens yields the exact total on
+        the Done frame, next to the approximate tokens_generated chunk count."""
+
+        class UsageAPI(EchoAPI):
+            def stream_predict(self, x):
+                self.report_token_usage(input_tokens=7)
+                for i in range(3):
+                    self.report_token_usage(output_tokens=2)
+                    yield {"chunk": i}
+
+        sock = AsyncSocket()
+        await inference._handle_stream_open_async(
+            UsageAPI(), _stream_req("s-usage", b'{"prompt": "go"}'), sock, {}, log
+        )
+        done = await sock.wait_for(lambda r: _is_done(r, "s-usage"))
+        metrics = done[0].stream.done.metrics
+        assert metrics is not None
+        assert metrics.HasField("input_tokens")
+        assert metrics.input_tokens == 7
+        assert metrics.HasField("output_tokens")
+        assert metrics.output_tokens == 6
+        # Approximation is unchanged for backward compatibility.
+        assert metrics.tokens_generated == 3
+
+    @pytest.mark.asyncio
+    async def test_zero_chunk_stream_does_not_fabricate_token_usage(self):
+        class EmptyAPI(EchoAPI):
+            def stream_predict(self, x):
+                return
+                yield  # never executed
+
+        sock = AsyncSocket()
+        await inference._handle_stream_open_async(
+            EmptyAPI(), _stream_req("s-nousage"), sock, {}, log
+        )
+        done = await sock.wait_for(lambda r: _is_done(r, "s-nousage"))
+        m = done[0].stream.done.metrics
+        assert m is None or (
+            not m.HasField("input_tokens") and not m.HasField("output_tokens")
+        )
+
+    @pytest.mark.asyncio
     async def test_on_close_encode_failure_does_not_inflate_tokens_generated(self):
         """Regression: when a bidi on_close final chunk fails to encode and is
         isolated by _send_bidi_final_chunk (the frame is never actually sent),
@@ -2528,4 +2861,97 @@ class TestStreamSourceClose:
         assert await asyncio.to_thread(aclosed.wait, 2), (
             "cancelled route stream must aclose() its content generator"
         )
+        pipe.close()
+
+
+# ---------------------------------------------------------------------------
+# Abandoned / failed streams drain the shared metric buffer
+# ---------------------------------------------------------------------------
+
+class MetricStreamAPI(LitAPI):
+    def setup(self, device):
+        pass
+
+    def predict(self, x):
+        return x
+
+
+def _metric_stream_ctx(deadline_past: bool = False) -> RequestContext:
+    return RequestContext(
+        meta=RequestMeta(
+            route="/", headers=Headers(), client_ip="", request_id="r1",
+            timestamp_ns=0,
+            deadline_unix_ns=(time.time_ns() - 1 if deadline_past else None),
+        ),
+        request={},
+        mode="stream",
+    )
+
+
+class TestStreamMetricDrain:
+    """Values reported before a stream is cancelled, fails, or is cut by a
+    deadline must be discarded — never carried into the next request."""
+
+    def _setup(self, deadline_past: bool = False):
+        api = MetricStreamAPI()
+        api.gauge_id = api.register_metric("g", "gauge")
+        pipe = Pipeline.build(api, [])
+        ctx = _metric_stream_ctx(deadline_past=deadline_past)
+        ctx.input = {}
+        return api, pipe, ctx
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup()
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            await asyncio.sleep(60)
+            yield {"n": 2}
+
+        sock = AsyncSocket()
+        task = asyncio.create_task(
+            inference._consume_stream(api, pipe, gen(), "s-mcancel", sock, log, ctx)
+        )
+        await sock.wait_for(
+            lambda r: r.HasField("stream") and r.stream.HasField("chunk")
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert api._metric_values == []
+        pipe.close()
+
+    @pytest.mark.asyncio
+    async def test_failed_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup()
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            raise ValueError("boom")
+
+        sock = AsyncSocket()
+        await inference._consume_stream(api, pipe, gen(), "s-merr", sock, log, ctx)
+
+        assert any(_is_error(r, "s-merr") for r in sock.sent)
+        assert api._metric_values == []
+        pipe.close()
+
+    @pytest.mark.asyncio
+    async def test_deadline_cut_stream_drains_metrics(self):
+        api, pipe, ctx = self._setup(deadline_past=True)
+
+        async def gen():
+            api.report_metric(api.gauge_id, 1.0)
+            yield {"n": 1}
+            yield {"n": 2}
+
+        sock = AsyncSocket()
+        await inference._consume_stream(api, pipe, gen(), "s-mdl", sock, log, ctx)
+
+        assert any(_is_error(r, "s-mdl") for r in sock.sent)
+        assert api._metric_values == []
         pipe.close()

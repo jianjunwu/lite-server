@@ -129,13 +129,18 @@ ERROR_IDS = {
     "forbidden",
     "not_found",
     "internal",
+    "unexpected_exception",
     "unavailable",
     "not_implemented",
     "deadline_exceeded",
+    "cancelled",
     "model_error",
 }
-# Rows whose host language has no native class of its own.
-NULL_PYTHON_CLASS_IDS = {"not_implemented", "deadline_exceeded"}
+# Rows whose host language has no native class of its own: host-specific
+# capabilities plus the Rust SDK's `internal` constructor, which models an
+# *unexpected* exception (Python has no class for that; every exception maps
+# here by default).
+NULL_PYTHON_CLASS_IDS = {"not_implemented", "deadline_exceeded", "unexpected_exception"}
 GRPC_CODES = {
     "invalid_argument",
     "unauthenticated",

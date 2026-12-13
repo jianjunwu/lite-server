@@ -6,9 +6,10 @@ use serde::Deserialize;
 /// capability types. Re-exported here so every worker path keeps importing
 /// through one module.
 pub use worker_protocol::{
-    supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
-    WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
-    WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    supports_unary_cancel, supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata,
+    WorkerHandshakeV2, WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION,
+    MIN_SUPPORTED_WORKER_PROTOCOL_VERSION, WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    WORKER_PROTOCOL_VERSION_V3,
 };
 
 /// Legacy v1 handshake payload (the only JSON shape from before the v2 wire).
@@ -210,23 +211,40 @@ impl WorkerHandshake {
     /// # Errors
     ///
     /// Returns [`HandshakeParseError::UnsupportedVersion`] when the worker
-    /// declares an out-of-range protocol version and
+    /// declares an out-of-range protocol version,
+    /// [`HandshakeParseError::MissingVersion`] when it emits versioned-schema
+    /// fields without a usable `protocol_version`, and
     /// [`HandshakeParseError::Json`] when the line is not a handshake.
     pub fn parse(line: &str) -> Result<Self, HandshakeParseError> {
-        let probe: HandshakeVersionProbe =
-            serde_json::from_str(line).map_err(|e| HandshakeParseError::Json { source: e })?;
-        match probe.protocol_version {
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|source| HandshakeParseError::Json { source })?;
+        let protocol_version = match value.get("protocol_version") {
+            // An explicit null is not the same as an absent key: the worker
+            // declared a versioned schema but left the version empty.
+            Some(serde_json::Value::Null) => return Err(HandshakeParseError::MissingVersion),
+            Some(raw) => Some(
+                serde_json::from_value::<u32>(raw.clone())
+                    .map_err(|source| HandshakeParseError::Json { source })?,
+            ),
+            None => {
+                if has_v2_marker(&value) {
+                    return Err(HandshakeParseError::MissingVersion);
+                }
+                None
+            }
+        };
+        match protocol_version {
             Some(version) if version != WORKER_PROTOCOL_VERSION_V1 => {
                 if !supports_worker_protocol_version(version) {
                     return Err(HandshakeParseError::UnsupportedVersion(version));
                 }
-                let v2: WorkerHandshakeV2 = serde_json::from_str(line)
-                    .map_err(|e| HandshakeParseError::Json { source: e })?;
+                let v2: WorkerHandshakeV2 = serde_json::from_value(value)
+                    .map_err(|source| HandshakeParseError::Json { source })?;
                 Ok(Self::from_v2(v2))
             }
             _ => {
-                let v1: WorkerStartup = serde_json::from_str(line)
-                    .map_err(|e| HandshakeParseError::Json { source: e })?;
+                let v1: WorkerStartup = serde_json::from_value(value)
+                    .map_err(|source| HandshakeParseError::Json { source })?;
                 Ok(Self::from_legacy(v1))
             }
         }
@@ -288,13 +306,27 @@ pub enum HandshakeParseError {
         #[source]
         source: serde_json::Error,
     },
+    /// The line carries versioned-schema fields but no usable
+    /// `protocol_version`. Falling back to the legacy parser would silently
+    /// grant the worker the full legacy capability set, so fail fast.
+    #[error(
+        "worker handshake carries v2+ fields but no usable protocol_version; \
+         refusing to parse it as a legacy v1 worker"
+    )]
+    MissingVersion,
 }
 
-/// Minimal probe used to select the handshake schema before full parsing.
-#[derive(Deserialize)]
-struct HandshakeVersionProbe {
-    #[serde(default)]
-    protocol_version: Option<u32>,
+/// Keys that only the versioned (v2+) schema carries.
+///
+/// `metric_specs` and `custom_routes` are deliberately absent: they predate
+/// v2, so a genuine legacy line may still carry them and they cannot
+/// discriminate between the two schemas.
+const V2_MARKER_KEYS: &[&str] = &["backend_kind", "capabilities", "metadata"];
+
+fn has_v2_marker(value: &serde_json::Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| V2_MARKER_KEYS.iter().any(|key| object.contains_key(*key)))
 }
 
 // ===== Route declarations =====
@@ -652,15 +684,72 @@ mod tests {
     }
 
     #[test]
+    fn handshake_with_v2_fields_but_no_version_fails_fast() {
+        // A third-party worker that emits the v2 schema but forgets
+        // `protocol_version` used to fall through to the legacy v1 parser and
+        // silently inherit the full legacy capability set.
+        let line = r#"{
+            "backend_kind": "rust",
+            "status": "ready",
+            "worker_id": 0,
+            "capabilities": {"unary": true, "stream": true},
+            "metadata": {"inputs": []}
+        }"#;
+        let err = WorkerHandshake::parse(line).unwrap_err();
+        assert!(
+            err.to_string().contains("protocol_version"),
+            "error must name the missing version: {err}"
+        );
+    }
+
+    #[test]
+    fn handshake_with_null_version_and_v2_fields_fails_fast() {
+        let line = r#"{
+            "protocol_version": null,
+            "backend_kind": "rust",
+            "status": "ready",
+            "worker_id": 0,
+            "capabilities": {"unary": true}
+        }"#;
+        let err = WorkerHandshake::parse(line).unwrap_err();
+        assert!(
+            err.to_string().contains("protocol_version"),
+            "error must name the missing version: {err}"
+        );
+    }
+
+    #[test]
+    fn exact_legacy_shape_still_parses_as_python_legacy() {
+        let handshake =
+            WorkerHandshake::parse(r#"{"worker_id":7,"status":"ready","message":"hi"}"#).unwrap();
+        assert!(handshake.is_legacy());
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V1);
+        assert_eq!(handshake.backend_kind, BackendKind::Python);
+        assert_eq!(handshake.worker_id, 7);
+        assert_eq!(handshake.message.as_deref(), Some("hi"));
+        assert_eq!(handshake.capabilities, CapabilitySet::python_legacy());
+    }
+
+    #[test]
     fn unsupported_version_is_an_actionable_error() {
         let line =
-            r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
+            r#"{"protocol_version": 4, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
         let err = WorkerHandshake::parse(line).unwrap_err();
-        assert!(matches!(err, HandshakeParseError::UnsupportedVersion(3)));
+        assert!(matches!(err, HandshakeParseError::UnsupportedVersion(4)));
         assert_eq!(
             err.to_string(),
-            "unsupported worker protocol version 3 (core supports 1..=2)"
+            "unsupported worker protocol version 4 (core supports 1..=3)"
         );
+    }
+
+    #[test]
+    fn v3_handshake_parses_and_reports_the_cancel_capability() {
+        let line =
+            r#"{"protocol_version": 3, "backend_kind": "rust", "status": "ready", "worker_id": 0}"#;
+        let handshake = WorkerHandshake::parse(line).expect("v3 must parse");
+        assert_eq!(handshake.protocol_version, WORKER_PROTOCOL_VERSION_V3);
+        assert!(handshake.is_ready());
+        assert!(supports_unary_cancel(handshake.protocol_version));
     }
 
     #[test]

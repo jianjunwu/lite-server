@@ -249,6 +249,11 @@ Payload = Union[dict, Callable[[], dict]]
 #: 10x concurrency = rule of thumb for reaching steady state per slot.
 MIN_SAMPLES_BASE = 300
 
+#: Cap on retained error messages. A sustained failure (dead endpoint) would
+#: otherwise retain one string per failed request for the whole run; ``failed``
+#: remains the authoritative count and ``errors_truncated`` counts the rest.
+MAX_STORED_ERRORS = 100
+
 #: Percentile fraction -> precomputed-aggregate key used by external engines.
 _PERCENTILE_KEYS = {0.5: "p50", 0.9: "p90", 0.95: "p95", 0.99: "p99"}
 
@@ -313,6 +318,9 @@ class BenchmarkResult:
     send_times_ns: list[int] = field(default_factory=list)
     duration: float = 0.0
     errors: list[str] = field(default_factory=list)
+    #: Error messages not retained because ``errors`` reached
+    #: :data:`MAX_STORED_ERRORS`; ``failed`` is still the total failure count.
+    errors_truncated: int = 0
     # Measured window in seconds: first request sent -> last successful
     # response received. Throughput is computed over this window so trailing
     # idle time and failed fast-paths do not distort the rate.
@@ -505,6 +513,7 @@ class BenchmarkResult:
             "latency_co_corrected_ms": co_corrected,
             "warnings": list(self.warnings),
             "errors": self.errors,
+            "errors_truncated": self.errors_truncated,
             "stream": stream,
             "bidi": bidi,
         }
@@ -525,6 +534,9 @@ class BenchmarkResult:
         co_corrected = data.get("latency_co_corrected_ms")
         stream = data.get("stream")
         bidi = data.get("bidi")
+        # External engines may return every failure message; keep the same
+        # bounded-report invariant as the native path.
+        errors = list(data.get("errors") or [])
         return cls(
             total_requests=int(data.get("total_requests", 0)),
             successful=int(data.get("successful", 0)),
@@ -536,7 +548,9 @@ class BenchmarkResult:
             dropped_inflight=int(data.get("dropped_inflight", 0)),
             error_kinds=dict(data.get("error_kinds") or {}),
             warnings=list(data.get("warnings") or []),
-            errors=list(data.get("errors") or []),
+            errors=errors[:MAX_STORED_ERRORS],
+            errors_truncated=int(data.get("errors_truncated", 0))
+            + max(len(errors) - MAX_STORED_ERRORS, 0),
             load_mode=str(data.get("load_mode", "closed-loop")),
             target_rate=data.get("target_rate"),
             engine=str(data.get("engine", "rust")),
@@ -553,6 +567,46 @@ class BenchmarkResult:
             ),
             _bidi_dict=bidi,
         )
+
+
+class _InflightTasks:
+    """Track dispatched tasks without retaining completed ones.
+
+    Open-loop dispatch creates one task per request; keeping them in a list
+    until the run ends retains a Task (and its frame) per dispatched request,
+    which grows with ``rate * duration``.  A done callback removes each task
+    as soon as it finishes, so the set holds only in-flight work.  The
+    callback also retrieves terminal exceptions that would otherwise be lost
+    once the task is dropped; :meth:`raise_first_error` re-raises them after
+    the drain, preserving the pre-existing failure semantics.
+    """
+
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task] = set()
+        self._errors: list[BaseException] = []
+
+    def __len__(self) -> int:
+        return len(self._tasks)
+
+    def add(self, task: asyncio.Task) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._completed)
+
+    def _completed(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            # Retrieve every terminal exception so asyncio does not warn
+            # "never retrieved"; only the first is needed to re-raise.
+            if exc is not None and not self._errors:
+                self._errors.append(exc)
+
+    def snapshot(self) -> list[asyncio.Task]:
+        return list(self._tasks)
+
+    def raise_first_error(self) -> None:
+        if self._errors:
+            raise self._errors[0]
 
 
 class BenchmarkEngine:
@@ -916,7 +970,10 @@ class BenchmarkEngine:
             kind = e.kind if isinstance(e, RequestError) else "unknown"
             result.error_kinds[kind] = result.error_kinds.get(kind, 0) + 1
             result.failed += 1
-            result.errors.append(str(e))
+            if len(result.errors) < MAX_STORED_ERRORS:
+                result.errors.append(str(e))
+            else:
+                result.errors_truncated += 1
             result.total_requests += 1
         else:
             t1 = time.perf_counter_ns()
@@ -999,7 +1056,7 @@ class BenchmarkEngine:
                 state["sem_wait_total_ns"] += _after_sem - _before_sem
                 await self._send(target, payload_factory, result, state, deadline_ns)
 
-        tasks: list[asyncio.Task] = []
+        inflight = _InflightTasks()
         next_tick = time.perf_counter_ns()
         dispatched = 0
 
@@ -1011,7 +1068,7 @@ class BenchmarkEngine:
             return True
 
         while _should_continue():
-            tasks.append(asyncio.create_task(do_one()))
+            inflight.add(asyncio.create_task(do_one()))
             dispatched += 1
             next_tick += int(interval_s * 1e9)
             now_ns = time.perf_counter_ns()
@@ -1021,17 +1078,20 @@ class BenchmarkEngine:
             else:
                 state["schedule_misses"] += 1
 
-        # Drain: wait for in-flight requests up to grace_period
-        if tasks:
+        # Drain: wait for in-flight requests up to grace_period. Completed
+        # tasks were already pruned, so only the tail remains to await.
+        pending = inflight.snapshot()
+        if pending:
             remaining = (deadline_ns - time.perf_counter_ns()) / 1e9
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*tasks), timeout=max(remaining, 0.0) + grace_period,
+                    asyncio.gather(*pending), timeout=max(remaining, 0.0) + grace_period,
                 )
             except asyncio.TimeoutError:
-                for t in tasks:
+                for t in pending:
                     t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.gather(*pending, return_exceptions=True)
+        inflight.raise_first_error()
 
         result.dropped_inflight = state["started"] - result.total_requests
         self._finish_window(result, state)

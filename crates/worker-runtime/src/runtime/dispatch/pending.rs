@@ -62,25 +62,42 @@ impl PendingCommands {
 }
 
 impl<B: Backend> RuntimeState<B> {
-    /// Append one chunk/close frame to a stream's ordered queue.
+    /// Append one chunk/close frame to a stream's ordered queue and mark
+    /// every stream open in flight.
     ///
     /// This runs on the socket thread, before any per-frame task is spawned,
-    /// so frames keep the order the worker received them in. A bidi open is
-    /// marked in flight here too — the only in-order point — so a chunk that
-    /// overtakes the open queues behind it instead of failing as unknown.
-    /// The open drains the queue once its session exists; later frames are
+    /// so frames keep the order the worker received them in. Marking every
+    /// open here is the only in-order point: a cancel that overtakes a
+    /// non-bidi open must find the mark and make the open abandon, instead
+    /// of being dropped and letting the model run to completion. A chunk that
+    /// overtakes a bidi open queues behind it instead of failing as unknown;
+    /// the open drains the queue once its session exists and later frames are
     /// flushed by their own handler.
+    ///
+    /// Route calls register their stream under the request uid, so they are
+    /// marked here too: the receive loop dispatches a route call as its own
+    /// task while a StreamCancel is handled inline.
     pub(crate) fn enqueue_stream_action(&self, request: &pb::Request) {
+        if let Some(pb::request::Payload::RouteCall(_)) = &request.payload {
+            // Keep an earlier cancel's mark: a duplicate open for the same
+            // id must not revive a session the core already abandoned.
+            self.opening
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(request.uid.clone())
+                .or_insert(OpeningMark::Pending { bidi: false });
+            return;
+        }
         let Some(pb::request::Payload::Stream(stream)) = &request.payload else {
             return;
         };
         if let Some(pb::stream_request::Action::Open(open)) = &stream.action {
-            if open.bidi.unwrap_or(false) {
-                self.opening
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(stream.stream_id.clone());
-            }
+            let bidi = open.bidi.unwrap_or(false);
+            self.opening
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(stream.stream_id.clone())
+                .or_insert(OpeningMark::Pending { bidi });
             return;
         }
         let command = match &stream.action {

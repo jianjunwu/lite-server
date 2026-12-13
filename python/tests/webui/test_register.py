@@ -217,6 +217,60 @@ def test_should_not_hold_the_db_lock_while_hashing_the_password(tmp_path, monkey
     assert result["user"]["username"] == "founder"
 
 
+def _counting_hash(monkeypatch):
+    calls: list[str] = []
+    real_hash = auth_module._hash
+
+    def spy(password):
+        calls.append(password)
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_module, "_hash", spy)
+    return calls
+
+
+def test_should_not_hash_password_when_invite_is_invalid(ctx, monkeypatch):
+    """bcrypt at cost 12 is expensive; an anonymous client must not be able to
+    burn a worker thread per request with an invalid invite. Reject the cheap
+    way before hashing."""
+    register(ctx.client, "founder", "Founder-pass-1")
+    calls = _counting_hash(monkeypatch)
+    with pytest.raises(auth_module.AuthError) as exc:
+        ctx.store.register({"username": "u2", "password": "Second-pass-1",
+                            "inviteCode": "does-not-exist"})
+    assert str(exc.value) == "invalid_invite"
+    assert calls == []
+
+
+def test_should_not_hash_password_when_invite_is_exhausted(ctx, monkeypatch):
+    register(ctx.client, "founder", "Founder-pass-1")
+    invite = _make_invite(ctx.store, max_uses=1)
+    register(ctx.client, "u1", "First-pass-123", invite_code=invite["code"])
+    calls = _counting_hash(monkeypatch)
+    with pytest.raises(auth_module.AuthError) as exc:
+        ctx.store.register({"username": "u2", "password": "Second-pass-12",
+                            "inviteCode": invite["code"]})
+    assert str(exc.value) == "invalid_invite"
+    assert calls == []
+
+
+def test_should_hash_once_for_a_valid_invite(ctx, monkeypatch):
+    register(ctx.client, "founder", "Founder-pass-1")
+    invite = _make_invite(ctx.store)
+    calls = _counting_hash(monkeypatch)
+    user = ctx.store.register({"username": "u2", "password": "Second-pass-1",
+                               "inviteCode": invite["code"]})
+    assert user["role"] == "viewer"
+    assert len(calls) == 1
+
+
+def test_should_hash_once_for_first_user_open_registration(ctx, monkeypatch):
+    calls = _counting_hash(monkeypatch)
+    user = ctx.store.register({"username": "founder", "password": "Founder-pass-1"})
+    assert user["role"] == "admin"
+    assert len(calls) == 1
+
+
 def test_should_bootstrap_from_env_password_without_open_registration(tmp_path, upstream, live):
     store = UserStore(
         str(tmp_path / "auth.db"), {"LITE_UI_ADMIN_PASSWORD": "boot-pass-1"},

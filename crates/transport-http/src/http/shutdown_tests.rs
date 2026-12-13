@@ -54,7 +54,7 @@ async fn start_tcp_server(
         ..crate::config::ServerConfig::default()
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let handle = tokio::spawn(serve_tcp(listener, app, config, shutdown_rx, None));
+    let handle = tokio::spawn(serve_tcp(listener, app, config, shutdown_rx, None, None));
     (addr, shutdown_tx, handle)
 }
 
@@ -221,7 +221,7 @@ async fn idle_uds_keepalive_does_not_block_shutdown() {
         ..crate::config::ServerConfig::default()
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unix(listener, app, config, shutdown_rx));
+    let server = tokio::spawn(serve_unix(listener, app, config, shutdown_rx, None));
 
     let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
     stream

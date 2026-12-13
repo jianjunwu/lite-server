@@ -44,6 +44,11 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload: bytes, status: int = 200):
         self.send_response(status)
         self.send_header("content-type", "application/json")
+        if getattr(self.server, "gzip_mode", False):
+            # Simulate an instance (or its reverse proxy) that compresses
+            # responses regardless of Accept-Encoding.
+            payload = gzip.compress(payload)
+            self.send_header("content-encoding", "gzip")
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -112,22 +117,31 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 "failed": [{"version": v, "error": "version is locked"}
                            for v in requested if v == "bad"],
             }).encode()
-            self.send_response(200)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload)
             return
         if self.path.endswith("/upload-sessions") and self.command == "POST":
             # Chunked-upload session init: the instance returns a small JSON
             # with the new session id (201 Created).
             payload = json.dumps({"session_id": "stub-session-id", "chunk_size": 64}).encode()
-            self.send_response(201)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload, status=201)
             return
+        if (self.command == "POST"
+                and self.path.startswith("/v2/repository/models/")):
+            # Model-level upload: the instance reads the manifest and returns
+            # the version it committed in a small JSON response.
+            segs = self.path.strip("/").split("/")
+            if len(segs) == 5 and segs[:3] == ["v2", "repository", "models"] \
+                    and segs[4] == "upload":
+                model = segs[3]
+                if model == "boom":
+                    payload = json.dumps({"success": False, "error": "boom"}).encode()
+                    self._send_json(payload, status=500)
+                    return
+                body = {"success": True, "model": model}
+                if model != "noversion":
+                    body["version"] = "3"
+                self._send_json(json.dumps(body).encode())
+                return
         if self.path == "/v2/models/m/versions/1/config" and self.command in ("GET", "PATCH"):
             # Config PATCH waits for a synchronous model reload on the
             # instance, which can far exceed the unary read timeout.
@@ -137,6 +151,14 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
             # response headers arrive (bounded by the transfer timeout, not
             # the unary one).
             time.sleep(1)
+        if self.path == "/v1/models":
+            # OpenAI model list shape: rows keyed by `id`.
+            payload = json.dumps({"object": "list", "data": [
+                {"id": "alpha", "object": "model", "created": 1, "owned_by": "lite"},
+                {"id": "beta", "object": "model", "created": 1, "owned_by": "lite"},
+            ]}).encode()
+            self._send_json(payload)
+            return
         if self.path == "/v2/models":
             # Loaded-models list, shaped like the instance handler.
             payload = json.dumps({"models": [
@@ -145,11 +167,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 {"name": "beta", "version": "1", "status": "ready",
                  "model_type": "LitAPI", "workers": 1},
             ]}).encode()
-            self.send_response(200)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(payload)
             return
         if self.path == "/v2/repository/index" and self.command == "POST":
             # On-disk scan, shaped like the instance handler.
@@ -225,6 +243,20 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def do_HEAD(self):
+        # HEAD carries the response headers (notably content-length) but no
+        # body, which is exactly the size signal the UI needs for downloads.
+        self.server.last_request = {
+            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "body": "",
+            "url": self.path,
+        }
+        payload = json.dumps({"ok": True, "url": self.path}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+
     do_GET = _record_and_route
     do_POST = _record_and_route
     do_PUT = _record_and_route
@@ -239,6 +271,7 @@ class UpstreamServer:
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamHandler)
         self.httpd.last_request = None
+        self.httpd.gzip_mode = False
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -246,6 +279,10 @@ class UpstreamServer:
     @property
     def last_request(self):
         return self.httpd.last_request
+
+    def set_gzip(self, enabled: bool = True) -> None:
+        """Compress every JSON response (advertising content-encoding)."""
+        self.httpd.gzip_mode = enabled
 
     def stop(self):
         self.httpd.shutdown()

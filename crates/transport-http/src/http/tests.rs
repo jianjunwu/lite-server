@@ -6,8 +6,21 @@ use tower::ServiceExt;
 
 /// Minimal AppState for fallback tests (empty registry / no workers).
 fn test_state() -> Arc<AppState> {
+    test_state_with_config(Config::default())
+}
+
+/// Same as [`test_state`] with a caller-provided access-control policy.
+fn test_state_with_access_control(ac: crate::access_control::AccessControl) -> Arc<AppState> {
+    let mut state = test_state_with_config(Config::default());
+    Arc::get_mut(&mut state)
+        .expect("a freshly built test state is uniquely owned")
+        .access_control = Arc::new(ac);
+    state
+}
+
+/// Same as [`test_state`] with a caller-provided config.
+fn test_state_with_config(config: Config) -> Arc<AppState> {
     use crate::callback::CallbackRunner;
-    use crate::config::Config;
     use crate::inference_queue::InferenceQueue;
     use crate::rate_limit::RateLimiter;
     use crate::registry::ModelRegistry;
@@ -27,12 +40,45 @@ fn test_state() -> Arc<AppState> {
         registry,
         worker_manager,
         inference_queue,
-        Config::default(),
+        config,
         PathBuf::new(),
         callback_runner,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(RateLimiter::new(1024)),
     ))
+}
+
+/// Register a ready model with one declared custom route. No worker is
+/// needed: the body is read (and rejected) before dispatch.
+async fn test_state_with_custom_route(config: Config) -> Arc<AppState> {
+    use crate::config::ModelConfig;
+    use crate::registry::types::ModelType;
+    use crate::worker::protocol::RouteDecl;
+    let state = test_state_with_config(config);
+    state
+        .registry
+        .register(
+            "m",
+            "1",
+            ModelConfig::default(),
+            ModelType::LitAPI,
+            std::path::PathBuf::new(),
+        )
+        .unwrap();
+    state.registry.mark_ready("m", "1").unwrap();
+    state.registry.activate_version("m", "1").unwrap();
+    state
+        .worker_manager
+        .upsert_routes(
+            "m",
+            "1",
+            vec![RouteDecl {
+                route: "/custom/echo".to_string(),
+                methods: vec!["POST".to_string()],
+            }],
+        )
+        .await;
+    state
 }
 
 #[tokio::test]
@@ -254,6 +300,7 @@ async fn l1_completed_connection_tasks_stay_bounded() {
         crate::config::ServerConfig::default(),
         shutdown_rx,
         Some(connection_tasks.clone()),
+        None,
     ));
 
     // Open 20 short-lived connections: GET /, read the body, drop.
@@ -323,6 +370,8 @@ async fn l1_completed_connection_tasks_stay_bounded() {
     );
 }
 
+include!("conn_count_tests.rs");
+
 // ===== Admission + body limit =====
 
 /// Unconfigured `access_control.admin` is enforced as `is_loopback`
@@ -336,7 +385,7 @@ async fn l1_completed_connection_tasks_stay_bounded() {
 /// form is a CORS "simple request", so the browser sends no preflight, and
 /// the browser's own socket makes the peer 127.0.0.1. The state-changing
 /// admin handlers take no body extractor at all — bare/versioned
-/// reload, unload and `DELETE /v2/models/:m` are all `State + Path + cx`
+/// reload, unload and `DELETE /v2/models/{m}` are all `State + Path + cx`
 /// (e.g. `http/handlers/admin.rs:490`, `:523`) — so no content-type and no
 /// custom header is required either, and the admin class never consults
 /// `Origin` / `Sec-Fetch-Site`.
@@ -346,22 +395,23 @@ async fn l1_completed_connection_tasks_stay_bounded() {
 /// from 127.0.0.1.
 #[tokio::test]
 async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
-    let ac = Arc::new(crate::access_control::AccessControl::default());
+    let ac = crate::access_control::AccessControl::default();
     assert!(
         ac.admin_denies_non_loopback(),
         "precondition: the default policy is Unconfigured for admin, so loopback is the gate"
     );
+    let state = test_state_with_access_control(ac);
 
     // A real admin path, so `classify_http_path` yields EndpointClass::Admin.
     // The handler is a stub so this pins the middleware decision without
     // spawning a worker.
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            ac,
+            state,
             access_control_middleware,
         ));
 
@@ -399,14 +449,14 @@ async fn unconfigured_admin_rejects_a_cross_site_simple_post() {
 /// acting as a server-side proxy), must both still reach the handler.
 #[tokio::test]
 async fn admin_post_without_a_cross_site_origin_still_reaches_the_handler() {
-    let ac = Arc::new(crate::access_control::AccessControl::default());
+    let state = test_state_with_access_control(crate::access_control::AccessControl::default());
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            ac,
+            state,
             access_control_middleware,
         ));
 
@@ -454,13 +504,14 @@ async fn admin_post_from_a_configured_trusted_origin_passes_the_guard() {
     let mut ac = crate::access_control::AccessControl::default();
     ac.set_trusted_origins(&["https://console.example".to_string()])
         .expect("valid trusted origin parses");
+    let state = test_state_with_access_control(ac);
     let app = axum::Router::new()
         .route(
-            "/v2/models/:model_name/reload",
+            "/v2/models/{model_name}/reload",
             axum::routing::post(|| async { "reached the admin handler" }),
         )
         .layer(axum::middleware::from_fn_with_state(
-            Arc::new(ac),
+            state,
             access_control_middleware,
         ));
 
@@ -513,6 +564,10 @@ async fn admin_post_from_a_configured_trusted_origin_passes_the_guard() {
         "an origin not on server.trusted_origins must still be rejected"
     );
 }
+
+// ===== Per-worker loopback token =====
+
+include!("tests_worker_token.rs");
 
 fn admission_app(cap: usize) -> (axum::Router, crate::admission::AdmissionCounter) {
     let admission = crate::admission::AdmissionCounter::new(cap);
@@ -770,6 +825,75 @@ async fn test_method_not_allowed_standardized_body() {
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
 }
 
+/// The custom-route body cap follows `server.max_request_body_bytes`, not a
+/// hardcoded constant: lowering the knob must bound custom routes too, and the
+/// 413 must report the configured cap.
+#[tokio::test]
+async fn custom_route_body_limit_uses_configured_max_request_body_bytes() {
+    let mut config = Config::default();
+    config.server.max_request_body_bytes = Some(64);
+    let state = test_state_with_custom_route(config).await;
+    let app = axum::Router::new()
+        .fallback(route_fallback)
+        .with_state(state);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/models/m/custom/echo")
+                .body(Body::from(vec![0u8; 65]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body_bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    // The KServe error carries the message, which embeds the configured cap.
+    assert!(
+        body["error"].as_str().is_some_and(|m| m.contains("64")),
+        "413 must name the configured max_request_body_bytes; got {body}"
+    );
+}
+
+/// A non-limit body read failure (corrupt gzip after decompression, body idle
+/// timeout) is the client's request being unusable — it must map to a 4xx,
+/// matching the matched-route extractors, not a 500.
+#[tokio::test]
+async fn custom_route_body_read_failure_maps_to_4xx() {
+    let state = test_state_with_custom_route(Config::default()).await;
+    let app = axum::Router::new()
+        .fallback(route_fallback)
+        .with_state(state);
+
+    let failing_body = Body::from_stream(futures::stream::iter(vec![Err::<
+        bytes::Bytes,
+        std::io::Error,
+    >(std::io::Error::other(
+        "corrupt gzip stream",
+    ))]));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v2/models/m/custom/echo")
+                .body(failing_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a non-limit body read failure must be a 4xx, not a 500"
+    );
+}
+
 // ===== observability middleware tests =====
 
 #[tokio::test]
@@ -798,6 +922,47 @@ async fn test_observability_middleware_sets_headers() {
     assert!(
         response.headers().get("x-processing-time-ms").is_some(),
         "x-processing-time-ms should be present"
+    );
+}
+
+/// Every response goes through the outermost middleware, which records the
+/// route-level RED counter under the bounded template (never the raw
+/// model/version path).
+#[tokio::test]
+async fn test_observability_middleware_records_route_metrics() {
+    let template = "/v2/models/{model}/versions/{version}/infer";
+    let counter = || {
+        crate::metrics::prometheus::HTTP_ROUTE_REQUESTS_TOTAL
+            .with_label_values(&[template, "GET", "200"])
+    };
+    let before = counter().get();
+    let app = axum::Router::new()
+        .route(
+            "/v2/models/demo/versions/1/infer",
+            axum::routing::get(|| async { "ok" }),
+        )
+        .layer(axum::middleware::from_fn(observability_middleware));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v2/models/demo/versions/1/infer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        counter().get() >= before + 1.0,
+        "the route template counter must advance for a served request"
+    );
+    // The raw path with the concrete model/version must not become a series.
+    let out = crate::metrics::prometheus::gather_metrics();
+    assert!(
+        !out.contains("route=\"/v2/models/demo/versions/1/infer\""),
+        "raw paths must never reach a label value"
     );
 }
 

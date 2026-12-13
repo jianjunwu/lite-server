@@ -40,7 +40,6 @@ impl AdmissionSlot {
     }
 }
 
-#[axum::async_trait]
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdmissionSlot {
     type Rejection = std::convert::Infallible;
 

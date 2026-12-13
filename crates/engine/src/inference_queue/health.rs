@@ -3,7 +3,7 @@ use crate::metrics::prometheus;
 use crate::transport::WorkerTransport;
 use liteserver_proto::liteserver as pb;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -44,7 +44,8 @@ pub(super) async fn health_checker(
     model_name: String,
     version: String,
     kill_threshold: usize,
-    respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    kill_slow_interval: Duration,
+    respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
 ) {
     let uid_prefix = format!("health-{}-{}", model_name, version);
     loop {
@@ -76,7 +77,7 @@ pub(super) async fn health_checker(
                                 prometheus::inc_worker_ejection(&model_name, &version);
                             }
                             prometheus::inc_health_check(&model_name, &version, "error");
-                            escalate_to_kill(&outlier, idx, kill_threshold, &respawn_tx, &model_name, &version).await;
+                            escalate_to_kill(&outlier, idx, kill_threshold, kill_slow_interval, &respawn_tx, &model_name, &version).await;
                         } else {
                             outlier.record_success(idx);
                             prometheus::inc_health_check(&model_name, &version, "ok");
@@ -93,7 +94,7 @@ pub(super) async fn health_checker(
                             prometheus::inc_worker_ejection(&model_name, &version);
                         }
                         prometheus::inc_health_check(&model_name, &version, "error");
-                        escalate_to_kill(&outlier, idx, kill_threshold, &respawn_tx, &model_name, &version).await;
+                        escalate_to_kill(&outlier, idx, kill_threshold, kill_slow_interval, &respawn_tx, &model_name, &version).await;
                         if !was_ejected && outlier.is_ejected(idx) {
                             warn!(model = %model_name, version = %version, worker_idx = idx, "worker ejected");
                         }
@@ -114,11 +115,27 @@ pub(super) async fn health_checker(
 /// Cap on consecutive health-kill escalations per worker slot.
 /// A slow-starting worker (startup > threshold × probe interval) used to be
 /// killed + respawned forever: each respawn queued the next kill behind the
-/// serial listener, and reset_error_count only throttled the loop. After
-/// this many kills without an intervening successful probe, escalation stops
-/// and the slot stays ejected (traffic keeps avoiding it) — the error log is
-/// the operator's cue. A successful probe (record_success) ends the streak.
-const MAX_CONSECUTIVE_KILLS: usize = 3;
+/// serial listener, and reset_error_count only throttled the loop. Past this
+/// many kills without an intervening successful probe, escalation slows to
+/// `kill_slow_interval` (0 = stop for good) so the slot still gets a bounded
+/// recovery path instead of staying dead forever. Traffic keeps avoiding the
+/// ejected slot in the meantime. A successful probe (record_success) ends the
+/// streak and clears the cooldown.
+pub(super) const MAX_CONSECUTIVE_KILLS: usize = 3;
+
+/// May a capped slot be health-killed again? True only once the streak
+/// reached the cap, the slow interval is enabled, and enough time passed
+/// since the last kill. Split out so the decision is testable without real
+/// processes.
+pub(super) fn slow_kill_retry_due(
+    consecutive_kills: usize,
+    last_kill: Option<Instant>,
+    slow_interval: Duration,
+) -> bool {
+    consecutive_kills >= MAX_CONSECUTIVE_KILLS
+        && !slow_interval.is_zero()
+        && last_kill.is_none_or(|t| t.elapsed() >= slow_interval)
+}
 
 /// Kill escalation after a failed probe: once the shared consecutive-error
 /// count reaches `kill_threshold`, ask the worker manager to kill + respawn
@@ -127,7 +144,8 @@ pub(super) async fn escalate_to_kill(
     outlier: &OutlierState,
     idx: usize,
     kill_threshold: usize,
-    respawn_tx: &Option<mpsc::Sender<RespawnSignal>>,
+    kill_slow_interval: Duration,
+    respawn_tx: &Option<mpsc::UnboundedSender<RespawnSignal>>,
     model_name: &str,
     version: &str,
 ) {
@@ -143,29 +161,49 @@ pub(super) async fn escalate_to_kill(
     let Some(tx) = respawn_tx.as_ref() else {
         return;
     };
-    if outlier.consecutive_kills(idx) >= MAX_CONSECUTIVE_KILLS {
+    let consecutive_kills = outlier.consecutive_kills(idx);
+    if consecutive_kills >= MAX_CONSECUTIVE_KILLS {
+        if !slow_kill_retry_due(
+            consecutive_kills,
+            outlier.last_kill(idx),
+            kill_slow_interval,
+        ) {
+            // Slow interval disabled (0) or not yet elapsed. Only the
+            // permanent give-up is worth an error; waiting out the interval
+            // would otherwise spam once per probe.
+            if kill_slow_interval.is_zero() {
+                error!(
+                    model = %model_name, version = %version, worker_idx = idx,
+                    consecutive_kills,
+                    "Health-kill escalation cap reached; worker stays ejected, not respawning again"
+                );
+            }
+            return;
+        }
+        warn!(
+            model = %model_name, version = %version, worker_idx = idx,
+            consecutive_kills,
+            slow_interval_secs = kill_slow_interval.as_secs_f64(),
+            "Health-kill escalation cap reached; slow retry interval elapsed, respawning worker again"
+        );
+    } else {
         error!(
             model = %model_name, version = %version, worker_idx = idx,
-            consecutive_kills = outlier.consecutive_kills(idx),
-            "Health-kill escalation cap reached; worker stays ejected, not respawning again"
+            consecutive_failures = outlier.consecutive_errors(idx),
+            kill_threshold,
+            "Health probe failures reached kill threshold, respawning worker"
         );
-        return;
     }
-    error!(
-        model = %model_name, version = %version, worker_idx = idx,
-        consecutive_failures = outlier.consecutive_errors(idx),
-        kill_threshold,
-        "Health probe failures reached kill threshold, respawning worker"
-    );
-    let _ = tx
-        .send(RespawnSignal {
-            model_name: model_name.to_string(),
-            version: version.to_string(),
-            worker_id: idx as u32,
-            reason: "health_check",
-            graceful: false,
-        })
-        .await;
+    // Fails only when the respawn listener is gone (manager dropping), which
+    // means no replacement can be launched anyway.
+    let _ = tx.send(RespawnSignal {
+        model_name: model_name.to_string(),
+        version: version.to_string(),
+        worker_id: idx as u32,
+        reason: "health_check",
+        graceful: false,
+        delayed: false,
+    });
     outlier.record_kill(idx);
     // Throttle re-sends while the respawn is in flight: the replacement must
     // accumulate kill_threshold fresh failures before the next escalation.

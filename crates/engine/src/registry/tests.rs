@@ -202,18 +202,84 @@ fn test_mark_failed_sets_status_and_last_failure() {
 }
 
 #[test]
-fn test_mark_ready_clears_last_failure() {
+fn test_mark_ready_rejects_failed_and_unloading() {
     let reg = ModelRegistry::new();
     reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
         .unwrap();
     reg.mark_failed("m1", "1", "prior load crash").unwrap();
     assert!(reg.get("m1", Some("1")).unwrap().last_failure.is_some());
 
-    // A successful (re)load resolves the failure reason.
-    reg.mark_ready("m1", "1").unwrap();
+    // A Failed version is torn down: a stale load completion must not
+    // resurrect it as Ready.
+    assert!(matches!(
+        reg.mark_ready("m1", "1"),
+        Err(AppError::Internal(_))
+    ));
     let mv = reg.get("m1", Some("1")).unwrap();
-    assert_eq!(mv.status, VersionStatus::Ready);
-    assert!(mv.last_failure.is_none());
+    assert_eq!(mv.status, VersionStatus::Failed);
+    assert!(mv.last_failure.is_some());
+
+    // Same for a version that unload has already claimed.
+    reg.set_status("m1", "1", VersionStatus::Unloading).unwrap();
+    assert!(matches!(
+        reg.mark_ready("m1", "1"),
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().status,
+        VersionStatus::Unloading
+    );
+}
+
+#[test]
+fn test_mark_warming_up_rejects_failed_and_unloading() {
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+    reg.mark_failed("m1", "1", "prior load crash").unwrap();
+    assert!(matches!(
+        reg.mark_warming_up("m1", "1"),
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().status,
+        VersionStatus::Failed
+    );
+
+    reg.set_status("m1", "1", VersionStatus::Unloading).unwrap();
+    assert!(matches!(
+        reg.mark_warming_up("m1", "1"),
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().status,
+        VersionStatus::Unloading
+    );
+}
+
+#[test]
+fn test_mark_ready_and_warming_up_still_allow_normal_transitions() {
+    let reg = ModelRegistry::new();
+    reg.register("m1", "1", test_config(), ModelType::LitAPI, tmp_dir())
+        .unwrap();
+
+    reg.mark_warming_up("m1", "1").unwrap();
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().status,
+        VersionStatus::WarmingUp
+    );
+    reg.mark_ready("m1", "1").unwrap();
+    assert_eq!(
+        reg.get("m1", Some("1")).unwrap().status,
+        VersionStatus::Ready
+    );
+    // Runtime recovery (Impaired/Degraded) and respawn re-affirm Ready.
+    reg.set_status("m1", "1", VersionStatus::Impaired).unwrap();
+    reg.mark_ready("m1", "1").unwrap();
+    reg.set_status("m1", "1", VersionStatus::Degraded).unwrap();
+    reg.mark_ready("m1", "1").unwrap();
+    reg.set_status("m1", "1", VersionStatus::Ready).unwrap();
+    reg.mark_ready("m1", "1").unwrap();
 }
 
 #[test]

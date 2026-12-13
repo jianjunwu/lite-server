@@ -22,6 +22,7 @@ pub(super) fn batch_item_to_single_response(
         Some(item) => pb::Response {
             uid,
             payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                error_origin: item.error_origin.clone(),
                 data: item.data.clone(),
                 headers: item.headers.clone(),
                 status: item.status.clone(),
@@ -33,6 +34,9 @@ pub(super) fn batch_item_to_single_response(
         None => pb::Response {
             uid,
             payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                // An omitted item is an infrastructure failure: the worker
+                // broke its own batch contract, so it keeps scoring the worker.
+                error_origin: Some("worker".to_string()),
                 status: Some(pb::Status {
                     code: "Error".to_string(),
                     message: "missing in batch response".to_string(),
@@ -102,6 +106,10 @@ pub(super) struct BatchError {
     pub(super) worker_idx: Option<usize>,
     pub(super) code: String,
     pub(super) message: String,
+    /// Whether retrying this identical request elsewhere can succeed. Model
+    /// and cancellation origins fail fast; worker-level failures stay
+    /// retryable until the retry budget is spent.
+    pub(super) retryable: bool,
     /// The original error response, forwarded verbatim when retries
     /// are exhausted so status_code / headers / metrics survive to the caller.
     /// Present for Single-response worker errors and for synthesized
@@ -117,6 +125,7 @@ pub(super) fn fail_batch_items(batch: &mut Vec<QueueItem>, err: &BatchError) {
             Some((s, m)) => (s.clone(), m.clone()),
             None => (
                 pb::SingleResponse {
+                    error_origin: None,
                     data: Default::default(),
                     headers: Default::default(),
                     status: Some(pb::Status {
@@ -215,6 +224,7 @@ mod tests {
 
     fn ok_batch_item(uid: &str) -> pb::BatchItemResponse {
         pb::BatchItemResponse {
+            error_origin: None,
             uid: uid.to_string(),
             data: Bytes::from_static(b"ok"),
             status: Some(pb::Status {
@@ -313,6 +323,36 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn item_error_origin_propagates_and_missing_items_are_worker_origin() {
+        let origin = Some("internal".to_string());
+        let via_item = batch_item_to_single_response("i".to_string(), Some(&ok_batch_item("i")));
+        assert_eq!(via_item_origin(&via_item), None, "ok items carry no origin");
+
+        let mut errored = ok_batch_item("e");
+        errored.status = Some(pb::Status {
+            code: "Error".to_string(),
+            message: "500".to_string(),
+        });
+        errored.error_origin = origin.clone();
+        let forwarded = batch_item_to_single_response("e".to_string(), Some(&errored));
+        assert_eq!(via_item_origin(&forwarded), origin);
+
+        let missing = batch_item_to_single_response("m".to_string(), None);
+        assert_eq!(
+            via_item_origin(&missing).as_deref(),
+            Some("worker"),
+            "an omitted item breaks the batch contract, so it scores the worker"
+        );
+    }
+
+    fn via_item_origin(response: &pb::Response) -> Option<String> {
+        let Some(pb::response::Payload::Single(single)) = &response.payload else {
+            panic!("expected single");
+        };
+        single.error_origin.clone()
+    }
+
     /// Metrics attribution must not depend on waiter liveness: a dead
     /// waiter's channel silently drops its response, the aggregate is still
     /// recorded exactly once. (Attaching the aggregate to only the first
@@ -391,6 +431,7 @@ mod tests {
         let mut batch = vec![i1, i2];
         let batch_resp = pb::BatchResponse {
             items: vec![pb::BatchItemResponse {
+                error_origin: None,
                 uid: "f1".to_string(),
                 data: Bytes::from_static(b"bad"),
                 status: Some(pb::Status {

@@ -2,7 +2,8 @@
 //!
 //! The worker emits one JSON line on stdout before entering its receive loop.
 //! v2 carries a protocol version, the backend identity, a closed capability
-//! set, and model metadata. The core also accepts the legacy v1 line (status
+//! set, and model metadata. v3 keeps the v2 schema and adds the unary cancel
+//! control frame on the wire. The core also accepts the legacy v1 line (status
 //! and worker id only) for one release.
 
 use crate::backend::BackendKind;
@@ -12,18 +13,26 @@ use serde::{Deserialize, Serialize};
 /// Worker-protocol versions understood by the core.
 ///
 /// 0.9.0 accepts v1 (the legacy bare ready line) for one release as a
-/// compatibility window; 0.10.0 requires v2.
+/// compatibility window; 0.10.0 requires v2. v3 adds the unary cancel frame
+/// and still uses the v2 handshake schema.
 pub const WORKER_PROTOCOL_VERSION_V1: u32 = 1;
 pub const WORKER_PROTOCOL_VERSION_V2: u32 = 2;
+pub const WORKER_PROTOCOL_VERSION_V3: u32 = 3;
 
 pub const MIN_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V1;
-pub const MAX_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V2;
+pub const MAX_SUPPORTED_WORKER_PROTOCOL_VERSION: u32 = WORKER_PROTOCOL_VERSION_V3;
 
 /// Whether the core may speak `version` to a worker.
 #[must_use]
 pub const fn supports_worker_protocol_version(version: u32) -> bool {
     version >= MIN_SUPPORTED_WORKER_PROTOCOL_VERSION
         && version <= MAX_SUPPORTED_WORKER_PROTOCOL_VERSION
+}
+
+/// Whether a worker advertising `version` handles the unary cancel frame.
+#[must_use]
+pub const fn supports_unary_cancel(version: u32) -> bool {
+    version >= WORKER_PROTOCOL_VERSION_V3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,7 +71,8 @@ pub struct RouteDecl {
 ///
 /// The closed v2 schema is intentionally strict (`deny_unknown_fields`): schema
 /// drift requires a new protocol version rather than being silently ignored.
-/// The core validates `protocol_version` before using any other field.
+/// The core validates `protocol_version` before using any other field. v3
+/// reuses this exact schema; only the wire contract gains the cancel frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerHandshakeV2 {
@@ -83,10 +93,10 @@ pub struct WorkerHandshakeV2 {
 }
 
 impl WorkerHandshakeV2 {
-    /// True when this handshake declares the only version this schema models.
+    /// True when this handshake declares the current v2 schema (v2 or v3).
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.protocol_version == WORKER_PROTOCOL_VERSION_V2
+        self.protocol_version >= WORKER_PROTOCOL_VERSION_V2
     }
 }
 
@@ -129,8 +139,27 @@ mod tests {
     fn supported_protocol_version_range() {
         assert!(supports_worker_protocol_version(WORKER_PROTOCOL_VERSION_V1));
         assert!(supports_worker_protocol_version(WORKER_PROTOCOL_VERSION_V2));
+        assert!(supports_worker_protocol_version(WORKER_PROTOCOL_VERSION_V3));
         assert!(!supports_worker_protocol_version(0));
-        assert!(!supports_worker_protocol_version(3));
+        assert!(!supports_worker_protocol_version(4));
+    }
+
+    #[test]
+    fn unary_cancel_requires_v3_or_later() {
+        assert!(!supports_unary_cancel(WORKER_PROTOCOL_VERSION_V1));
+        assert!(!supports_unary_cancel(WORKER_PROTOCOL_VERSION_V2));
+        assert!(supports_unary_cancel(WORKER_PROTOCOL_VERSION_V3));
+        assert!(supports_unary_cancel(4));
+    }
+
+    #[test]
+    fn is_current_accepts_v2_and_v3() {
+        let mut handshake = sample_handshake();
+        assert!(handshake.is_current());
+        handshake.protocol_version = WORKER_PROTOCOL_VERSION_V3;
+        assert!(handshake.is_current());
+        handshake.protocol_version = WORKER_PROTOCOL_VERSION_V1;
+        assert!(!handshake.is_current());
     }
 
     #[test]

@@ -401,10 +401,10 @@ async fn concurrent_streams_do_not_share_counts() {
 }
 
 #[tokio::test]
-async fn openai_stream_done_carries_no_metrics() {
+async fn openai_stream_done_carries_collected_metrics() {
     let mut h = harness();
-    // Custom metrics reported on the shared handle must NOT leak into a
-    // typed stream's Done (Python sends a bare Done there).
+    // Python's typed stream consumer drains the metrics channel into Done,
+    // so custom metrics reported during the request travel with it.
     let id = h.state.metrics.register_metric("hits", worker_sdk::metrics::MetricKind::Counter);
     h.state.metrics.report_metric(id, 1.0);
     spawn_open_with_meta(
@@ -414,21 +414,56 @@ async fn openai_stream_done_carries_no_metrics() {
         open_meta(Some("chat"), None),
     );
 
-    let frame = recv_frame(&mut h.frames).await;
-    assert!(
-        matches!(
-            frame.payload,
-            Some(pb::response::Payload::Stream(ref stream))
-                if matches!(stream.payload, Some(pb::stream_response::Payload::Chunk(_)))
-        ),
-        "expected a chat chunk, got {:?}",
-        frame.payload
-    );
+    recv_chunk(&mut h.frames).await;
     let (_, metrics) = recv_done_metrics(&mut h.frames).await;
-    assert!(
-        metrics.is_none(),
-        "typed OpenAI streams end with a metrics-free Done (Python parity)"
+    let metrics = metrics.expect("Done drains the metrics channel");
+    assert_eq!(metrics.counters.len(), 1);
+    assert_eq!(metrics.counters[0].value, 1.0);
+}
+
+#[tokio::test]
+async fn openai_stream_chunk_usage_lands_on_done_metrics() {
+    let mut h = harness();
+    spawn_open_with_meta(
+        &h,
+        "t1",
+        json!({"messages": [], "gate": "usage"}),
+        open_meta(Some("chat"), None),
     );
+
+    recv_chunk(&mut h.frames).await;
+    recv_chunk(&mut h.frames).await;
+    let (_, metrics) = recv_done_metrics(&mut h.frames).await;
+    let metrics = metrics.expect("chunk usage rides the Done metrics");
+    assert_eq!(metrics.input_tokens, Some(3));
+    assert_eq!(metrics.output_tokens, Some(5));
+    assert_eq!(
+        metrics.tokens_generated, 0,
+        "typed streams do not count chunks as approximate tokens"
+    );
+    assert_eq!(recv_close(&mut h.closes).await, StreamCloseReason::Done);
+}
+
+#[tokio::test]
+async fn openai_unary_usage_lands_on_the_response_metrics() {
+    let h = harness();
+    let response = h
+        .state
+        .handle_single(
+            "u1".to_string(),
+            Some(&pb::RequestMeta {
+                operation: Some("chat".to_string()),
+                ..Default::default()
+            }),
+            pb::SingleRequest {
+                data: Bytes::from_static(br#"{"messages":[],"usage":true}"#),
+            },
+        )
+        .await;
+
+    let metrics = response.metrics.expect("usage piggybacks on the response");
+    assert_eq!(metrics.input_tokens, Some(3));
+    assert_eq!(metrics.output_tokens, Some(5));
 }
 
 #[tokio::test]

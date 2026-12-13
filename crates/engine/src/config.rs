@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::warn;
@@ -28,9 +28,12 @@ macro_rules! config_bail {
 }
 
 mod builder;
+mod observability;
 mod tls;
+mod validate;
 
 pub use builder::ServerConfigBuilder;
+pub use observability::*;
 pub use tls::TlsSettings;
 
 /// Default global cap on concurrent inference requests. High enough that
@@ -72,6 +75,8 @@ pub struct Config {
     /// /alerts evaluation thresholds. `features.alerts` stays the
     /// on/off switch; defaults preserve the legacy hardcoded values.
     pub alerts: AlertsConfig,
+    /// Health-probe semantics (`/readyz`, gRPC health).
+    pub health: HealthConfig,
 }
 
 /// Bounds for model-callback dispatch. Dispatch is
@@ -91,29 +96,6 @@ pub struct CallbacksConfig {
 impl Default for CallbacksConfig {
     fn default() -> Self {
         Self { timeout_secs: 30.0 }
-    }
-}
-
-/// /alerts evaluation thresholds (queue depth + p99 latency).
-/// `features.alerts` remains the on/off switch — this section only tunes the
-/// values. Defaults = the legacy hardcoded AlertThresholds.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AlertsConfig {
-    pub queue_depth_warning: i64,
-    pub queue_depth_critical: i64,
-    pub p99_ms_warning: f64,
-    pub p99_ms_critical: f64,
-}
-
-impl Default for AlertsConfig {
-    fn default() -> Self {
-        Self {
-            queue_depth_warning: 100,
-            queue_depth_critical: 500,
-            p99_ms_warning: 500.0,
-            p99_ms_critical: 2000.0,
-        }
     }
 }
 
@@ -326,6 +308,13 @@ pub struct ServerConfig {
     /// stream and cancels the worker (reclaims a channel the model left open).
     /// 0 disables the idle timeout (stream lives until model close / cancel).
     pub decoupled_idle_timeout_secs: f32,
+    /// Per-stream time-to-first-chunk bound (seconds). While the first chunk
+    /// has not arrived, each receive is bounded by
+    /// `min(overall deadline, open + this budget, chunk-idle)`; once any chunk
+    /// has been produced the first-chunk bound no longer applies and the
+    /// stream is governed by the overall deadline and chunk-idle budget only.
+    /// Applies to every streaming transport. 0 disables the first-chunk bound.
+    pub stream_first_chunk_timeout_secs: f32,
     /// Global cap on concurrent streaming ensemble DAGs. Streaming
     /// bypasses the queue (no backpressure), so an ensemble fan-out has no
     /// global memory bound — this semaphore is the knob (default 128
@@ -404,6 +393,7 @@ impl Default for ServerConfig {
             balance_abs_threshold: 2,
             balance_rel_threshold: 1.5,
             decoupled_idle_timeout_secs: 300.0,
+            stream_first_chunk_timeout_secs: 0.0,
             max_inflight: DEFAULT_MAX_INFLIGHT,
             max_connections: 0,
             max_concurrent_streaming_dags: 128,
@@ -661,6 +651,8 @@ impl Default for RateLimitConfig {
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
+    /// `text` (default) or `json`; applies to stdout and both file sinks.
+    pub format: LogFormat,
     pub info_output: Option<String>,
     pub error_output: Option<String>,
     /// Rotation strategy: "none", "size", "daily", "hourly"
@@ -677,6 +669,7 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: "info".to_string(),
+            format: LogFormat::Text,
             info_output: None,
             error_output: None,
             rotation: "none".to_string(),
@@ -723,7 +716,7 @@ pub struct FeaturesConfig {
     pub streaming_metrics: bool,
     /// Vendor-neutral accelerator metrics — mount GET /metrics/accelerator
     /// and record worker-reported readings into the
-    /// `lite_server_accelerator_*` families. Default true: the families are
+    /// `liteserver_accelerator_*` families. Default true: the families are
     /// server-fixed with cardinality-capped labels (unlike the worker-named
     /// custom_metrics, which stays opt-in) and there is no background sampler
     /// (unlike timeline) — zero cost until a model reports.
@@ -1285,6 +1278,25 @@ pub struct ModelConfig {
     /// error) before the slot is left out of rotation. Delay doubles from a
     /// 2s base. 0 = no retry.
     pub respawn_max_retries: usize,
+    /// Respawn a worker that exits unexpectedly. Default true: a transient
+    /// OOM kill or native fault recovers the slot instead of degrading the
+    /// version permanently.
+    pub crash_restart_enabled: bool,
+    /// First crash-restart backoff in seconds; doubles per consecutive crash.
+    pub crash_restart_initial_delay_secs: f32,
+    /// Cap on the exponential crash-restart backoff in seconds.
+    pub crash_restart_max_delay_secs: f32,
+    /// Number of fast exponential attempts before switching to the slow delay.
+    pub crash_restart_max_fast_attempts: usize,
+    /// Delay in seconds between attempts once the fast-attempt budget is gone.
+    pub crash_restart_slow_delay_secs: f32,
+    /// Crash-free seconds after which a slot's crash streak resets.
+    pub crash_restart_reset_secs: f32,
+    /// Process-wide crash-restart budget per sliding minute. 0 = unlimited.
+    pub crash_restart_rate_limit_per_minute: usize,
+    /// Minimum seconds between health-kill escalations after the consecutive
+    /// kill cap is reached. 0 = stop escalating permanently at the cap.
+    pub health_check_kill_slow_interval_secs: f32,
     /// Max seconds a request may wait in the queue before
     /// `queue_timeout_action` applies. 0 = disabled (default).
     pub queue_timeout_secs: f32,
@@ -1334,223 +1346,16 @@ impl Default for ModelConfig {
             health_check_kill_threshold: 0,
             worker_kill_timeout: 10.0,
             respawn_max_retries: 2,
+            crash_restart_enabled: true,
+            crash_restart_initial_delay_secs: 2.0,
+            crash_restart_max_delay_secs: 60.0,
+            crash_restart_max_fast_attempts: 5,
+            crash_restart_slow_delay_secs: 300.0,
+            crash_restart_reset_secs: 600.0,
+            crash_restart_rate_limit_per_minute: 6,
+            health_check_kill_slow_interval_secs: 300.0,
             queue_timeout_secs: 0.0,
             queue_timeout_action: QueueTimeoutAction::default(),
-        }
-    }
-}
-
-/// Reject float values that would later panic at `Duration::from_secs_f*`.
-/// A duration-like config field must be finite and non-negative (0 = disabled).
-fn check_duration_secs(name: &str, v: f32) -> ConfigResult<()> {
-    if !v.is_finite() {
-        return Err(ConfigError::invalid_field(
-            name,
-            format!("config field `{name}` must be a finite number of seconds, got {v}"),
-        ));
-    }
-    if v < 0.0 {
-        return Err(ConfigError::invalid_field(
-            name,
-            format!("config field `{name}` must be >= 0 seconds, got {v}"),
-        ));
-    }
-    Ok(())
-}
-
-impl ModelConfig {
-    /// Validate duration-like float fields so a YAML typo or negative CLI
-    /// override fails fast here instead of panicking later at
-    /// `Duration::from_secs_f*` when the inference queue / worker is built.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::Invalid`] naming the first offending field: a
-    /// non-finite/negative duration, an out-of-range percentage, an unsupported
-    /// backend combination, an invalid device plan, or a bad warmup policy.
-    pub fn validate(&self) -> ConfigResult<()> {
-        self.validate_backend()?;
-        check_duration_secs("batch_timeout", self.batch_timeout)?;
-        check_duration_secs("min_batch_timeout", self.min_batch_timeout)?;
-        check_duration_secs("request_timeout", self.request_timeout)?;
-        check_duration_secs(
-            "recycle_stream_drain_timeout_secs",
-            self.recycle_stream_drain_timeout_secs,
-        )?;
-        check_duration_secs("health_check_interval", self.health_check_interval)?;
-        check_duration_secs("ejection_timeout", self.ejection_timeout)?;
-        check_duration_secs("startup_timeout", self.startup_timeout)?;
-        check_duration_secs("health_check_timeout", self.health_check_timeout)?;
-        check_duration_secs("worker_kill_timeout", self.worker_kill_timeout)?;
-        check_duration_secs("hook_http_timeout", self.hooks.hook_http_timeout)?;
-        // 0 would silently floor to one concurrent recycle via .max(1); >100
-        // could claim every slot at once (the herd the cap exists to prevent).
-        if !(1..=100).contains(&self.recycle_max_percent) {
-            config_bail!(
-                "config field `recycle_max_percent` must be within 1-100, got {}",
-                self.recycle_max_percent
-            );
-        }
-        // devices: must resolve to a non-empty worker_id → device plan.
-        // Invalid values (0 / negative / float, empty list or map, duplicate
-        // or non-integer entries, non-"auto" strings, map form combined with
-        // workers_per_device > 1) are rejected here so no load path can hit
-        // them later — before resolve_device_plan existed, `0` panicked on
-        // `worker_id % devices` in the spawn loop and unrecognized values
-        // silently resolved to 1 device.
-        self.resolve_device_plan()?;
-        // Legacy warmup migration sentinel (same gate as load_model_config).
-        if let Some(w) = &self.policies.warmup {
-            w.validate()?;
-        }
-        Ok(())
-    }
-
-    /// Reject backend combinations the core cannot honor: the external runtime
-    /// is reserved, and any Rust backend path that IS configured must stay
-    /// inside the version directory. Both keys are optional — omitting
-    /// `backend_executable` selects the conventional default (see
-    /// [`ModelConfig::rust_backend_executable`]) and omitting
-    /// `backend_manifest` simply launches the worker without `--manifest`.
-    fn validate_backend(&self) -> ConfigResult<()> {
-        match self.backend {
-            crate::domain::BackendKind::Python => Ok(()),
-            crate::domain::BackendKind::External => config_bail!(
-                "config field `backend` = \"external\" is reserved and not supported; \
-                 use \"python\" or \"rust\""
-            ),
-            crate::domain::BackendKind::Rust => {
-                if let Some(manifest) = self.backend_manifest.as_deref() {
-                    check_backend_relative_path("backend_manifest", manifest)?;
-                }
-                if let Some(executable) = self.backend_executable.as_deref() {
-                    check_backend_relative_path("backend_executable", executable)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Normalize `devices` + `workers_per_device` (+ `continuous_batching`)
-    /// into an explicit worker_id → device-index table (`plan[worker_id]`).
-    ///
-    /// Backward compatible: None / "auto" / integer N expand exactly as the
-    /// legacy `worker_id % devices` round-robin did. New forms: a list of
-    /// device indices (`[1, 3]`, round-robined `workers_per_device` times in
-    /// written order) or a map of per-device worker counts
-    /// (`{ "1": 2, "3": 1 }`, grouped by ascending index; incompatible with
-    /// workers_per_device > 1). Under `continuous_batching` each unique
-    /// device gets exactly one worker, mirroring the workers_per_device=1
-    /// force. Every spawn path (initial load and respawn) uses this single
-    /// resolver so a recycled/respawned worker lands on its original device.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::Invalid`] when `workers_per_device` is zero, the
-    /// `devices` value is not one of the supported forms, a device index is
-    /// invalid or duplicated, or the map form is combined with
-    /// `workers_per_device > 1`.
-    pub fn resolve_device_plan(&self) -> ConfigResult<Vec<usize>> {
-        use serde_json::Value;
-        let wpd = self.workers_per_device.unwrap_or(1);
-        if wpd == 0 {
-            config_bail!(
-                "config field `workers_per_device` must be >= 1 (0 would produce zero workers)"
-            );
-        }
-        let round_robin = |devices: &[usize]| -> Vec<usize> {
-            (0..wpd).flat_map(|_| devices.iter().copied()).collect()
-        };
-        let plan: Vec<usize> = match &self.devices {
-            None => round_robin(&[0]),
-            Some(Value::Number(n)) => {
-                let Some(n) = n.as_u64().filter(|d| *d >= 1) else {
-                    config_bail!(
-                        "config field `devices` must be a positive integer >= 1 \
-                         (or \"auto\", a list of device indices, or a map of \
-                         device index → worker count), got {n}"
-                    );
-                };
-                round_robin(&(0..n as usize).collect::<Vec<_>>())
-            }
-            Some(Value::String(s)) if s == "auto" => round_robin(&[0]),
-            Some(Value::String(s)) => {
-                config_bail!(
-                    "config field `devices` only supports the string \"auto\", got \"{s}\""
-                );
-            }
-            Some(Value::Array(items)) => {
-                if items.is_empty() {
-                    config_bail!("config field `devices` must not be an empty list");
-                }
-                let mut devices = Vec::with_capacity(items.len());
-                for item in items {
-                    let Some(d) = item.as_u64() else {
-                        config_bail!(
-                            "config field `devices` list entries must be a device index \
-                             (non-negative integer), got {item}"
-                        );
-                    };
-                    if devices.contains(&(d as usize)) {
-                        config_bail!(
-                            "config field `devices` list has duplicate device index {d}; \
-                             for multiple workers on one device use the map form \
-                             (e.g. devices: {{ \"{d}\": 2 }})"
-                        );
-                    }
-                    devices.push(d as usize);
-                }
-                round_robin(&devices)
-            }
-            Some(Value::Object(map)) => {
-                if map.is_empty() {
-                    config_bail!("config field `devices` must not be an empty map");
-                }
-                if wpd != 1 {
-                    config_bail!(
-                        "config field `devices` map form carries explicit per-device \
-                         worker counts and cannot be combined with \
-                         workers_per_device > 1"
-                    );
-                }
-                let mut slots: Vec<(usize, usize)> = Vec::with_capacity(map.len());
-                for (key, count) in map {
-                    let d: usize = key.parse().map_err(|_| {
-                        config_error!(
-                            "config field `devices` map keys must be a device index \
-                             (non-negative integer), got \"{key}\""
-                        )
-                    })?;
-                    let Some(c) = count.as_u64().filter(|c| *c >= 1) else {
-                        config_bail!(
-                            "config field `devices` map values must be a positive integer \
-                             worker count, got {count} for device \"{key}\""
-                        );
-                    };
-                    slots.push((d, c as usize));
-                }
-                // Expand grouped by ascending device index, independent of the
-                // map's iteration/insertion order.
-                slots.sort_unstable_by_key(|(d, _)| *d);
-                slots
-                    .iter()
-                    .flat_map(|(d, c)| std::iter::repeat_n(*d, *c))
-                    .collect()
-            }
-            Some(other) => {
-                config_bail!(
-                    "config field `devices` has unsupported value {other}; expected a \
-                     positive integer, \"auto\", a list of device indices, or a map \
-                     of device index → worker count"
-                );
-            }
-        };
-        if self.continuous_batching {
-            // One worker per unique device (written/ascending order preserved).
-            let mut seen = std::collections::HashSet::new();
-            Ok(plan.into_iter().filter(|d| seen.insert(*d)).collect())
-        } else {
-            Ok(plan)
         }
     }
 }
@@ -1749,33 +1554,6 @@ pub fn probe_model_backend(content: &str) -> ModelBackendProbe {
     serde_yaml::from_str(content).unwrap_or_default()
 }
 
-/// Require a backend path to stay inside the version directory. Absolute paths
-/// and `..` traversal would escape the repository root that the model loader
-/// is allowed to read. An explicitly empty value is rejected rather than
-/// treated as absent: omitting the key selects the documented default.
-fn check_backend_relative_path(field: &str, value: &str) -> ConfigResult<()> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(ConfigError::invalid_field(
-            field,
-            format!("config field `{field}` must not be empty when configured"),
-        ));
-    }
-    let path = Path::new(value);
-    let escapes =
-        path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir));
-    if escapes {
-        return Err(ConfigError::invalid_field(
-            field,
-            format!(
-                "config field `{field}` must be a relative path inside the version \
-                 directory, got \"{value}\""
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// CLI overrides. A None/bool default means "do not override" (keep the YAML
 /// or built-in default).
 #[derive(Debug, Clone, Default)]
@@ -1786,6 +1564,8 @@ pub struct CliOverrides {
     pub threads: Option<usize>,
     pub timeout: Option<f32>,
     pub log_level: Option<String>,
+    /// `text` or `json` (validated by the CLI layer).
+    pub log_format: Option<String>,
     pub log_info_output: Option<String>,
     pub log_error_output: Option<String>,
     pub log_rotation: Option<String>,
@@ -1824,6 +1604,9 @@ impl CliOverrides {
         }
         if self.log_level.is_some() {
             out.insert("logging.level".to_string());
+        }
+        if self.log_format.is_some() {
+            out.insert("logging.format".to_string());
         }
         if self.log_info_output.is_some() {
             out.insert("logging.info_output".to_string());
@@ -1884,6 +1667,13 @@ impl Config {
         if let Some(ref l) = cli.log_level {
             self.logging.level = l.clone();
         }
+        if let Some(ref f) = cli.log_format {
+            self.logging.format = if f.eq_ignore_ascii_case("json") {
+                LogFormat::Json
+            } else {
+                LogFormat::Text
+            };
+        }
         if let Some(ref p) = cli.log_info_output {
             self.logging.info_output = Some(p.clone());
         }
@@ -1923,183 +1713,6 @@ impl Config {
     /// Apply CLI model defaults to a ModelConfig (called per-model at load time).
     pub fn apply_model_defaults(&self, model: &mut ModelConfig) {
         self.model_defaults.apply_to(model);
-    }
-
-    /// Validate server-level duration-like fields (ServerConfig + ServerTunables).
-    /// Per-model fields are validated on `ModelConfig::validate` at load time;
-    /// `model_defaults` reach a `ModelConfig` only through `apply_to`, so they are
-    /// checked there rather than enumerated here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::Invalid`] naming the first offending server or
-    /// tunable field, or a TLS/access-control structural violation.
-    pub fn validate(&self) -> ConfigResult<()> {
-        check_duration_secs("server.timeout", self.server.timeout)?;
-        check_duration_secs("server.graceful_timeout", self.server.graceful_timeout)?;
-        // The shutdown stream closer fires its wrap-up cancel
-        // `grace + 500ms` before the drain backstop (server/mod.rs
-        // close_streams_for_shutdown); a grace that does not fit inside the
-        // drain window saturates fire_after to 0 (streams cancelled the
-        // moment shutdown starts) and the closer is aborted before its
-        // eviction pass runs — no terminal error frame, no evicted/closed
-        // metrics. Fail fast at config-check instead.
-        if self.server.shutdown_stream_grace_ms > 0
-            && (self.server.shutdown_stream_grace_ms as f32 + 500.0)
-                >= self.server.graceful_timeout * 1000.0
-        {
-            config_bail!(
-                "config field `server.shutdown_stream_grace_ms` ({} ms) must leave room inside \
-                 `server.graceful_timeout` ({} s): grace + 500ms margin >= window means the \
-                 negotiated stream close can never run",
-                self.server.shutdown_stream_grace_ms,
-                self.server.graceful_timeout
-            );
-        }
-        check_duration_secs("server.keepalive_timeout", self.server.keepalive_timeout)?;
-        check_duration_secs(
-            "server.stream_keepalive_interval_secs",
-            self.server.stream_keepalive_interval_secs,
-        )?;
-        check_duration_secs(
-            "server.request_body_timeout_secs",
-            self.server.request_body_timeout_secs,
-        )?;
-        // A PING-ack timeout without an interval never fires (no PINGs
-        // are sent) — warn, don't fail (the interval is the master switch).
-        if self.server.http2_keepalive_interval_secs.is_none()
-            && self.server.http2_keepalive_timeout_secs.is_some()
-        {
-            tracing::warn!(
-                "server.http2_keepalive_timeout_secs is set but http2_keepalive_interval_secs \
-                 is not — no h2 PINGs are sent, so the timeout never fires"
-            );
-        }
-        check_duration_secs("server.sequence_ttl_secs", self.server.sequence_ttl_secs)?;
-        // 0 would reject EVERY request body (HTTP 413 on anything
-        // non-empty, gRPC decode-fails every message) — almost certainly an
-        // operator typo. Omit the field for the 64 MiB default.
-        if self.server.max_request_body_bytes == Some(0) {
-            config_bail!(
-                "config field `server.max_request_body_bytes` must be >= 1 \
-                 (0 rejects every request body); omit it for the 64 MiB default"
-            );
-        }
-        if self.server.balance_rel_threshold < 0.0 || !self.server.balance_rel_threshold.is_finite()
-        {
-            config_bail!(
-                "config field `server.balance_rel_threshold` must be a finite non-negative multiplier, got {}",
-                self.server.balance_rel_threshold
-            );
-        }
-        check_duration_secs(
-            "tunables.reconcile_coalesce_secs",
-            self.tunables.reconcile_coalesce_secs,
-        )?;
-        check_duration_secs(
-            "tunables.hot_reload_cooldown_secs",
-            self.tunables.hot_reload_cooldown_secs,
-        )?;
-        check_duration_secs(
-            "tunables.watcher_debounce_secs",
-            self.tunables.watcher_debounce_secs,
-        )?;
-        check_duration_secs(
-            "tunables.file_changed_timeout_secs",
-            self.tunables.file_changed_timeout_secs,
-        )?;
-        check_duration_secs(
-            "tunables.worker_stderr_drain_secs",
-            self.tunables.worker_stderr_drain_secs,
-        )?;
-        check_duration_secs(
-            "tunables.unpack_timeout_secs",
-            self.tunables.unpack_timeout_secs,
-        )?;
-        // h2's legal max-frame-size range is [2^14, 2^24-1]; the h2
-        // crate hard-asserts it per new connection (a plain assert!, active
-        // in release), so an out-of-range value must fail startup validation
-        // instead of panicking per connection.
-        if let Some(size) = self.grpc.http2_max_frame_size {
-            if !(16_384..=16_777_215).contains(&size) {
-                config_bail!(
-                    "config field `grpc.http2_max_frame_size` must be in [16384, 16777215], got {size}"
-                );
-            }
-        }
-        self.validate_tls()?;
-        // Serve-time-only checks belong in the pre-deployment gate too —
-        // config-check / validate_server_config run only this function:
-        // - namespace: register_gie_metrics rejects it at server boot
-        // - trusted_proxies: the CIDR parse fails when the HTTP server
-        //   builds its extractor
-        // - sample_ratio: handed unchecked to Sampler::TraceIdRatioBased
-        //   (out-of-range silently never-samples)
-        // - control_mode: a free-form string compared == "auto" at boot, so
-        //   a typo silently disables the reconcile loop
-        if !crate::metrics::prometheus::is_valid_metric_namespace(&self.metrics.metric_namespace) {
-            config_bail!(
-                "config field `metrics.metric_namespace` '{}' is not a valid Prometheus name segment",
-                self.metrics.metric_namespace
-            );
-        }
-        self.server.trusted_networks()?;
-        for (field, ratio) in [
-            ("telemetry.sample_ratio", self.telemetry.sample_ratio),
-            (
-                "telemetry.health_admin_sample_ratio",
-                self.telemetry.health_admin_sample_ratio,
-            ),
-        ] {
-            if !(0.0..=1.0).contains(&ratio) {
-                config_bail!("config field `{field}` must be in [0, 1], got {ratio}");
-            }
-        }
-        match self.orchestration.control_mode.as_str() {
-            "explicit" | "auto" | "all" => {}
-            other => config_bail!(
-                "config field `orchestration.control_mode` must be \"explicit\", \"auto\" or \"all\", got \"{other}\""
-            ),
-        }
-        // serde accepts protocol=http but it is not implemented this
-        // period (gRPC only). Fail fast at startup instead of warning and
-        // silently disabling telemetry entirely; the docs mark it reserved.
-        if self.telemetry.enabled && self.telemetry.protocol == TelemetryProtocol::Http {
-            config_bail!(
-                "config field `telemetry.protocol`: `http` is not implemented this period \
-                 (reserved); use `grpc` (default) or set telemetry.enabled=false"
-            );
-        }
-        Ok(())
-    }
-
-    /// TLS/mTLS structural validation (both sides, same rules):
-    /// cert/key must be set as a pair; `mtls_ca_path` requires the pair;
-    /// TLS is mutually exclusive with a UDS bind; `tls_min_version` is
-    /// "1.2" or "1.3" only. File contents are checked later at TLS store load.
-    fn validate_tls(&self) -> ConfigResult<()> {
-        tls::validate_tls_side(
-            "server",
-            self.server.tls_cert_path.as_deref(),
-            self.server.tls_key_path.as_deref(),
-            self.server.mtls_ca_path.as_deref(),
-            self.server.tls_min_version.as_deref(),
-            unix_socket_path(&self.server.host).is_some(),
-        )?;
-        let grpc_is_uds = unix_socket_path(&resolve_grpc_host(
-            self.grpc.host.as_deref(),
-            &self.server.host,
-        ))
-        .is_some();
-        tls::validate_tls_side(
-            "grpc",
-            self.grpc.tls_cert_path.as_deref(),
-            self.grpc.tls_key_path.as_deref(),
-            self.grpc.mtls_ca_path.as_deref(),
-            self.grpc.tls_min_version.as_deref(),
-            grpc_is_uds,
-        )?;
-        Ok(())
     }
 }
 

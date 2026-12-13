@@ -62,7 +62,7 @@ tracing-subscriber = { workspace = true }
 tracing-appender = "0.2"
 
 # metrics
-prometheus = "0.13"
+prometheus = "0.14"
 lazy_static = "1.5"
 
 # utilities

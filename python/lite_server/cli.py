@@ -5,7 +5,9 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -27,6 +29,9 @@ def main(argv=None):
     serve_parser.add_argument("--model-repo", help="Model repository path")
     serve_parser.add_argument("--timeout", type=float, help="Request timeout")
     serve_parser.add_argument("--log-level", help="Log level")
+    serve_parser.add_argument(
+        "--log-format", choices=["text", "json"], help="Log output format"
+    )
     serve_parser.add_argument("--log-info-output", help="Info log file path")
     serve_parser.add_argument("--log-error-output", help="Error log file path")
     serve_parser.add_argument("--log-rotation", help="Log rotation: none, size, daily, hourly")
@@ -475,6 +480,7 @@ def _cmd_serve(args):
             threads=args.threads,
             timeout=args.timeout,
             log_level=args.log_level,
+            log_format=args.log_format,
             log_info_output=args.log_info_output,
             log_error_output=args.log_error_output,
             log_rotation=args.log_rotation,
@@ -2670,23 +2676,57 @@ def _cmd_pack(args):
     return 0
 
 
+def _commit_staged_tree(staged: Path, target_dir: Path, *, flat: bool) -> Path:
+    """Move a fully extracted tree from its staging directory into place.
+
+    The model directory produced by ``prepend_name`` replaces an existing
+    directory of the same name, so files from an earlier artifact cannot
+    survive into the new version. Flat extraction merges the staged top-level
+    entries into the target and preserves unrelated files already there.
+    """
+    if flat:
+        # With no model directory to swap, the target itself is the merge
+        # point. A missing target can still be installed atomically.
+        if not target_dir.exists():
+            staged.rename(target_dir)
+            return target_dir
+        for child in staged.iterdir():
+            dest = target_dir / child.name
+            if dest.is_dir() and not dest.is_symlink():
+                shutil.rmtree(dest)
+            elif dest.exists() or dest.is_symlink():
+                dest.unlink()
+            child.rename(dest)
+        return target_dir
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / staged.name
+    if dest.is_dir() and not dest.is_symlink():
+        shutil.rmtree(dest)
+    elif dest.exists() or dest.is_symlink():
+        dest.unlink()
+    staged.rename(dest)
+    return dest
+
+
 def _cmd_unpack(args):
     """Unpack artifact with optional signature verification."""
-    from lite_server.artifact import ModelUnpacker, _load_or_create_key
+    from lite_server.artifact import ModelUnpacker, _load_key
 
     artifact_path = Path(args.artifact)
     if not artifact_path.exists():
         _logger.error("Artifact not found: %s", artifact_path)
         return 1
 
-    # Load verification key if configured
+    # Load verification key if configured. Verification must never mint a
+    # key, so a missing configured key file is an error.
     verify_key = None
     key_env = os.environ.get("LITE_SERVER_SIGN_KEY")
-    if key_env:
-        verify_key = _load_or_create_key(Path(key_env))
 
     unpacker = ModelUnpacker(artifact_path)
     try:
+        if key_env:
+            verify_key = _load_key(Path(key_env))
         manifest = unpacker.validate(verify_key=verify_key)
         if args.expect_version is not None:
             # The packer always normalizes the version by stripping a leading
@@ -2706,12 +2746,27 @@ def _cmd_unpack(args):
         return 1
 
     target_dir = Path(args.target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    # Extract into a unique sibling staging directory and only then move the
+    # finished tree into place. Extracting directly into the target would
+    # leave a half-written model behind when a disk-full or IO error strikes
+    # mid-extraction, and the server would load it as a complete version. The
+    # staging directory sits next to the target so the final rename stays on
+    # one filesystem.
     try:
-        target = unpacker.unpack(target_dir, prepend_name=not args.flat)
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(
+            prefix=f".{target_dir.name}.unpack-", dir=str(target_dir.parent)))
+    except OSError as e:
+        _logger.error("Unpack failed: %s", e)
+        return 1
+    try:
+        staged = unpacker.unpack(tmp_dir, prepend_name=not args.flat)
+        target = _commit_staged_tree(staged, target_dir, flat=args.flat)
     except Exception as e:
         _logger.error("Unpack failed: %s", e)
         return 1
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     print(f"Extracted to: {target}")
     return 0
 

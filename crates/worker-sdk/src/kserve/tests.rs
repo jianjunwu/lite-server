@@ -418,6 +418,60 @@ fn bytes_elements_decode_length_prefixed_strings() {
 }
 
 #[test]
+fn bytes_shape_product_mismatch_is_rejected() {
+    // Three length-prefixed elements: "a", "bb", "ccc".
+    let mut block = Vec::new();
+    for element in [&b"a"[..], &b"bb"[..], &b"ccc"[..]] {
+        block.extend_from_slice(&u32::try_from(element.len()).unwrap().to_le_bytes());
+        block.extend_from_slice(element);
+    }
+    let tail = Bytes::from(block);
+    let inputs = inputs_of(vec![("a", tail.clone())]);
+
+    // Declared shape [2] implies 2 elements but the tail encodes 3.
+    let head = make_head(json!([input("a", "BYTES", json!([2]), tail.len())]));
+    let error = parse_inputs(&head, &inputs).unwrap_err();
+    assert_invalid_head(&error);
+    assert!(
+        error
+            .detail()
+            .contains("shape [2] implies 2 elements, got 3"),
+        "{error}"
+    );
+
+    // The matching shape [3] passes.
+    let head = make_head(json!([input("a", "BYTES", json!([3]), tail.len())]));
+    let views = parse_inputs(&head, &inputs).unwrap();
+    assert_eq!(views["a"].element_count(), 3);
+
+    // No shape keeps deriving the count from the tail.
+    let head = make_head(json!([input("a", "BYTES", Value::Null, tail.len())]));
+    let views = parse_inputs(&head, &inputs).unwrap();
+    assert_eq!(views["a"].shape(), None);
+    assert_eq!(views["a"].element_count(), 3);
+}
+
+#[test]
+fn bytes_empty_shape_requires_exactly_one_element() {
+    // An empty shape has product 1, matching the numeric path.
+    let mut block = Vec::new();
+    block.extend_from_slice(&1u32.to_le_bytes());
+    block.extend_from_slice(b"x");
+    let raw = Bytes::from(block);
+    let head = make_head(json!([input("a", "BYTES", json!([]), raw.len())]));
+    let inputs = inputs_of(vec![("a", raw)]);
+    let views = parse_inputs(&head, &inputs).unwrap();
+    assert_eq!(views["a"].shape(), Some([].as_slice()));
+    assert_eq!(views["a"].element_count(), 1);
+
+    // Zero elements cannot satisfy an empty shape's product of 1.
+    let head = make_head(json!([input("a", "BYTES", json!([]), 0)]));
+    let inputs = inputs_of(vec![("a", Bytes::new())]);
+    let error = parse_inputs(&head, &inputs).unwrap_err();
+    assert_invalid_head(&error);
+}
+
+#[test]
 fn bytes_truncated_length_prefix_is_rejected() {
     // A 1-3 byte tail cannot hold the 4-byte LE length prefix.
     let head = make_head(json!([input("a", "BYTES", json!([1]), 2)]));

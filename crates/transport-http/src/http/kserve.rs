@@ -11,7 +11,9 @@ use crate::http::api_error::ProtocolError;
 use crate::http::handlers::RequestBody;
 use crate::http::protocol_adapter::render_protocol_response;
 use crate::protocol::kserve_codec::{
-    encode_binary_output, is_kserve_envelope,
+    encode_binary_output,
+    error::CodecError,
+    is_kserve_envelope,
     parameters::{scheduling_parameters, SchedulingParameters},
     parse_binary_output_request_head, parse_binary_output_request_value, BinaryOutputRequest,
 };
@@ -50,24 +52,26 @@ pub(crate) fn prepare_unary_request(
     headers: &mut HeaderMap,
     model_name: &str,
     model_version: Option<String>,
-) -> Option<UnaryPreparation> {
+) -> Result<Option<UnaryPreparation>, CodecError> {
     if protocol != crate::protocol::ApiProtocol::Kserve {
-        return None;
+        return Ok(None);
     }
-    let head = request_json_head(body)?;
+    let Some(head) = request_json_head(body) else {
+        return Ok(None);
+    };
     let Ok(value) = serde_json::from_slice::<Value>(head) else {
-        return None;
+        return Ok(None);
     };
     if !is_kserve_envelope(&value) {
-        return None;
+        return Ok(None);
     }
     let params = scheduling_parameters(&value);
     inject_scheduling_headers(&params, headers);
-    Some(UnaryPreparation {
-        binary_output: parse_binary_output_request_value(&value, model_name, model_version),
+    Ok(Some(UnaryPreparation {
+        binary_output: parse_binary_output_request_value(&value, model_name, model_version)?,
         sequence_start: params.sequence_start,
         sequence_end: params.sequence_end,
-    })
+    }))
 }
 
 /// Unary egress counterpart of [`prepare_unary_request`]: run the
@@ -158,17 +162,27 @@ fn request_json_head(body: &RequestBody) -> Option<&[u8]> {
 }
 
 /// Parse the `binary_data_output` feature out of a request body.
+///
+/// # Errors
+///
+/// Returns [`CodecError::Invalid`] when a per-output `binary_data` selection
+/// is malformed (non-boolean flag or missing name).
 pub(crate) fn parse_binary_output_request(
     body: &RequestBody,
     model_name: &str,
     model_version: Option<String>,
-) -> Option<BinaryOutputRequest> {
+) -> Result<Option<BinaryOutputRequest>, CodecError> {
     parse_binary_output_request_head(request_json_head(body), model_name, model_version)
 }
 
 /// Whether the request carries a binary-output flag (SSE rejects the combo).
-pub(crate) fn request_binary_output_flag(body: &RequestBody) -> bool {
-    parse_binary_output_request(body, "", None).is_some()
+///
+/// # Errors
+///
+/// Propagates a malformed per-output `binary_data` selection instead of
+/// silently dropping it.
+pub(crate) fn request_binary_output_flag(body: &RequestBody) -> Result<bool, CodecError> {
+    Ok(parse_binary_output_request(body, "", None)?.is_some())
 }
 
 /// Convert a worker response into the binary-tensor response shape.
@@ -192,10 +206,15 @@ pub(crate) async fn convert_response(
     let body = axum::body::to_bytes(resp.into_body(), CONVERT_BODY_LIMIT)
         .await
         .map_err(|e| AppError::Internal(format!("read worker response: {e}")))?;
-    let value: Value = serde_json::from_slice(&body).map_err(|_| {
-        AppError::InvalidRequestBody(
-            "binary_data_output requested but response is not a KServe envelope".to_string(),
-        )
+    // These failures originate in the worker's response, so they are server
+    // faults (500), not client errors. The serde/codec detail is logged but
+    // never echoed to the client.
+    let value: Value = serde_json::from_slice(&body).map_err(|error| {
+        tracing::warn!(
+            %error,
+            "worker binary_data_output response is not a KServe envelope"
+        );
+        AppError::Internal("worker response is not a KServe envelope".to_string())
     })?;
 
     let headers =
@@ -205,7 +224,12 @@ pub(crate) async fn convert_response(
                 value.to_str().unwrap_or("").to_string(),
             )
         }));
-    let neutral = encode_binary_output(&value, req, status.as_u16(), headers)?;
+    let neutral = encode_binary_output(&value, req, status.as_u16(), headers).map_err(|error| {
+        tracing::warn!(%error, "worker binary_data_output response conversion failed");
+        AppError::Internal(
+            "worker response could not be converted to binary tensor output".to_string(),
+        )
+    })?;
     Ok(render_protocol_response(neutral))
 }
 
@@ -232,6 +256,7 @@ mod tests {
             "m1",
             Some("1".to_string()),
         )
+        .expect("envelope request must be valid")
         .expect("envelope request must parse")
     }
 
@@ -263,7 +288,39 @@ mod tests {
         let body = RequestBody::Json(Bytes::from(
             r#"{"outputs":[{"binary_data":true}]}"#.to_string(),
         ));
-        assert!(parse_binary_output_request(&body, "m", None).is_none());
+        assert!(parse_binary_output_request(&body, "m", None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_parse_rejects_malformed_per_output_selection() {
+        for head in [
+            r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32"}],"outputs":[{"name":"o","parameters":{"binary_data":"yes"}}]}"#,
+            r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32"}],"outputs":[{"parameters":{"binary_data":true}}]}"#,
+        ] {
+            let body = RequestBody::Json(Bytes::from(head.to_string()));
+            assert!(
+                parse_binary_output_request(&body, "m", None).is_err(),
+                "malformed selection must be rejected: {head}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_unary_request_propagates_a_malformed_selection() {
+        let body = RequestBody::Json(Bytes::from_static(
+            br#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32"}],"outputs":[{"name":"o","parameters":{"binary_data":1}}]}"#,
+        ));
+        let error = prepare_unary_request(
+            crate::protocol::ApiProtocol::Kserve,
+            &body,
+            &mut HeaderMap::new(),
+            "m",
+            None,
+        )
+        .expect_err("the malformed selection must surface");
+        assert!(error.to_string().contains("boolean"));
     }
 
     #[test]
@@ -271,10 +328,14 @@ mod tests {
         let body = RequestBody::Json(Bytes::from(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}]}"#.to_string(),
         ));
-        assert!(parse_binary_output_request(&body, "m", None).is_none());
+        assert!(parse_binary_output_request(&body, "m", None)
+            .unwrap()
+            .is_none());
         // Raw (bare binary without a header) → None
         let raw = RequestBody::Raw(Bytes::from(vec![1u8]), "application/octet-stream".into());
-        assert!(parse_binary_output_request(&raw, "m", None).is_none());
+        assert!(parse_binary_output_request(&raw, "m", None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -287,7 +348,9 @@ mod tests {
             body: Bytes::from(body_bytes),
             json_head_len: head.len(),
         };
-        let r = parse_binary_output_request(&tb, "m1", None).expect("head flag must parse");
+        let r = parse_binary_output_request(&tb, "m1", None)
+            .expect("head flag must be valid")
+            .expect("head flag must parse");
         assert_eq!(r.binary_outputs.as_deref(), Some(&["o1".to_string()][..]));
     }
 
@@ -466,6 +529,7 @@ mod tests {
             "m1",
             None,
         )
+        .expect("preparation must succeed")
         .expect("KServe envelope prepares");
         assert!(prep
             .binary_output
@@ -491,6 +555,7 @@ mod tests {
             "m1",
             None,
         )
+        .expect("preparation must succeed")
         .expect("KServe envelope prepares");
         assert_eq!(prep.sequence_start, Some(true));
         assert_eq!(prep.sequence_end, Some(false));
@@ -508,6 +573,7 @@ mod tests {
             "m1",
             None,
         )
+        .expect("preparation must succeed")
         .expect("KServe envelope prepares");
         assert_eq!(prep.sequence_start, None);
         assert_eq!(prep.sequence_end, Some(true));
@@ -526,7 +592,10 @@ mod tests {
             "m1",
             None,
         );
-        assert!(prep.is_none(), "non-KServe requests arm no preparation");
+        assert!(
+            prep.unwrap().is_none(),
+            "non-KServe requests arm no preparation"
+        );
         assert!(headers.is_empty(), "non-KServe requests inject nothing");
     }
 
@@ -697,8 +766,23 @@ mod tests {
         assert_eq!(head["outputs"][1]["parameters"]["binary_data_size"], 4);
     }
 
+    /// Assert a worker-response conversion failure is a server-side 500 whose
+    /// client message does not echo the serde/codec detail.
+    fn assert_internal_500(result: Result<Response, AppError>, detail: &str) {
+        let Err(error) = result else {
+            panic!("worker response conversion failure must be a 500");
+        };
+        let canonical = error.into_canonical();
+        assert_eq!(canonical.status().as_u16(), 500);
+        assert!(
+            !canonical.message().contains(detail),
+            "client message leaked detail {detail:?}: {}",
+            canonical.message()
+        );
+    }
+
     #[tokio::test]
-    async fn test_binary_output_non_envelope_400() {
+    async fn test_binary_output_non_envelope_500() {
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -707,14 +791,13 @@ mod tests {
             &r,
         )
         .await;
-        assert!(
-            matches!(resp, Err(AppError::InvalidRequestBody(_))),
-            "非信封 worker 输出 + flag → 400 明确报错"
-        );
+        // A worker that ignores the requested shape is a server-side fault,
+        // not a malformed client request.
+        assert_internal_500(resp, "expected");
     }
 
     #[tokio::test]
-    async fn test_binary_output_missing_datatype_400() {
+    async fn test_binary_output_missing_datatype_500() {
         let r = req(
             r#"{"inputs":[{"name":"a","shape":[1],"datatype":"FP32","data":[1]}],"parameters":{"binary_data_output":true}}"#,
         );
@@ -726,7 +809,7 @@ mod tests {
             &r,
         )
         .await;
-        assert!(matches!(resp, Err(AppError::InvalidRequestBody(_))));
+        assert_internal_500(resp, "missing datatype");
     }
 
     #[tokio::test]
@@ -845,8 +928,8 @@ mod tests {
         )
         .await;
         match resp {
-            Err(AppError::InvalidRequestBody(_)) => {}
-            Err(other) => panic!("expected InvalidRequestBody 400, got {other:?}"),
+            Err(AppError::Internal(_)) => {}
+            Err(other) => panic!("expected Internal 500, got {other:?}"),
             Ok(resp) => {
                 let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
                     .await
@@ -854,7 +937,7 @@ mod tests {
                 let head_len: usize = resp_header_len(&body);
                 let head: Value = serde_json::from_slice(&body[..head_len]).unwrap();
                 panic!(
-                    "unwritable binary_data_size must 400; got 200 with head missing size: {head}"
+                    "unwritable binary_data_size must 500; got 200 with head missing size: {head}"
                 );
             }
         }

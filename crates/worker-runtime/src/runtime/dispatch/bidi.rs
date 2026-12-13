@@ -14,6 +14,10 @@ enum BidiTerminal {
     /// hooks observe Error.
     RecoveredClose,
     Error(BackendError),
+    /// The request deadline elapsed while the encoder was waiting; the
+    /// session emits the deadline error frame (the drain never ships a
+    /// terminal itself).
+    Deadline,
 }
 
 /// What the session loop waits on: a core command, or a terminal signal from
@@ -58,19 +62,25 @@ impl<B: Backend> RuntimeState<B> {
         // error without starting a session that would execute a truncated
         // conversation.
         let (commands_tx, mut commands_rx) = mpsc::channel::<BidiCommand>(16);
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                stream_id.clone(),
-                ActiveStream::Bidi {
-                    cancellation: cancellation.clone(),
-                    commands: commands_tx.clone(),
-                },
-            );
-        // The session is registered: later chunks find it in the stream
-        // table, so the in-flight mark has served its purpose.
-        self.remove_opening(&stream_id);
+        // Registration and the cancel race serialize on `streams` and then
+        // `opening` (the same order `cancel_stream` and `frame_target` use).
+        // If a cancel ran first it left a `Cancelled` mark, and the open must
+        // not register: the cancel already purged the pending queue, so a
+        // session started now would never be reclaimed. If registration wins,
+        // the cancel finds the entry and flips the token, which the check
+        // below observes before any user code runs.
+        if !self.register_stream(
+            &stream_id,
+            ActiveStream::Bidi {
+                cancellation: cancellation.clone(),
+                commands: commands_tx.clone(),
+            },
+        ) {
+            // No session ever opened, so no close hooks run either. The
+            // cancel already cleared the pending queue; drop the receivers
+            // with the abandoned open.
+            return;
+        }
         // Detach the buffer through the same locked flush later frames use:
         // taking the queue and delivering it must be one critical section,
         // or a concurrent flush could ship a newer frame ahead of the
@@ -203,6 +213,13 @@ impl<B: Backend> RuntimeState<B> {
                 } else {
                     tokio::select! {
                         _ = drain_cancel.cancelled() => return None,
+                        _ = wait_for_deadline(&drain_ctx.meta) => {
+                            // Hand the terminal decision to the session task,
+                            // which owns the single terminal frame. Never
+                            // block here: the session may already be leaving.
+                            let _ = terminal_tx.try_send(BidiTerminal::Deadline);
+                            return None;
+                        }
                         _ = drain_stop_rx.recv() => {
                             // Flush the balance queued before the stop on the
                             // next iterations, then end.
@@ -308,6 +325,9 @@ impl<B: Backend> RuntimeState<B> {
                     // A malformed JSON chunk ended the session before `on_chunk`:
                     // the terminal frame goes through the on_error hook tail.
                     let mut parse_failure: Option<BackendError> = None;
+                    // The request deadline elapsed before the session closed;
+                    // the terminal frame is the deadline error, not Done.
+                    let mut deadline_cut = false;
                     tracing::debug!(stream_id = %sid, "bidi on_open");
                     // Set once the encoder task has been joined inside the loop, so
                     // the shared flush below does not await it twice.
@@ -333,6 +353,16 @@ impl<B: Backend> RuntimeState<B> {
                         notify_failure = true;
                     } else {
                         loop {
+                            // A spent deadline ends the session even when the
+                            // core keeps sending chunks: check it between
+                            // events, and race the recv waits against it so a
+                            // parked session cannot outlive the deadline.
+                            if deadline_passed(&ctx.meta) {
+                                deadline_cut = true;
+                                reason = StreamCloseReason::Deadline;
+                                cancellation.cancel();
+                                break;
+                            }
                             let event = if cancellation.is_cancelled() {
                                 // The session was removed from the table: the core
                                 // cancelled it. Balance on_close without a terminal
@@ -345,6 +375,12 @@ impl<B: Backend> RuntimeState<B> {
                                         Some(terminal) => SessionEvent::Terminal(terminal),
                                         None => SessionEvent::DrainEnded,
                                     },
+                                    _ = wait_for_deadline(&ctx.meta) => {
+                                        deadline_cut = true;
+                                        reason = StreamCloseReason::Deadline;
+                                        cancellation.cancel();
+                                        break;
+                                    }
                                 }
                             };
                             match event {
@@ -398,6 +434,12 @@ impl<B: Backend> RuntimeState<B> {
                                 SessionEvent::Terminal(BidiTerminal::Error(event_error)) => {
                                     error = Some(event_error);
                                     reason = StreamCloseReason::Error;
+                                    break;
+                                }
+                                SessionEvent::Terminal(BidiTerminal::Deadline) => {
+                                    deadline_cut = true;
+                                    reason = StreamCloseReason::Deadline;
+                                    cancellation.cancel();
                                     break;
                                 }
                                 SessionEvent::Command(None) => {
@@ -470,11 +512,16 @@ impl<B: Backend> RuntimeState<B> {
                             reason = StreamCloseReason::Error;
                         }
                     }
-                    if cancellation.is_cancelled() {
+                    if cancellation.is_cancelled() && !deadline_cut {
                         reason = StreamCloseReason::Cancel;
                     }
 
-                    if reason == StreamCloseReason::Cancel {
+                    if deadline_cut {
+                        // The drain was stopped by the flipped token; ship the
+                        // same deadline terminal the other stream shapes use.
+                        out.send(stream_deadline_error_frame(&sid).encode_to_vec());
+                        terminal.frame_sent = true;
+                    } else if reason == StreamCloseReason::Cancel {
                         // A cancelled session emits no terminal frame.
                     } else if let Some(error) = &error {
                         // Python `_handle_stream_error` parity for a chunk parse or

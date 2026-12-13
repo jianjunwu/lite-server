@@ -21,7 +21,13 @@ import zmq
 
 from lite_server.api import BidiStreamHandler, LitAPI
 from lite_server.callbacks import Callback
-from lite_server.context import Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    current_request,
+    request_context,
+)
 from lite_server.pipeline import Pipeline
 from lite_server.response import Response as LiteResponse
 from lite_server.proto import (
@@ -179,6 +185,104 @@ class TestInferenceModule:
         assert hasattr(inference, "run_cb_loop")
         # The old sync standard loop is gone (0.7.0: unified async).
         assert not hasattr(inference, "run_standard_loop")
+
+
+class TestSigtermHandler:
+    """_install_sigterm_handler routes SIGTERM into the teardown path."""
+
+    def test_installs_one_handler_that_raises_keyboard_interrupt(self, monkeypatch):
+        calls = []
+
+        def fake_signal(signum, handler):
+            calls.append((signum, handler))
+
+        monkeypatch.setattr(inference.signal, "signal", fake_signal)
+
+        assert inference._install_sigterm_handler() is True
+        assert len(calls) == 1, "exactly one SIGTERM handler must be installed"
+        signum, handler = calls[0]
+        assert signum == inference.signal.SIGTERM
+        with pytest.raises(KeyboardInterrupt):
+            handler(signum, None)
+
+    def test_no_install_off_the_main_thread(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            inference.signal, "signal", lambda signum, handler: calls.append(signum)
+        )
+        installed = []
+
+        def target():
+            installed.append(inference._install_sigterm_handler())
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join()
+        assert installed == [False]
+        assert calls == [], "signal.signal must not be called off the main thread"
+
+    def test_no_install_without_sigterm(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            inference.signal, "signal", lambda signum, handler: calls.append(signum)
+        )
+        monkeypatch.delattr(inference.signal, "SIGTERM", raising=False)
+        assert inference._install_sigterm_handler() is False
+        assert calls == []
+
+    def test_signal_while_loading_is_latched_not_raised(self):
+        ready = threading.Event()
+        pending = threading.Event()
+
+        inference._handle_sigterm(ready, pending)
+
+        assert pending.is_set(), "a mid-load SIGTERM must be recorded"
+        assert not ready.is_set()
+
+    def test_signal_after_ready_raises(self):
+        ready = threading.Event()
+        ready.set()
+        pending = threading.Event()
+
+        with pytest.raises(KeyboardInterrupt):
+            inference._handle_sigterm(ready, pending)
+
+        assert not pending.is_set()
+
+    def test_pending_signal_after_load_tears_down_and_exits(self, tmp_path):
+        marker = tmp_path / "torn_down"
+
+        class _Model:
+            def teardown(self):
+                marker.write_text("ok")
+
+        ready = threading.Event()
+        pending = threading.Event()
+        pending.set()
+
+        with pytest.raises(SystemExit) as excinfo:
+            inference._honor_pending_sigterm(
+                ready, pending, _Model(), logging.getLogger("test"))
+
+        assert excinfo.value.code == 0
+        assert ready.is_set()
+        assert marker.read_text() == "ok"
+
+    def test_no_pending_signal_after_load_enters_serve_loop(self, tmp_path):
+        marker = tmp_path / "torn_down"
+
+        class _Model:
+            def teardown(self):
+                marker.write_text("unexpected")
+
+        ready = threading.Event()
+        pending = threading.Event()
+
+        inference._honor_pending_sigterm(
+            ready, pending, _Model(), logging.getLogger("test"))
+
+        assert ready.is_set()
+        assert not marker.exists()
 
 
 class TestWorkerMetadata:
@@ -473,6 +577,50 @@ class TestLoadLitAPI:
             if saved is not None:
                 sys.modules["callbacks"] = saved
 
+    def test_teardown_runs_when_after_setup_raises(self, tmp_path, monkeypatch):
+        """``setup()`` completed, so a later load failure (after_setup here)
+        must still invoke ``teardown()`` — otherwise model-held resources
+        leak on every failed startup."""
+        marker = tmp_path / "torn-down"
+        model_py = tmp_path / "model.py"
+        model_py.write_text(textwrap.dedent(f'''
+            from lite_server import LitAPI
+
+            class MyModel(LitAPI):
+                def setup(self, device):
+                    pass
+
+                def teardown(self):
+                    with open({str(marker)!r}, "w") as f:
+                        f.write("yes")
+
+                def predict(self, x):
+                    return x
+        '''))
+
+        class BoomPipeline:
+            def __init__(self, api):
+                self.api = api
+
+            def trigger_lifecycle(self, name, *args):
+                if name == "after_setup":
+                    raise RuntimeError("after_setup boom")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            inference.Pipeline, "build",
+            lambda api, callbacks: BoomPipeline(api),
+        )
+
+        with pytest.raises(RuntimeError, match="after_setup boom"):
+            inference.load_litapi(str(model_py), {})
+
+        assert marker.exists(), (
+            "teardown must run after a post-setup load failure"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Pipeline-level single-request tests
@@ -718,6 +866,117 @@ class TestOuterHandlerErrorTraceback:
         resp.ParseFromString(socket._msgs[0])
         assert resp.uid == "cb-err-1"
         assert resp.single.status.code == "Error"
+        assert resp.single.error_origin == "internal"
+
+
+class TestWorkerErrorOrigin:
+    """Every error frame carries where the failure originated, so the core can
+    retry and score workers without punishing a model bug."""
+
+    def test_value_error_is_internal_and_logs_an_escaped_traceback(self, caplog):
+        class BoomModel(LitAPI):
+            def predict(self, x):
+                raise ValueError("deterministic bug")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-internal",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+
+        with caplog.at_level(logging.ERROR):
+            drive_loop(BoomModel(), socket)
+
+        # A deterministic model failure is answered once: no internal retry.
+        assert len(socket._msgs) == 1
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "500"
+        assert resp.single.error_origin == "internal"
+
+        records = [
+            r for r in caplog.records
+            if r.levelno >= logging.ERROR and "ValueError" in r.getMessage()
+        ]
+        assert len(records) == 1, [r.getMessage() for r in caplog.records]
+        message = records[0].getMessage()
+        assert "traceback=" in message
+        assert "\n" not in message, "the traceback must stay one log event"
+        assert "\\n" in message, "the traceback newlines must be escaped"
+
+    def test_http_exception_is_model_origin(self):
+        from lite_server.exceptions import HTTPException
+
+        class RejectModel(LitAPI):
+            def predict(self, x):
+                raise HTTPException(422, "input too long")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-model",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(RejectModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "422"
+        assert resp.single.error_origin == "model"
+
+    def test_request_cancelled_is_cancel_origin(self):
+        from lite_server.exceptions import RequestCancelled
+
+        class CancelledModel(LitAPI):
+            def predict(self, x):
+                raise RequestCancelled()
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-cancel",
+            single=SingleRequest(data=json.dumps({"input": 1}).encode()),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(CancelledModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.single.status.message == "504"
+        assert resp.single.error_origin == "cancel"
+
+    def test_batch_item_origins_follow_the_exception_kind(self):
+        from lite_server.exceptions import HTTPException, RequestCancelled
+
+        class MixedModel(LitAPI):
+            def predict(self, x):
+                kind = x["kind"]
+                if kind == "model":
+                    raise HTTPException(422, "bad input")
+                if kind == "cancel":
+                    raise RequestCancelled()
+                raise ValueError("bug")
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="origin-batch",
+            batch=BatchRequest(items=[
+                BatchItem(uid="model", data=json.dumps({"kind": "model"}).encode()),
+                BatchItem(uid="internal", data=json.dumps({"kind": "internal"}).encode()),
+                BatchItem(uid="cancel", data=json.dumps({"kind": "cancel"}).encode()),
+            ]),
+        )
+        socket.inject(req.SerializeToString())
+        drive_loop(MixedModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        origins = {item.uid: item.error_origin for item in resp.batch.items}
+        assert origins == {
+            "model": "model",
+            "internal": "internal",
+            "cancel": "cancel",
+        }
 
 
 class TestCBLoopRemove:
@@ -1279,6 +1538,49 @@ class TestAsyncLoop:
         assert body["choices"][0]["message"]["content"] == "ok"
         assert body["usage"]["total_tokens"] == 3
 
+    def test_typed_chat_usage_is_reported_on_the_response_metrics(self):
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChoice,
+            ChatMessage,
+            ChatResponse,
+            ChatUsage,
+        )
+
+        class ChatModel(ChatAPI, LitAPI):
+            async def chat(self, request, ctx=None):
+                return ChatResponse(
+                    id="chatcmpl-2",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChoice(
+                        index=0,
+                        message=ChatMessage(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )],
+                    usage=ChatUsage.of(5, 7),
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-usage",
+            single=SingleRequest(data=json.dumps({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode()),
+        )
+        req.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatModel(), socket)
+
+        resp = Response()
+        resp.ParseFromString(socket._msgs[0])
+        assert resp.HasField("metrics")
+        assert resp.metrics.HasField("input_tokens")
+        assert resp.metrics.input_tokens == 5
+        assert resp.metrics.HasField("output_tokens")
+        assert resp.metrics.output_tokens == 7
+
     def test_typed_completion_and_embedding_dispatch(self):
         from lite_server.chat import (
             CompletionAPI,
@@ -1691,6 +1993,56 @@ class TestAsyncLoop:
         done = Response()
         done.ParseFromString(socket._msgs[2])
         assert done.stream.HasField("done")
+
+    def test_typed_chat_stream_usage_lands_on_done_metrics(self):
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChunk,
+            ChatChunkChoice,
+            ChatDelta,
+            ChatUsage,
+        )
+
+        class ChatStreamModel(ChatAPI, LitAPI):
+            async def chat_stream(self, request, ctx=None):
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    choices=[ChatChunkChoice(
+                        index=0, delta=ChatDelta(content="a")
+                    )],
+                )
+                # OpenAI-style usage-only terminal chunk.
+                yield ChatChunk(
+                    id="backend",
+                    created=1,
+                    model=request.model,
+                    usage=ChatUsage.of(4, 6),
+                )
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="chat-stream-usage",
+            stream=StreamRequest(stream_id="csu", open=StreamOpen(data=json.dumps({
+                "model": "echo",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode())),
+        )
+        req.stream.open.meta.operation = "chat"
+        socket.inject(req.SerializeToString())
+        drive_loop(ChatStreamModel(), socket)
+
+        assert len(socket._msgs) == 3
+        done = Response()
+        done.ParseFromString(socket._msgs[2])
+        assert done.stream.HasField("done")
+        metrics = done.stream.done.metrics
+        assert metrics.HasField("input_tokens")
+        assert metrics.input_tokens == 4
+        assert metrics.HasField("output_tokens")
+        assert metrics.output_tokens == 6
 
     def test_async_stream_with_sync_generator(self):
         class SyncStreamModel(LitAPI):
@@ -3652,6 +4004,186 @@ class TestUnaryErrorMetricDrain:
 
 
 # ---------------------------------------------------------------------------
+# Request/stream metric scope isolation
+# ---------------------------------------------------------------------------
+
+class TestMetricScopeIsolation:
+    """Usage/custom-metric buffers are request-scoped, not a per-worker
+    channel: concurrent requests must never drain each other's reports."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_unary_requests_keep_token_usage_isolated(self):
+        """Two overlapping unary requests report distinct output tokens while
+        both are in flight; each response must carry only its own counts."""
+
+        class ConcurrentUsageModel(LitAPI):
+            def __init__(self):
+                super().__init__()
+                self._arrived = 0
+                self._both_reported = asyncio.Event()
+
+            async def predict(self, x):
+                n = int(x["n"])
+                self.report_token_usage(input_tokens=n * 10, output_tokens=n)
+                self._arrived += 1
+                if self._arrived == 2:
+                    self._both_reported.set()
+                # Hold both requests in flight after reporting. A shared
+                # per-worker buffer is drained by whichever response is
+                # finalized first, so the other one would see it empty.
+                await self._both_reported.wait()
+                return {"n": n}
+
+        model = ConcurrentUsageModel()
+        socket = AsyncMockSocket()
+        requests = [
+            Request(uid="iso-a",
+                    single=SingleRequest(data=json.dumps({"n": 3}).encode())),
+            Request(uid="iso-b",
+                    single=SingleRequest(data=json.dumps({"n": 7}).encode())),
+        ]
+        await asyncio.gather(
+            *(inference._handle_request_async(model, req, socket, log)
+              for req in requests)
+        )
+
+        responses = {}
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            responses[resp.uid] = resp.metrics
+
+        a = responses["iso-a"]
+        b = responses["iso-b"]
+        assert a.HasField("input_tokens") and a.input_tokens == 30
+        assert a.HasField("output_tokens") and a.output_tokens == 3
+        assert b.HasField("input_tokens") and b.input_tokens == 70
+        assert b.HasField("output_tokens") and b.output_tokens == 7
+
+    @pytest.mark.asyncio
+    async def test_cancelled_chat_stream_tokens_do_not_leak_into_next_request(self):
+        """A cancelled typed chat stream's buffered usage must die with that
+        stream, not be drained into the next request's response."""
+        from lite_server.chat import (
+            ChatAPI,
+            ChatChunk,
+            ChatChunkChoice,
+            ChatDelta,
+        )
+
+        class ChatUsageModel(ChatAPI, LitAPI):
+            def __init__(self):
+                super().__init__()
+                self.reported = asyncio.Event()
+
+            async def chat_stream(self, request, ctx=None):
+                self.report_token_usage(output_tokens=5)
+                self.reported.set()
+                yield ChatChunk(
+                    id="backend", created=1, model="m",
+                    choices=[ChatChunkChoice(index=0, delta=ChatDelta(content="a"))],
+                )
+                await asyncio.sleep(60)
+
+            def predict(self, x):
+                self.report_token_usage(output_tokens=9)
+                return x
+
+        model = ChatUsageModel()
+        socket = AsyncMockSocket()
+        active: dict = {}
+        open_req = StreamRequest(
+            stream_id="leak-chat",
+            open=StreamOpen(data=b"{}", meta=ProtoRequestMeta(operation="chat")),
+        )
+        await inference._handle_stream_open_async(model, open_req, socket, active, log)
+        task = active["leak-chat"]
+        await asyncio.wait_for(model.reported.wait(), 5)
+
+        cancel_req = Request(stream=StreamRequest(
+            stream_id="leak-chat", cancel=StreamCancel(reason="client-gone"),
+        ))
+        await inference._handle_stream_async(model, cancel_req, socket, active, log)
+        assert task.done()
+        assert "leak-chat" not in active
+        assert model._reported_output_tokens is None
+
+        await inference._handle_request_async(
+            model,
+            Request(uid="after-cancel", single=SingleRequest(data=b"{}")),
+            socket,
+            log,
+        )
+        next_resp = None
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            if resp.uid == "after-cancel":
+                next_resp = resp
+        assert next_resp is not None
+        assert next_resp.HasField("metrics")
+        assert next_resp.metrics.HasField("output_tokens")
+        assert next_resp.metrics.output_tokens == 9
+
+    @pytest.mark.asyncio
+    async def test_cancelled_decoupled_stream_usage_does_not_leak_into_next_request(self):
+        """A cancelled decoupled stream's usage lives in the session's metric
+        scope, which dies with the session; it must not surface on the next
+        request's response."""
+        class DecoupledUsageModel(LitAPI):
+            def __init__(self):
+                super().__init__()
+                self.reported = asyncio.Event()
+
+            async def predict_decoupled(self, data, sender):
+                # Usage reported while the session's scope is active. The
+                # session stays open (sender not closed) after this returns.
+                self.report_token_usage(input_tokens=11, output_tokens=5)
+                self.reported.set()
+
+            def predict(self, x):
+                self.report_token_usage(input_tokens=2, output_tokens=9)
+                return x
+
+        model = DecoupledUsageModel()
+        socket = AsyncMockSocket()
+        active: dict = {}
+        open_req = StreamRequest(
+            stream_id="leak-dec",
+            open=StreamOpen(data=b"{}", decoupled=True),
+        )
+        await inference._handle_stream_open_async(model, open_req, socket, active, log)
+        await asyncio.wait_for(model.reported.wait(), 5)
+        assert "leak-dec" in active
+
+        cancel_req = Request(stream=StreamRequest(
+            stream_id="leak-dec", cancel=StreamCancel(reason="client-gone"),
+        ))
+        await inference._handle_stream_async(model, cancel_req, socket, active, log)
+        assert "leak-dec" not in active
+        # Scoped reports never touch the per-worker fallback buffer.
+        assert model._reported_input_tokens is None
+        assert model._reported_output_tokens is None
+
+        await inference._handle_request_async(
+            model,
+            Request(uid="after-dec", single=SingleRequest(data=b"{}")),
+            socket,
+            log,
+        )
+        next_resp = None
+        for raw in socket._msgs:
+            resp = Response()
+            resp.ParseFromString(raw)
+            if resp.uid == "after-dec":
+                next_resp = resp
+        assert next_resp is not None
+        assert next_resp.HasField("metrics")
+        assert next_resp.metrics.input_tokens == 2
+        assert next_resp.metrics.output_tokens == 9
+
+
+# ---------------------------------------------------------------------------
 # Bidirectional streaming
 # ---------------------------------------------------------------------------
 
@@ -4048,6 +4580,9 @@ class TestBidiStreamingAsyncLoop:
         assert resp.stream.error.message == "on_chunk failed: chunk failed"
 
     def test_bidi_metrics_collected_on_close(self):
+        # Reports are stream-scoped, so report from a session hook (on_open),
+        # not before the stream exists (that would use the no-scope fallback
+        # buffer and legitimately not ride this stream's Done frame).
         class MetricHandler(BidiStreamHandler):
             def on_open(self, initial_data):
                 return None
@@ -4063,11 +4598,17 @@ class TestBidiStreamingAsyncLoop:
                 return x
 
             def bidi_stream(self):
-                return MetricHandler()
+                model = self
+
+                class ReportingHandler(MetricHandler):
+                    def on_open(self, initial_data):
+                        model.report_metric(model.cid, 1.0)
+                        return None
+
+                return ReportingHandler()
 
         model = MetricBidiModel()
-        cid = model.register_metric("c1", "counter")
-        model.report_metric(cid, 1.0)
+        model.cid = model.register_metric("c1", "counter")
 
         socket = AsyncMockSocket()
         socket.inject(Request(
@@ -4327,6 +4868,27 @@ class TestLevelPrefixFormatter:
         assert "/p/inference.py:278" in output, \
             f"expected pathname:lineno in: {output!r}"
 
+    def test_format_exc_full_uses_the_passed_exception_outside_except(self):
+        """Collected batch exceptions are formatted outside any except block;
+        the function must render their traceback, not "NoneType: None"."""
+        from lite_server.worker.common import _format_exc_full
+
+        try:
+            raise RuntimeError("collected boom")
+        except RuntimeError as captured:
+            exc = captured
+
+        text = _format_exc_full(exc)
+        assert "RuntimeError: collected boom" in text
+        assert "NoneType: None" not in text
+        assert "Traceback" in text
+
+    def test_format_exc_full_falls_back_without_a_traceback(self):
+        from lite_server.worker.common import _format_exc_full
+
+        text = _format_exc_full(ValueError("plain"))
+        assert text == "ValueError: plain"
+
     def test_format_exc_text_already_set_includes_location(self):
         """When record.exc_text is pre-set, output still includes pathname:lineno."""
         fmt = inference._LevelPrefixFormatter()
@@ -4340,6 +4902,141 @@ class TestLevelPrefixFormatter:
         assert "/p/inference.py:278" in output, \
             f"expected pathname:lineno in: {output!r}"
         assert "ValueError" in output
+
+
+_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+_TRACEPARENT = f"00-{_TRACE_ID}-00f067aa0ba902b7-01"
+
+
+def _log_record(level=logging.INFO, msg="hello", pathname="t.py", lineno=1):
+    return logging.LogRecord(
+        name="test", level=level, pathname=pathname, lineno=lineno,
+        msg=msg, args=(), exc_info=None,
+    )
+
+
+def _correlation_meta(request_id="req-1", traceparent=_TRACEPARENT):
+    return RequestMeta(
+        route="/predict",
+        headers=Headers({"traceparent": traceparent}),
+        client_ip="127.0.0.1",
+        request_id=request_id,
+        timestamp_ns=0,
+    )
+
+
+class TestLevelPrefixFormatterCorrelation:
+    """Formatter enriches records with the bound request identity while
+    keeping the [LEVEL] prefix at the start of every line."""
+
+    def test_bound_context_adds_ids(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta()):
+            output = fmt.format(_log_record())
+        assert output.startswith("[INFO] t.py:1 hello")
+        assert "request_id=req-1" in output
+        assert f"trace_id={_TRACE_ID}" in output
+
+    def test_unbound_context_adds_nothing(self):
+        fmt = inference._LevelPrefixFormatter()
+        assert current_request() is None
+        output = fmt.format(_log_record())
+        assert output == "[INFO] t.py:1 hello"
+        assert "request_id=" not in output
+        assert "trace_id=" not in output
+
+    def test_request_id_only_when_trace_absent(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta(traceparent="bogus")):
+            output = fmt.format(_log_record())
+        assert "request_id=req-1" in output
+        assert "trace_id=" not in output
+
+    def test_empty_ids_emit_no_fields(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(None):
+            output = fmt.format(_log_record())
+        assert output == "[INFO] t.py:1 hello"
+
+    def test_multiline_message_keeps_prefix_on_every_line(self):
+        fmt = inference._LevelPrefixFormatter()
+        with request_context(_correlation_meta()):
+            output = fmt.format(_log_record(level=logging.ERROR, msg="line1\nline2"))
+        lines = output.rstrip("\n").split("\n")
+        assert all(line.startswith("[ERROR]") for line in lines)
+        assert "request_id=req-1" in output
+
+    def test_exception_traceback_lines_keep_prefix(self):
+        fmt = inference._LevelPrefixFormatter()
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            record = logging.LogRecord(
+                name="test", level=logging.ERROR, pathname="t.py", lineno=1,
+                msg="failed\nsecond", args=(), exc_info=sys.exc_info(),
+            )
+        with request_context(_correlation_meta()):
+            output = fmt.format(record)
+        for line in output.rstrip("\n").split("\n"):
+            assert line.startswith("[ERROR]"), f"line not prefixed: {line!r}"
+        assert "request_id=req-1" in output
+
+
+class TestRequestContextBinding:
+    """Entry points bind the originating request for the scope of processing
+    and reset it afterwards."""
+
+    @pytest.mark.asyncio
+    async def test_unary_dispatch_binds_and_resets(self):
+        seen = {}
+
+        class API(LitAPI):
+            def predict(self, x):
+                snap = current_request()
+                seen["request_id"] = snap.request_id if snap else None
+                seen["trace_id"] = snap.trace_id if snap else None
+                return x
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="ctx-unary",
+            single=SingleRequest(data=b'{"x": 1}'),
+            meta=ProtoRequestMeta(
+                route="/predict", request_id="req-unary",
+                headers={"traceparent": _TRACEPARENT},
+            ),
+        )
+        await inference._handle_request_async(API(), req, socket, log)
+
+        assert seen == {"request_id": "req-unary", "trace_id": _TRACE_ID}
+        assert current_request() is None
+
+    @pytest.mark.asyncio
+    async def test_stream_open_binds_and_resets(self):
+        seen = {}
+
+        class API(LitAPI):
+            def predict(self, x):
+                snap = current_request()
+                seen["request_id"] = snap.request_id if snap else None
+                return x
+
+        socket = AsyncMockSocket()
+        req = Request(
+            uid="ctx-stream",
+            stream=StreamRequest(
+                stream_id="ctx-s1",
+                open=StreamOpen(
+                    data=b"{}",
+                    meta=ProtoRequestMeta(
+                        route="/predict", request_id="req-stream"),
+                ),
+            ),
+        )
+        await inference._handle_stream_async(API(), req, socket, {}, log)
+
+        assert seen["request_id"] == "req-stream"
+        assert current_request() is None
 
 
 class TestSetupLogging:
@@ -4493,7 +5190,8 @@ class TestFileChangedDispatch:
 class TestParentWatchpoint:
     """Workers must self-terminate when their parent (the server) dies, even
     in production (no LITESERVER_DIE_WITH_PARENT). Covers the two branches of
-    ``_start_parent_watchpoint``."""
+    the legacy asyncio-task ``_start_parent_watchpoint`` and pins that the
+    async loop itself uses the OS-thread variant."""
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -4585,6 +5283,49 @@ class TestParentWatchpoint:
                 logging.getLogger("test"), server_pid=42,
             )
         assert codes == [0]
+
+    def test_async_loop_starts_os_thread_watchpoint(self, monkeypatch):
+        """The async worker path must start the daemon-thread watchpoint, not
+        the asyncio-task one: a sync LitAPI method blocking the event loop
+        would otherwise delay orphan detection."""
+        calls = []
+
+        def fake_sync_start(log, server_pid=None, stop_event=None):
+            calls.append((server_pid, stop_event))
+            return object()
+
+        async def fail_async_start(*args, **kwargs):
+            raise AssertionError(
+                "run_async_loop must not use the asyncio-task watchpoint"
+            )
+
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint_sync", fake_sync_start,
+        )
+        monkeypatch.setattr(
+            inference, "_start_parent_watchpoint", fail_async_start,
+        )
+
+        class Model(LitAPI):
+            def predict(self, x):
+                return x
+
+        stop = threading.Event()
+
+        async def runner():
+            task = asyncio.create_task(inference.run_async_loop(
+                Model(), AsyncMockSocket(), "test", log,
+                server_pid=4242, _watchpoint_stop=stop,
+            ))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(runner())
+
+        assert calls == [(4242, stop)]
+        assert stop.is_set(), "loop exit must stop the watcher thread"
 
 
 class TestParentWatchpointSync:
@@ -4691,3 +5432,105 @@ class TestParentWatchpointSync:
         assert t is not None
         assert t.is_alive()
         assert exited == []
+
+
+# ---------------------------------------------------------------------------
+# CB terminal paths drain the shared metric buffer
+# ---------------------------------------------------------------------------
+
+class _MetricCBModel(LitAPI):
+    def setup(self, device):
+        pass
+
+    def predict(self, x):
+        return x
+
+    def prefill(self, uid, decoded_input):
+        pass
+
+    def step(self, active_sequences):
+        return [None for _ in active_sequences]
+
+    def has_finished(self, uid, token, generated_sequence):
+        return True
+
+    def encode_response(self, output):
+        return {"out": output}
+
+
+def _metric_cb_loop(*, deadline_past: bool = False):
+    from lite_server.worker import cb_loop as cb_module
+
+    api = _MetricCBModel()
+    api.gauge_id = api.register_metric("g", "gauge")
+    cb = cb_module.CBLoop(api, SyncMockSocket(), log)
+    ctx = RequestContext(
+        meta=RequestMeta(
+            route="", headers=Headers(), client_ip="", request_id="cb1",
+            timestamp_ns=0,
+            deadline_unix_ns=(time.time_ns() - 1 if deadline_past else None),
+        ),
+        request={},
+        mode="cb",
+    )
+    return api, cb, cb_module, ctx
+
+
+class TestCBMetricDrain:
+    def test_removed_sequence_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop()
+        try:
+            cb.active["cb-rm"] = CBSequence("cb-rm", ctx)
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._handle_inbound(("remove", "cb-rm"))
+
+            assert "cb-rm" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()
+
+    def test_expired_sequence_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop(deadline_past=True)
+        try:
+            seq = CBSequence("cb-exp", ctx)
+            seq.prefilled = True
+            cb.active["cb-exp"] = seq
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._step_once()
+
+            assert "cb-exp" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()
+
+    def test_has_finished_failure_discards_metrics(self):
+        from lite_server.context import CBSequence
+
+        api, cb, _, ctx = _metric_cb_loop()
+
+        async def step(active):
+            return ["tok" for _ in active]
+
+        async def has_finished(uid, token, generated_sequence, ctx=None):
+            raise RuntimeError("finished boom")
+
+        cb.step_fn = step
+        cb.has_finished = has_finished
+        try:
+            seq = CBSequence("cb-hf", ctx)
+            seq.prefilled = True
+            cb.active["cb-hf"] = seq
+            api.report_metric(api.gauge_id, 1.0)
+
+            cb._step_once()
+
+            assert "cb-hf" not in cb.active
+            assert api._metric_values == []
+        finally:
+            cb._close_loop()

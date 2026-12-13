@@ -15,6 +15,27 @@ pub(super) const DEFAULT_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// are NOT restored (kept on disk, warned about once per boot).
 const RESTORE_WINDOW: Duration = Duration::from_secs(3600);
 
+/// Async equivalents of `Path::is_dir`/`is_file`/`exists`. The synchronous
+/// forms block the runtime thread on a stat syscall; these keep the same
+/// "any error is false" semantics on a single-thread runtime.
+async fn is_dir(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+async fn exists(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok()
+}
+
 /// Sweep crash residue at startup:
 /// - `{temp}/lite-server-upload-*` / `{temp}/lite-server-download-*` dirs
 ///   older than `max_age`;
@@ -75,7 +96,7 @@ pub(super) async fn startup_tmp_cleanup(
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
             if !name.starts_with('.') {
-                if path.is_dir() {
+                if is_dir(&path).await {
                     model_dirs.push(path);
                 }
                 continue;
@@ -83,11 +104,12 @@ pub(super) async fn startup_tmp_cleanup(
             if name.starts_with(".tmp-upload-") || name.starts_with(".tmp-unpack-") {
                 continue; // handled by sweep_staging_dirs above
             }
-            // The registry snapshot is written tmp-then-rename (cache.rs);
-            // a crash between the two leaves the tmp file forever. It is
-            // write-transient — any age is residue.
-            if name == crate::registry::cache::SNAPSHOT_TMP_FILENAME {
-                if path.is_file() && tokio::fs::remove_file(&path).await.is_ok() {
+            // The registry snapshot is written tmp-then-rename (cache.rs),
+            // one unique tmp name per save; a crash between write and rename
+            // leaves that file forever. It is write-transient — any age is
+            // residue. The legacy fixed name is swept too.
+            if crate::registry::cache::is_snapshot_tmp_name(&name) {
+                if is_file(&path).await && tokio::fs::remove_file(&path).await.is_ok() {
                     removed += 1;
                     info!(path = %path.display(), "startup cleanup: removed registry snapshot tmp residue");
                 }
@@ -139,10 +161,11 @@ pub(super) async fn startup_tmp_cleanup(
                 let Some(pid) = stem.rsplit('_').next().and_then(|p| p.parse::<i32>().ok()) else {
                     continue;
                 };
-                if !entry.path().is_file() || pid_alive(pid) {
+                let entry_path = entry.path();
+                if !is_file(&entry_path).await || pid_alive(pid) {
                     continue;
                 }
-                if tokio::fs::remove_file(entry.path()).await.is_ok() {
+                if tokio::fs::remove_file(&entry_path).await.is_ok() {
                     removed += 1;
                     info!(path = %entry.path().display(), "startup cleanup: removed dead-pid socket");
                 }
@@ -172,7 +195,7 @@ pub(super) async fn sweep_staging_dirs(
                 continue;
             }
             let path = entry.path();
-            if path.is_dir()
+            if is_dir(&path).await
                 && staging_dir_is_stale(&path, &name, now, max_age).await
                 && tokio::fs::remove_dir_all(&path).await.is_ok()
             {
@@ -203,11 +226,11 @@ async fn sweep_swap_backup(
     let Some(idx) = name.find(".old-") else {
         return;
     };
-    if idx == 0 || !path.is_dir() {
+    if idx == 0 || !is_dir(path).await {
         return;
     }
     let target = parent.join(&name[1..idx]);
-    if target.exists() {
+    if exists(&target).await {
         // The swap completed before the crash — the backup is stale.
         if is_stale(path, now, max_age).await && tokio::fs::remove_dir_all(path).await.is_ok() {
             *removed += 1;
@@ -253,7 +276,7 @@ async fn staging_dir_is_stale(path: &Path, name: &str, now: SystemTime, max_age:
     }
     if name.starts_with(".tmp-upload-") {
         let meta = path.join("session.json");
-        if meta.is_file() && !is_stale(&meta, now, max_age).await {
+        if is_file(&meta).await && !is_stale(&meta, now, max_age).await {
             return false;
         }
     }
@@ -451,16 +474,23 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// The registry snapshot is written tmp-then-rename (cache.rs); a
-    /// crash between the two leaves the tmp file forever. The name is
-    /// write-transient — the sweep removes it regardless of age.
+    /// The registry snapshot is written tmp-then-rename (cache.rs) with a
+    /// per-save unique tmp name; a crash between the two leaves the tmp file
+    /// forever. The name is write-transient — the sweep removes it regardless
+    /// of age, and still recognizes the legacy fixed name from older releases.
     #[tokio::test]
     async fn removes_registry_snapshot_tmp_residue_regardless_of_age() {
         let repo = unique_tmp("regtmp");
         tokio::fs::create_dir_all(&repo).await.unwrap();
-        let tmp_file = repo.join(crate::registry::cache::SNAPSHOT_TMP_FILENAME);
-        // A FRESH file: age must not matter for the write-transient name.
-        tokio::fs::write(&tmp_file, "{}").await.unwrap();
+        let legacy_file = repo.join(crate::registry::cache::SNAPSHOT_TMP_FILENAME);
+        let unique_file = repo.join(format!(
+            "{}{}",
+            crate::registry::cache::SNAPSHOT_TMP_PREFIX,
+            uuid::Uuid::new_v4()
+        ));
+        // FRESH files: age must not matter for the write-transient names.
+        tokio::fs::write(&legacy_file, "{}").await.unwrap();
+        tokio::fs::write(&unique_file, "{}").await.unwrap();
 
         let (removed, _) = startup_tmp_cleanup(
             &repo,
@@ -469,8 +499,12 @@ mod tests {
             DEFAULT_MAX_AGE,
         )
         .await;
-        assert_eq!(removed, 1, "fresh registry tmp residue must be removed");
-        assert!(!tmp_file.exists());
+        assert_eq!(
+            removed, 2,
+            "fresh registry tmp residue (legacy + unique) must be removed"
+        );
+        assert!(!legacy_file.exists());
+        assert!(!unique_file.exists());
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }

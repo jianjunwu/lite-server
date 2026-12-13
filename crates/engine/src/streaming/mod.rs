@@ -167,6 +167,8 @@ pub enum RecvElapsed {
     Deadline,
     /// The per-chunk idle budget fired.
     Idle,
+    /// The time-to-first-chunk bound fired before any chunk arrived.
+    FirstChunk,
 }
 
 /// Outcome of a deadline-bounded stream send.
@@ -238,22 +240,29 @@ where
 /// dropped.
 pub const TERMINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Receive the next worker stream chunk under a two-stage bound.
+/// Receive the next worker stream chunk under a multi-stage bound.
 ///
 /// `deadline`: absolute overall deadline (None = no overall bound).
-/// `idle`: per-recv idle budget (None = no idle bound). When both are `None`
-/// this is a plain `recv()`.
+/// `idle`: per-recv idle budget (None = no idle bound).
+/// `first_chunk_deadline`: absolute time-to-first-chunk bound (None = no
+/// first-chunk bound). Callers pass it only for the receives before the first
+/// chunk; after a chunk has been produced they pass `None`. When every bound
+/// is `None` this is a plain `recv()`.
 ///
 /// ALL streaming modes (regular stream/bidi/SSE/WS/custom-route +
 /// decoupled) keep chunk-idle reclaim ALWAYS on (decoupled parity) — a stuck
 /// stream is recovered instead of hanging unbounded, while long streams that
 /// keep producing chunks are unaffected. The OVERALL deadline activates only
 /// when the client specified one (default config leaves long streams unbounded
-/// by overall deadline). Escape hatch: `decoupled_idle_timeout_secs = 0`
-/// disables idle reclaim.
+/// by overall deadline). The FIRST-CHUNK bound activates only when
+/// `stream_first_chunk_timeout_secs > 0`; it stops applying once a chunk has
+/// arrived. Escape hatch: `decoupled_idle_timeout_secs = 0` disables idle
+/// reclaim.
 ///
-/// Each call bounds THIS recv by `min(remaining-to-deadline, idle)`, so a
-/// stalled stream trips the idle bound even before the overall deadline.
+/// Each call bounds THIS recv by
+/// `min(remaining-to-deadline, remaining-to-first-chunk, idle)`, so a stalled
+/// stream trips the idle bound even before the overall deadline and a stream
+/// whose prefill stalls trips the first-chunk bound before the idle budget.
 /// Returns `Ok(None)` when the worker closed the stream, `Ok(Some(chunk))`
 /// for the next chunk, or `Err(RecvElapsed)` when a bound fired (caller logs
 /// + breaks to end the stream, triggering the existing cancel/close cleanup).
@@ -261,39 +270,53 @@ pub const TERMINAL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// # Errors
 ///
 /// Returns [`RecvElapsed::Deadline`] when the overall deadline has already
-/// passed or fires while waiting, and [`RecvElapsed::Idle`] when the idle
-/// bound fires first.
+/// passed or fires while waiting, [`RecvElapsed::FirstChunk`] when the
+/// first-chunk bound fires before the overall deadline, and
+/// [`RecvElapsed::Idle`] when the idle bound fires first.
 pub async fn recv_chunk(
     rx: &mut tokio::sync::mpsc::Receiver<pb::StreamResponse>,
     deadline: Option<std::time::Instant>,
     idle: Option<std::time::Duration>,
+    first_chunk_deadline: Option<std::time::Instant>,
 ) -> Result<Option<pb::StreamResponse>, RecvElapsed> {
     let now = std::time::Instant::now();
-    // Overall deadline: already-expired → stop immediately; else cap this recv.
+    // Already-expired bounds stop immediately: overall deadline wins over the
+    // first-chunk bound when both have passed.
     if let Some(d) = deadline {
         if d <= now {
             return Err(RecvElapsed::Deadline);
         }
     }
+    if let Some(fc) = first_chunk_deadline {
+        if fc <= now {
+            return Err(RecvElapsed::FirstChunk);
+        }
+    }
     let to_deadline = deadline.map(|d| d - now);
-    let per_recv = match (to_deadline, idle) {
-        (None, None) => return Ok(rx.recv().await),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (Some(a), Some(b)) => Some(if a < b { a } else { b }),
-    };
+    let to_first_chunk = first_chunk_deadline.map(|d| d - now);
+    let per_recv = idle
+        .into_iter()
+        .chain(to_deadline)
+        .chain(to_first_chunk)
+        .min();
     let Some(per_recv) = per_recv else {
-        // Unreachable: (None, None) returned without a timeout above.
         return Ok(rx.recv().await);
     };
     match tokio::time::timeout(per_recv, rx.recv()).await {
         Ok(v) => Ok(v),
-        Err(_) => Err(match deadline {
-            // If the overall deadline has now passed, attribute it to Deadline;
-            // otherwise the (shorter) idle bound fired.
-            Some(d) if d <= std::time::Instant::now() => RecvElapsed::Deadline,
-            _ => RecvElapsed::Idle,
-        }),
+        Err(_) => {
+            let now = std::time::Instant::now();
+            Err(match deadline {
+                // If the overall deadline has now passed, attribute it to
+                // Deadline; else if the first-chunk bound has passed, it fired;
+                // otherwise the (shorter) idle bound fired.
+                Some(d) if d <= now => RecvElapsed::Deadline,
+                _ => match first_chunk_deadline {
+                    Some(fc) if fc <= now => RecvElapsed::FirstChunk,
+                    _ => RecvElapsed::Idle,
+                },
+            })
+        }
     }
 }
 
@@ -750,9 +773,9 @@ mod tests {
         let (tx, mut rx) = rx_pair();
         tx.send(chunk()).await.unwrap();
         drop(tx); // close → next recv is None
-        let first = recv_chunk(&mut rx, None, None).await.unwrap();
+        let first = recv_chunk(&mut rx, None, None, None).await.unwrap();
         assert!(first.is_some());
-        let second = recv_chunk(&mut rx, None, None).await.unwrap();
+        let second = recv_chunk(&mut rx, None, None, None).await.unwrap();
         assert!(second.is_none(), "channel closed → None");
     }
 
@@ -760,7 +783,9 @@ mod tests {
     async fn recv_chunk_expired_deadline_is_immediate() {
         let (_tx, mut rx) = rx_pair();
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
-        let elapsed = recv_chunk(&mut rx, Some(past), None).await.unwrap_err();
+        let elapsed = recv_chunk(&mut rx, Some(past), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(elapsed, RecvElapsed::Deadline);
     }
 
@@ -768,9 +793,14 @@ mod tests {
     async fn recv_chunk_idle_fires_on_stall() {
         let (_tx, mut rx) = rx_pair();
         // No sender, tiny idle → must trip Idle promptly.
-        let elapsed = recv_chunk(&mut rx, None, Some(std::time::Duration::from_millis(20)))
-            .await
-            .unwrap_err();
+        let elapsed = recv_chunk(
+            &mut rx,
+            None,
+            Some(std::time::Duration::from_millis(20)),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(elapsed, RecvElapsed::Idle);
     }
 
@@ -782,6 +812,7 @@ mod tests {
             &mut rx,
             Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
             Some(std::time::Duration::from_secs(1)),
+            None,
         )
         .await
         .unwrap();
@@ -796,10 +827,93 @@ mod tests {
             &mut rx,
             Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
             Some(std::time::Duration::from_secs(60)),
+            None,
         )
         .await
         .unwrap_err();
         assert_eq!(elapsed, RecvElapsed::Deadline);
+    }
+
+    #[tokio::test]
+    async fn recv_chunk_first_chunk_fires_on_stall() {
+        let (_tx, mut rx) = rx_pair();
+        // No chunk and the first-chunk bound is far tighter than idle.
+        let elapsed = recv_chunk(
+            &mut rx,
+            None,
+            Some(std::time::Duration::from_secs(60)),
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elapsed, RecvElapsed::FirstChunk);
+    }
+
+    #[tokio::test]
+    async fn recv_chunk_expired_first_chunk_is_immediate() {
+        let (_tx, mut rx) = rx_pair();
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let elapsed = recv_chunk(&mut rx, None, None, Some(past))
+            .await
+            .unwrap_err();
+        assert_eq!(elapsed, RecvElapsed::FirstChunk);
+    }
+
+    #[tokio::test]
+    async fn recv_chunk_first_chunk_arrives_then_idle_governs() {
+        let (tx, mut rx) = rx_pair();
+        tx.send(chunk()).await.unwrap();
+        // First receive: bounded by the first-chunk deadline (chunk buffered).
+        let got = recv_chunk(
+            &mut rx,
+            None,
+            Some(std::time::Duration::from_secs(60)),
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        assert!(got.is_some());
+        // After the first chunk the caller passes None: only idle governs.
+        let elapsed = recv_chunk(
+            &mut rx,
+            None,
+            Some(std::time::Duration::from_millis(20)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elapsed, RecvElapsed::Idle);
+    }
+
+    #[tokio::test]
+    async fn recv_chunk_overall_deadline_wins_over_first_chunk() {
+        let (_tx, mut rx) = rx_pair();
+        // Both bounds pass, but the overall deadline is the tighter one.
+        let elapsed = recv_chunk(
+            &mut rx,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(10)),
+            None,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elapsed, RecvElapsed::Deadline);
+    }
+
+    #[tokio::test]
+    async fn recv_chunk_idle_fires_before_first_chunk() {
+        let (_tx, mut rx) = rx_pair();
+        // The idle budget is tighter than both the deadline and first-chunk
+        // bounds, so it fires while neither has passed.
+        let elapsed = recv_chunk(
+            &mut rx,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            Some(std::time::Duration::from_millis(10)),
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(elapsed, RecvElapsed::Idle);
     }
 
     // --- Chunk-idle send budget evidence ---
@@ -831,7 +945,7 @@ mod tests {
         let task = tokio::spawn(async move {
             loop {
                 let c = tokio::select! {
-                    c = recv_chunk(&mut chunk_rx, None, Some(idle)) => c,
+                    c = recv_chunk(&mut chunk_rx, None, Some(idle), None) => c,
                     _ = std::future::pending::<()>() => break, // keepalive off
                 };
                 match c {

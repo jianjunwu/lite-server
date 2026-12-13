@@ -31,6 +31,7 @@ pub(super) fn spawn_status_code_worker(
             let resp = pb::Response {
                 uid: req.uid,
                 payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: None,
                     status: Some(pb::Status {
                         code: "Error".to_string(),
                         message: "bad request".to_string(),
@@ -141,6 +142,7 @@ pub(super) fn spawn_echo_worker(endpoint: String, delay: Duration) -> std::threa
             let resp = pb::Response {
                 uid: req.uid,
                 payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+                    error_origin: None,
                     data: Bytes::new(),
                     ..Default::default()
                 })),

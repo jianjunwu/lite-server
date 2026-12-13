@@ -21,7 +21,8 @@ pub use chat::{
 pub use completion::{CompletionChoice, CompletionChunk, CompletionRequest, CompletionResponse};
 pub use embedding::{EmbeddingObject, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};
 pub use handshake::{
-    supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata, WorkerHandshakeV2,
-    WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION, MIN_SUPPORTED_WORKER_PROTOCOL_VERSION,
-    WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    supports_unary_cancel, supports_worker_protocol_version, MetricSpec, RouteDecl, TensorMetadata,
+    WorkerHandshakeV2, WorkerMetadata, MAX_SUPPORTED_WORKER_PROTOCOL_VERSION,
+    MIN_SUPPORTED_WORKER_PROTOCOL_VERSION, WORKER_PROTOCOL_VERSION_V1, WORKER_PROTOCOL_VERSION_V2,
+    WORKER_PROTOCOL_VERSION_V3,
 };

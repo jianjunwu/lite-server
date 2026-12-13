@@ -1,12 +1,28 @@
 import type { TimelineEntry } from '../api/types';
 import type { MetricKey } from './timelineChart';
 
+export type AlertRule = 'p99_ms' | 'queue_depth';
+
+/** Backend rule names each chart rule accepts. The p99 alert rule is being
+ * renamed from p99_latency to p99_ms; accept both while instances transition
+ * so a legacy alert still draws its threshold line. */
+export const ALERT_RULE_ALIASES: Record<AlertRule, string[]> = {
+  p99_ms: ['p99_ms', 'p99_latency'],
+  queue_depth: ['queue_depth'],
+};
+
+/** True when an alert's raw rule name belongs to a chart rule, including
+ * legacy aliases. */
+export function alertRuleMatches(alertRule: string, chartRule: AlertRule): boolean {
+  return ALERT_RULE_ALIASES[chartRule].includes(alertRule);
+}
+
 export interface ChartSpec {
   key: MetricKey;
   titleKey: string;
   /** Draws alert threshold lines on this chart (migrated from
    * MetricsPage's thresholdsFor). */
-  rule?: 'p99_ms' | 'queue_depth';
+  rule?: AlertRule;
   yAxisName?: string;
 }
 

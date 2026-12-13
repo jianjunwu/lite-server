@@ -97,8 +97,9 @@ pub(super) async fn recycle_worker(
         worker_id: worker_idx as u32,
         reason: "rolling_recycle",
         graceful: true,
+        delayed: false,
     };
-    if tx.send(signal).await.is_err() {
+    if tx.send(signal).is_err() {
         // The listener is gone (shutdown or manager drop): no replacement
         // will ever start. Drop the claim so waiters stop deferring and fail
         // fast instead of polling until the replacement window expires.
@@ -107,5 +108,11 @@ pub(super) async fn recycle_worker(
             "Recycle respawn signal dropped; releasing the claim"
         );
         dispatch.outlier.release_recycle(worker_idx);
+    } else {
+        crate::metrics::prometheus::record_worker_recycle(
+            &dispatch.model_name,
+            &dispatch.version,
+            "rolling_recycle",
+        );
     }
 }

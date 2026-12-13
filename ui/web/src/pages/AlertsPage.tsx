@@ -4,6 +4,7 @@ import { BellOutlined, BellFilled } from '@ant-design/icons';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useInstance } from '../context/InstanceContext';
+import { useInstanceLink } from '../context/useInstanceLink';
 import { useAlerts } from '../api/hooks';
 import {
   ensureNotificationPermission, loadNotifyPref, notificationsSupported, saveNotifyPref,
@@ -12,6 +13,7 @@ import type { AlertItem } from '../api/types';
 import { STATUS_COLORS, dataTextStyle } from '../theme';
 import { formatTime } from '../components/format';
 import { PageHero, Reveal } from '../components/PageHero';
+import { QueryError } from '../components/QueryError';
 import { App } from 'antd';
 
 function SeverityText({ severity }: { severity: AlertItem['severity'] }) {
@@ -28,8 +30,10 @@ export function AlertsPage() {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const { instanceId } = useInstance();
+  const ilink = useInstanceLink();
   const alertsQuery = useAlerts(instanceId);
   const alerts = alertsQuery.data?.alerts ?? [];
+  const errored = alertsQuery.isError;
   const [notifyOn, setNotifyOn] = useState(loadNotifyPref());
 
   const toggleNotify = async () => {
@@ -60,11 +64,13 @@ export function AlertsPage() {
         statement={
           alertsQuery.isLoading
             ? t('alerts.title')
-            : alerts.length === 0
-              ? t('alerts.stmtNone')
-              : t('alerts.stmtFiring', { count: alerts.length })
+            : errored
+              ? t('alerts.stmtError')
+              : alerts.length === 0
+                ? t('alerts.stmtNone')
+                : t('alerts.stmtFiring', { count: alerts.length })
         }
-        tone={alerts.length === 0 ? 'ink' : 'error'}
+        tone={errored || alerts.length > 0 ? 'error' : 'ink'}
         subline={instanceId}
         extra={
           <Button
@@ -79,6 +85,9 @@ export function AlertsPage() {
       />
       <Reveal order={1}>
         <Card size="small">
+        {errored ? (
+          <QueryError error={alertsQuery.error} onRetry={() => alertsQuery.refetch()} />
+        ) : (
         <Table<AlertItem>
           rowKey={(a) => `${a.model}/${a.version}/${a.rule}/${a.severity}`}
           loading={alertsQuery.isLoading}
@@ -91,7 +100,10 @@ export function AlertsPage() {
               title: t('models.name'),
               dataIndex: 'model',
               render: (m: string, a) => (
-                <Link to={`/models/${encodeURIComponent(m)}/versions/${encodeURIComponent(a.version)}`} style={dataTextStyle}>
+                <Link
+                  to={ilink(`/models/${encodeURIComponent(m)}/versions/${encodeURIComponent(a.version)}`)}
+                  style={dataTextStyle}
+                >
                   {m}/{a.version}
                 </Link>
               ),
@@ -108,6 +120,7 @@ export function AlertsPage() {
             },
           ]}
         />
+        )}
         </Card>
       </Reveal>
     </>

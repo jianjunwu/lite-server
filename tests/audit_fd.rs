@@ -284,6 +284,7 @@ mod fd_b {
             RequestBody::Json(Bytes::from_static(b"{\"input\": 1}")),
             test_cx("f02", "10.0.0.1"),
             lite_server::request_context::ProtocolHint::default(),
+            false,
         )
         .await;
         let status = match result {
@@ -324,6 +325,7 @@ mod fd_b {
             RequestBody::Json(Bytes::from_static(b"{}")),
             test_cx("f03", "10.0.0.1"),
             lite_server::request_context::ProtocolHint::default(),
+            false,
         )
         .await;
 
@@ -444,8 +446,10 @@ mod fd_c {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    /// route_fallback's body cap (ROUTE_BODY_LIMIT, crates/transport-http/src/http/mod.rs) + 1 byte.
-    const OVER_LIMIT_BODY: usize = 10 * 1024 * 1024 + 1;
+    /// Custom-route body cap configured in the f06 fixtures; the matched-route
+    /// test sends one byte over it.
+    const ROUTE_BODY_LIMIT: usize = 10 * 1024 * 1024;
+    const OVER_LIMIT_BODY: usize = ROUTE_BODY_LIMIT + 1;
 
     struct TestDeps {
         config: Config,
@@ -601,10 +605,10 @@ mod fd_c {
         );
     }
 
-    /// A body over ROUTE_BODY_LIMIT (10 MiB) on a MATCHED custom @route is
-    /// mapped to `AppError::Internal` -> 500 in route_fallback
-    /// (crates/transport-http/src/http/mod.rs) instead of 413 Payload Too Large.
-    /// Currently FAILS: the request returns 500.
+    /// A body over `server.max_request_body_bytes` on a MATCHED custom @route
+    /// is mapped to 413 Payload Too Large by route_fallback
+    /// (crates/transport-http/src/http/mod.rs) instead of being read and
+    /// dispatched to the worker.
     #[tokio::test]
     async fn test_f06_oversized_body_on_matched_custom_route_should_be_413() {
         let dir = TestDir::with_label("f06a");
@@ -620,7 +624,8 @@ mod fd_c {
             )
             .expect("register fake model");
         registry.mark_ready("foo", "1").expect("mark model ready");
-        let deps = build_deps(&sock, Some(registry));
+        let mut deps = build_deps(&sock, Some(registry));
+        deps.config.server.max_request_body_bytes = Some(ROUTE_BODY_LIMIT);
         deps.worker_manager
             .upsert_routes(
                 "foo",
@@ -651,11 +656,10 @@ mod fd_c {
         );
     }
 
-    /// route_fallback reads the body (crates/transport-http/src/http/mod.rs) BEFORE
-    /// checking whether a custom route exists (dispatch_custom_route),
-    /// so an oversized body on an UNMATCHED @route path returns 500 instead of
-    /// 404 (the route check must precede the body read).
-    /// Currently FAILS: the request returns 500.
+    /// route_fallback matches the custom route before reading the body
+    /// (crates/transport-http/src/http/mod.rs), so an oversized body on an
+    /// UNMATCHED @route path is 404 rather than 413 even though the body
+    /// exceeds `server.max_request_body_bytes`.
     #[tokio::test]
     async fn test_f06_oversized_body_on_unmatched_route_should_be_404() {
         let dir = TestDir::with_label("f06b");
@@ -671,7 +675,8 @@ mod fd_c {
             )
             .expect("register fake model");
         registry.mark_ready("bar", "1").expect("mark model ready");
-        let deps = build_deps(&sock, Some(registry));
+        let mut deps = build_deps(&sock, Some(registry));
+        deps.config.server.max_request_body_bytes = Some(ROUTE_BODY_LIMIT);
         let (shutdown_tx, server) = spawn_test_server(&sock, deps).await;
 
         let mut request = format!(

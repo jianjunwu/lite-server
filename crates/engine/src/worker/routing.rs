@@ -8,6 +8,22 @@ use crate::sequence::SequenceRegistry;
 use crate::worker::protocol::{is_reserved_route, RouteDecl};
 use liteserver_proto::liteserver as pb;
 
+/// Filter out declarations that would shadow a system-reserved leaf.
+fn accept_routes(model_name: &str, version: &str, routes: Vec<RouteDecl>) -> Vec<RouteDecl> {
+    let mut accepted: Vec<RouteDecl> = Vec::with_capacity(routes.len());
+    for r in routes {
+        if is_reserved_route(&r.route) {
+            tracing::warn!(
+                model = %model_name, version = %version, route = %r.route,
+                "custom route rejected: collides with a system-reserved leaf"
+            );
+            continue;
+        }
+        accepted.push(r);
+    }
+    accepted
+}
+
 impl WorkerManager {
     /// Upsert custom @route declarations for a model version, received from the
     /// Python worker handshake. Routes colliding with a system-reserved leaf
@@ -15,20 +31,32 @@ impl WorkerManager {
     /// the inference / admin / streaming contract. Idempotent across workers of
     /// the same version (all run identical LitAPI code).
     pub async fn upsert_routes(&self, model_name: &str, version: &str, routes: Vec<RouteDecl>) {
-        let mut accepted: Vec<RouteDecl> = Vec::with_capacity(routes.len());
-        for r in routes {
-            if is_reserved_route(&r.route) {
-                tracing::warn!(
-                    model = %model_name, version = %version, route = %r.route,
-                    "custom route rejected: collides with a system-reserved leaf"
-                );
-                continue;
-            }
-            accepted.push(r);
-        }
+        let accepted = accept_routes(model_name, version, routes);
         let key = model_version_key(model_name, version);
         let mut guard = self.route_table.write().await;
         guard.insert(key, accepted);
+    }
+
+    /// Upsert routes only if the version is still alive, with the liveness
+    /// predicate evaluated under the route-table write lock. A respawn uses
+    /// this so an unload cannot flip the version's status between the check
+    /// and the insert and leave routes behind for a torn-down version.
+    /// Returns false when the route map was left untouched.
+    pub(super) async fn upsert_routes_if_alive(
+        &self,
+        model_name: &str,
+        version: &str,
+        routes: Vec<RouteDecl>,
+        alive: impl FnOnce() -> bool,
+    ) -> bool {
+        let accepted = accept_routes(model_name, version, routes);
+        let key = model_version_key(model_name, version);
+        let mut guard = self.route_table.write().await;
+        if !alive() {
+            return false;
+        }
+        guard.insert(key, accepted);
+        true
     }
 
     /// Custom routes declared for a model version (empty if none / unloaded).
@@ -73,31 +101,71 @@ pub fn pick_worker_random(num_workers: usize) -> usize {
     rand::thread_rng().gen_range(0..num_workers.max(1))
 }
 
-/// Pick a random non-ejected, non-recycling worker index. Falls back to any
-/// worker if all are ejected/recycling.
+/// Pick a random non-ejected, non-recycling worker index and claim its
+/// dispatch slot. Falls back to the random start if no worker is claimable.
 ///
 /// Recycling slots are skipped for the same reason as ejected ones (queue-path
 /// parity): the slot is draining toward a stop, so a request routed onto it —
 /// above all a freshly opened stream — is killed moments later.
+///
+/// This is a final send decision for the direct gRPC unary and custom-route
+/// paths, so it claims the half-open probe. A worker whose claim is lost to a
+/// concurrent probe is skipped and the pick moves on; if every live slot is
+/// open or has a probe in flight, the historical last-resort behavior is kept
+/// (return an in-range index) rather than parking the request.
 pub fn pick_worker_skip_ejected(num_workers: usize, outlier: &OutlierState) -> usize {
     use rand::Rng;
     if num_workers <= 1 {
+        let _ = outlier.try_claim_dispatch(0);
         return 0;
     }
 
     let mut rng = rand::thread_rng();
     let start = rng.gen_range(0..num_workers);
 
-    // Try to find a non-ejected, non-recycling, live worker starting from random offset
+    let mut avoid: Vec<usize> = Vec::new();
     for i in 0..num_workers {
         let idx = (start + i) % num_workers;
-        if !outlier.is_ejected(idx) && !outlier.is_dead(idx) && !outlier.is_recycling(idx) {
+        if avoid.contains(&idx) {
+            continue;
+        }
+        if !outlier.is_ejected(idx)
+            && !outlier.is_dead(idx)
+            && !outlier.is_recycling(idx)
+            && outlier.try_claim_dispatch(idx)
+        {
             return idx;
         }
+        avoid.push(idx);
     }
 
-    // All ejected — fall back to random
+    // All open or already probing — fall back to the random start.
     start
+}
+
+/// Pure variant of the skip-ejected scan used by [`pick_streaming_worker`],
+/// which claims the winner itself and needs to exclude losing candidates.
+fn pick_worker_skip_ejected_inner(
+    num_workers: usize,
+    outlier: &OutlierState,
+    avoid: &[usize],
+) -> Option<usize> {
+    use rand::Rng;
+    if num_workers == 0 {
+        return None;
+    }
+    let mut rng = rand::thread_rng();
+    let start = rng.gen_range(0..num_workers);
+    for i in 0..num_workers {
+        let idx = (start + i) % num_workers;
+        if avoid.contains(&idx) {
+            continue;
+        }
+        if !outlier.is_ejected(idx) && !outlier.is_dead(idx) && !outlier.is_recycling(idx) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Error from [`pick_streaming_worker`]: a direct pin (`x-lite-worker-id`)
@@ -118,10 +186,11 @@ pub enum PickError {
     /// (server-side, retryable after operator intervention).
     #[error("{detail}")]
     NoLiveWorkers { detail: String },
-    /// A direct pin named a slot mid rolling-recycle — callers map to 503 +
-    /// Retry-After / Unavailable (transient server state, NOT a client error:
-    /// the pin becomes valid again once the recycle completes, so unlike
-    /// [`PickError::InvalidPin`] the same request may be retried as-is).
+    /// A direct pin named a slot mid rolling-recycle or whose half-open probe
+    /// is already in flight, or no stream worker is claimable because circuits
+    /// are open / probes are in flight — callers map to 503 + Retry-After /
+    /// Unavailable (transient server state, NOT a client error: the same
+    /// request may be retried as-is).
     #[error("{detail}")]
     WorkerRecycling { detail: String },
 }
@@ -137,16 +206,23 @@ pub enum PickError {
 /// (sequence / affinity) are best-effort and fall back. When the request carries
 /// a sequence_id the chosen worker is recorded for future stickiness.
 ///
+/// This is the final send decision for every stream flavor, so the winner's
+/// half-open probe is claimed here (validations above stay pure). A losing
+/// claim falls back to another worker; if every slot is open or already
+/// probing the pick fails with a retryable error instead of bursting.
+///
 /// `meta.headers` is the same map forwarded to the worker, so the hints match
 /// what the client sent (call sites must invoke this before `meta` moves into
 /// the stream-open request).
 ///
 /// # Errors
 ///
-/// Returns [`PickError::InvalidPin`] for an out-of-range or ejected direct
-/// pin, [`PickError::NoLiveWorkers`] when every worker process has exited,
-/// and [`PickError::WorkerRecycling`] when the pinned slot is mid
-/// rolling-recycle.
+/// Returns [`PickError::InvalidPin`] for an out-of-range, ejected, or dead
+/// direct pin, [`PickError::NoLiveWorkers`] when every worker process has
+/// exited, and [`PickError::WorkerRecycling`] when the pinned slot is mid
+/// rolling-recycle, its half-open probe is already in flight, or no stream
+/// worker is claimable. The last cases are transient, so they map to the
+/// retryable 503 / Unavailable path rather than a client error.
 pub fn pick_streaming_worker(
     meta: &pb::RequestMeta,
     num_workers: usize,
@@ -192,6 +268,19 @@ pub fn pick_streaming_worker(
                 detail: format!("x-lite-worker-id {w} is rolling-recycling for {model} {version}"),
             });
         }
+        // Final send decision for a pinned stream: claim the single half-open
+        // probe. The validation above is pure, so it never consumed it. A
+        // probe already in flight is transient — the retryable variant keeps
+        // the client retrying the same pin instead of treating it as invalid.
+        if let Some(o) = outlier {
+            if !o.try_claim_dispatch(w) {
+                return Err(PickError::WorkerRecycling {
+                    detail: format!(
+                        "x-lite-worker-id {w} already has a half-open probe in flight for {model} {version}"
+                    ),
+                });
+            }
+        }
         return Ok(w);
     }
 
@@ -207,16 +296,39 @@ pub fn pick_streaming_worker(
             .unwrap_or(false);
         (w < num_workers && !unusable).then_some(w)
     });
-    let worker_id = preferred.unwrap_or_else(|| match outlier {
-        Some(o) => meta
-            .headers
-            .get("x-lite-affinity-key")
-            .map(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .and_then(|key| rendezvous_pick(key, num_workers, o, &[]))
-            .unwrap_or_else(|| pick_worker_skip_ejected(num_workers, o)),
-        None => pick_worker_random(num_workers),
-    });
+    let worker_id = match outlier {
+        Some(o) => {
+            // Claim at the final send decision. A slot that loses the claim
+            // (another half-open probe is in flight) is avoided and the pick
+            // re-runs; all slots blocked means the caller must retry later
+            // rather than pile a concurrent burst onto a recovering worker.
+            let mut avoid: Vec<usize> = Vec::new();
+            loop {
+                let candidate = match preferred {
+                    Some(w) if !avoid.contains(&w) => Some(w),
+                    _ => meta
+                        .headers
+                        .get("x-lite-affinity-key")
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .and_then(|key| rendezvous_pick(key, num_workers, o, &avoid))
+                        .or_else(|| pick_worker_skip_ejected_inner(num_workers, o, &avoid)),
+                };
+                let Some(w) = candidate else {
+                    return Err(PickError::WorkerRecycling {
+                        detail: format!(
+                            "no worker for {model} {version} is claimable (circuit open or a probe is already in flight)"
+                        ),
+                    });
+                };
+                if o.try_claim_dispatch(w) {
+                    break w;
+                }
+                avoid.push(w);
+            }
+        }
+        None => preferred.unwrap_or_else(|| pick_worker_random(num_workers)),
+    };
 
     // Record the sticky mapping so the next request with this sequence_id lands
     // on the same worker (matches the prior inline behavior).
@@ -548,6 +660,99 @@ mod tests {
             Some(w),
             "chosen worker must be recorded"
         );
+    }
+
+    // ===== Circuit breaker: streaming picks own the dispatch claim =====
+
+    /// Threshold 1, 200ms base backoff — the shortest real-sleep config the
+    /// circuit tests use.
+    fn short_breaker_cfg() -> crate::inference_queue::EjectionConfig {
+        crate::inference_queue::EjectionConfig {
+            error_threshold: 1,
+            timeout: Duration::from_millis(200),
+            max_timeout: Duration::from_millis(2_000),
+            ..Default::default()
+        }
+    }
+
+    /// The final streaming selection claims the half-open probe: the first
+    /// pick wins it and a concurrent pick is refused instead of piling a
+    /// second probe onto the recovering worker.
+    #[test]
+    fn pick_streaming_worker_claims_the_half_open_probe() {
+        let outlier = OutlierState::with_config(1, &short_breaker_cfg());
+        force_eject(&outlier, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        let meta = hint_meta(&[], None);
+
+        assert_eq!(
+            pick_streaming_worker(&meta, 1, Some(&outlier), &reg, "m", "1").unwrap(),
+            0,
+            "the backoff-elapsed slot is claimable"
+        );
+        let err = pick_streaming_worker(&meta, 1, Some(&outlier), &reg, "m", "1")
+            .expect_err("the in-flight probe must refuse a second stream");
+        assert!(
+            matches!(err, PickError::WorkerRecycling { .. }),
+            "all slots blocked is transient, got {err:?}"
+        );
+    }
+
+    /// A losing claim falls back to another worker rather than sending a
+    /// second probe to the recovering one.
+    #[test]
+    fn pick_streaming_worker_falls_back_when_probe_claim_lost() {
+        let outlier = OutlierState::with_config(2, &short_breaker_cfg());
+        force_eject(&outlier, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        // Stickiness prefers the recovering worker 0.
+        reg.record("seq-probe", "m", "1", 0);
+        let meta = hint_meta(&[], Some("seq-probe"));
+
+        assert_eq!(
+            pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap(),
+            0,
+            "the preferred worker wins the probe"
+        );
+        assert_eq!(
+            pick_streaming_worker(&meta, 2, Some(&outlier), &reg, "m", "1").unwrap(),
+            1,
+            "a lost probe claim must fall back to the healthy worker"
+        );
+        assert_eq!(
+            reg.lookup("seq-probe", "m", "1"),
+            Some(1),
+            "the fallback pick re-records stickiness"
+        );
+    }
+
+    /// A direct pin validates purely, then claims at the final decision. A
+    /// pin whose probe is already in flight is transient — the same request
+    /// succeeds after the probe resolves — so it must map to the retryable
+    /// variant, never `InvalidPin`.
+    #[test]
+    fn pick_streaming_worker_pin_claims_and_then_refuses_second_probe() {
+        let outlier = OutlierState::with_config(1, &short_breaker_cfg());
+        force_eject(&outlier, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        let reg = SequenceRegistry::new(Duration::from_secs(60), 16);
+        let meta = hint_meta(&[("x-lite-worker-id", "0")], None);
+
+        assert_eq!(
+            pick_streaming_worker(&meta, 1, Some(&outlier), &reg, "m", "1").unwrap(),
+            0
+        );
+        let err = pick_streaming_worker(&meta, 1, Some(&outlier), &reg, "m", "1")
+            .expect_err("a pinned worker with a probe in flight is temporarily unavailable");
+        match err {
+            PickError::WorkerRecycling { detail } => assert!(
+                detail.contains("probe in flight"),
+                "the retryable error must name the transient cause: {detail}"
+            ),
+            other => panic!("expected WorkerRecycling (retryable), got {other:?}"),
+        }
     }
 
     // ===== Sequence-id recording edge cases =====

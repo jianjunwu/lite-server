@@ -35,12 +35,25 @@ use crate::registry::ModelRegistry;
 
 /// On-disk snapshot file, written at the model-repository root.
 const SNAPSHOT_FILENAME: &str = ".lite-server-registry.json";
-/// Tmp name for the atomic write (same dir → same filesystem → atomic
-/// rename). NOT `.lma` — the scanner's `auto_unpack_lma_files` would
-/// otherwise try to unpack it. A crash between write and rename leaves
-/// this file behind; the tmp cleanup sweep removes it (it is
-/// write-transient, so any age is residue).
+/// Fixed tmp name used by earlier releases. No longer written (saves use a
+/// unique name), but the startup sweep still recognizes it so residue from a
+/// crash survives an upgrade. NOT `.lma` — the scanner's
+/// `auto_unpack_lma_files` would otherwise try to unpack it.
 pub const SNAPSHOT_TMP_FILENAME: &str = ".lite-server-registry.json.tmp";
+/// Prefix of the per-save unique tmp name (`<prefix><uuid>`), joined with the
+/// destination's directory so the rename stays same-filesystem and atomic.
+/// Uniqueness matters because snapshot saves are not serialized: concurrent
+/// admin deletes and shutdown can all write at once, and a shared staging path
+/// lets one writer truncate or rename away another's file mid-write. A crash
+/// between write and rename leaves this file behind; the tmp cleanup sweep
+/// removes it (it is write-transient, so any age is residue).
+pub const SNAPSHOT_TMP_PREFIX: &str = ".lite-server-registry.json.tmp.";
+
+/// Whether `name` is registry-snapshot staging residue: the legacy fixed name
+/// or a per-save unique name (`<prefix><uuid>`).
+pub fn is_snapshot_tmp_name(name: &str) -> bool {
+    name == SNAPSHOT_TMP_FILENAME || name.starts_with(SNAPSHOT_TMP_PREFIX)
+}
 
 /// On-disk snapshot. `BTreeMap` for stable, diff-friendly JSON key ordering
 /// (the live registry uses `DashMap`/`HashMap`, whose iteration order is random).
@@ -106,8 +119,9 @@ fn build_snapshot(registry: &ModelRegistry) -> RegistrySnapshot {
 }
 
 /// Snapshot the registry to `<repo>/.lite-server-registry.json` atomically
-/// (write `.tmp` then rename, both in the repo dir). Errors are returned so the
-/// caller can warn and continue — a snapshot failure must never block shutdown.
+/// (write a per-save unique tmp file then rename, both in the repo dir).
+/// Errors are returned so the caller can warn and continue — a snapshot
+/// failure must never block shutdown.
 ///
 /// # Errors
 ///
@@ -118,7 +132,7 @@ pub async fn save(registry: &ModelRegistry, repo_path: &Path) -> Result<(), AppE
     let json = serde_json::to_string_pretty(&snapshot)
         .map_err(|e| AppError::Internal(format!("registry snapshot serialize: {e}")))?;
     let dest = snapshot_path(repo_path);
-    let tmp = repo_path.join(SNAPSHOT_TMP_FILENAME);
+    let tmp = repo_path.join(format!("{SNAPSHOT_TMP_PREFIX}{}", uuid::Uuid::new_v4()));
     tokio::fs::write(&tmp, json)
         .await
         .map_err(|e| AppError::Internal(format!("registry snapshot write: {e}")))?;
@@ -317,6 +331,45 @@ mod tests {
         assert_eq!(s.max_loaded_versions, Some(2));
         assert_eq!(s.weights.as_ref().unwrap().get("1"), Some(&5));
         assert_eq!(reg2.active_version("m1").as_deref(), Some("1"));
+    }
+
+    /// A save must not depend on the legacy fixed tmp path being writable:
+    /// crash residue (or any directory) may occupy it, and concurrent saves
+    /// from different call sites must not share one staging path.
+    #[tokio::test]
+    async fn save_succeeds_when_legacy_fixed_tmp_path_is_occupied() {
+        let repo = TmpRepo::new("occupied-tmp");
+        let repo_path = repo.path().to_path_buf();
+        std::fs::create_dir_all(repo_path.join(SNAPSHOT_TMP_FILENAME)).unwrap();
+
+        let reg = ModelRegistry::new();
+        save(&reg, &repo_path)
+            .await
+            .expect("save must not reuse the legacy fixed tmp path");
+
+        let bytes = std::fs::read(repo_path.join(SNAPSHOT_FILENAME)).expect("snapshot written");
+        let snap: RegistrySnapshot =
+            serde_json::from_slice(&bytes).expect("destination must parse");
+        assert!(snap.models.is_empty());
+        assert!(snap.active_versions.is_empty());
+    }
+
+    /// Two concurrent saves (as issued by concurrent admin deletes and
+    /// shutdown) must each keep their own staging file, so neither rename
+    /// clobbers or truncates the other; the final snapshot must parse.
+    #[tokio::test]
+    async fn concurrent_saves_produce_a_parseable_snapshot() {
+        let repo = TmpRepo::new("concurrent");
+        let repo_path = repo.path().to_path_buf();
+        let reg_a = ModelRegistry::new();
+        let reg_b = ModelRegistry::new();
+
+        let (a, b) = tokio::join!(save(&reg_a, &repo_path), save(&reg_b, &repo_path));
+        a.expect("first concurrent save");
+        b.expect("second concurrent save");
+
+        let bytes = std::fs::read(repo_path.join(SNAPSHOT_FILENAME)).expect("snapshot written");
+        serde_json::from_slice::<RegistrySnapshot>(&bytes).expect("final snapshot must parse");
     }
 
     #[tokio::test]

@@ -37,6 +37,10 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M24 | 0.9.0 | Rust worker authoring API: `Backend::step` loses its batch-level `_ctx: &RequestContext` parameter (Python parity: `step` takes no ctx); `ActiveSequence` gains per-sequence `ctx`, `meta()`/`state()` accessors, and the `generated` token history; no HTTP/gRPC/worker wire change |
 | M25 | 0.9.0 | Rust worker authoring API aligned with Python: `stream`→`stream_predict`, `bidi`→`bidi_stream`/`BidiStreamHandler`, `DecoupledSender`→`ResponseSender`, `ActiveSequence`→`CBSequence`, `RouteSpec`→`RouteDef`, `WorkerResponse.data`→`content`, `Headers::get_all`→`getlist`, `register`/`report`/`report_accelerator`→`*_metric(s)`, `map_error` removed (`on_error` returns `Option<WorkerResponse>`), `ctx.config` is the parsed YAML, and modules move to Python-shaped paths; no protobuf/HTTP/gRPC schema change, but Rust 404/503/501 wire error types change |
 | M26 | 0.9.1 | Rust worker authoring API: `decode_request`/`predict` return `Result<StageOutcome<T>, BackendError>` (`Ok(x)` → `Ok(x.into())`); an `Early(WorkerResponse)` skips the remaining stages/hooks; `after_encode_response` takes `&mut RequestContext` and runs before ctx header merge; no protobuf/HTTP/gRPC schema change |
+| M27 | 0.9.3 | Prometheus metric prefix unified on `liteserver_` (see M27 below) |
+| M28 | 0.9.3 | Worker protocol v3 adds the unary cancel control frame; custom workers must advertise v3 to receive it (see M28 below) |
+| M29 | 0.9.3 | Worker error frames carry `error_origin`; an unexpected model exception is sanitized and no longer retried or scored, and a model-authored error is retried only for the transient statuses (see M29 below) |
+| M30 | 0.9.3 | Rust typed OpenAI containers gain a flattened `extra` map; `ChatUsage` is no longer `Copy`/`Eq` and `ChatUsage::new` is no longer `const` (see M30 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -1055,3 +1059,135 @@ unaffected.
 
 **Wire impact:** none — the worker protobuf contract, HTTP, and gRPC surfaces
 are unchanged.
+
+## M27 — Prometheus metric prefix unified on `liteserver_` (0.9.3)
+
+**What changed:** every native Prometheus family now starts with the
+`liteserver_` prefix. The previous `lite_server_` spelling is gone, and no
+alias series are emitted.
+
+| Old | New |
+|---|---|
+| `lite_server_http_request_body_bytes` | `liteserver_http_request_body_bytes` |
+| `lite_server_prefill_ms` | `liteserver_prefill_ms` |
+| `lite_server_decode_ms` | `liteserver_decode_ms` |
+| `lite_server_tokens_generated_total` | `liteserver_tokens_generated_total` |
+| `lite_server_tokens_input_total` | `liteserver_tokens_input_total` |
+| `lite_server_tokens_output_total` | `liteserver_tokens_output_total` |
+| `lite_server_kv_cache_utilization` | `liteserver_kv_cache_utilization` |
+| `lite_server_accelerator_utilization_percent` | `liteserver_accelerator_utilization_percent` |
+| `lite_server_accelerator_memory_used_bytes` | `liteserver_accelerator_memory_used_bytes` |
+| `lite_server_accelerator_memory_total_bytes` | `liteserver_accelerator_memory_total_bytes` |
+| `lite_server_accelerator_temperature_celsius` | `liteserver_accelerator_temperature_celsius` |
+| `ensemble_streaming_active` | `liteserver_ensemble_streaming_active` |
+| `ensemble_autoload_wait_seconds` | `liteserver_ensemble_autoload_wait_seconds` |
+| `ensemble_pipeline_chain_depth` | `liteserver_ensemble_pipeline_chain_depth` |
+| `ensemble_pipeline_channel_saturation_seconds` | `liteserver_ensemble_pipeline_channel_saturation_seconds` |
+| `ensemble_bidi_aggregate_bytes` | `liteserver_ensemble_bidi_aggregate_bytes` |
+| `ensemble_bidi_aggregate_seconds` | `liteserver_ensemble_bidi_aggregate_seconds` |
+
+Worker custom metrics follow the same scheme on both the Python and Rust SDK
+paths: a metric declared as `<name>` is exported as `liteserver_<name>`, and a
+counter exports as `liteserver_<name>_total`. The `_total` suffix is now
+idempotent, so a declared name already ending in `_total` is not doubled —
+`demo_predictions_total` exports as `liteserver_demo_predictions_total`
+(previously `lite_server_demo_predictions_total_total`).
+
+**Migrate:** update every dashboard, Prometheus recording rule, alert rule, and
+KEDA/scaler query that referenced a `lite_server_`-prefixed series to the new
+`liteserver_` name. The GIE/EPP compatibility namespace `{namespace}:...`
+(default namespace `liteserver`) is unchanged and is not part of this rename.
+No alias series are emitted, so old queries return no data after the upgrade.
+
+**Who is affected:** operators with dashboards, recording rules, or alerts over
+these series, and model authors that declare custom metrics.
+
+**Wire impact:** none — no HTTP, gRPC, or protobuf change; only the Prometheus
+series names change.
+
+## M28 — Worker protocol v3: cooperative unary cancellation (0.9.3)
+
+Worker protocol v3 keeps the v2 handshake schema and adds one additive control
+frame: `Request.cancel` (`CancelRequest`, field 23). When a unary or batch
+waiter is already gone (client disconnect, deadline, or dispatch timeout), the
+core sends the in-flight item uid(s) with a reason. The worker marks them and
+stops at the next pipeline stage boundary; it never replies to the frame and
+never exits.
+
+The core only emits cancel frames to workers whose handshake advertises
+`protocol_version >= 3` (the bundled Python worker does). A v2 worker keeps
+working unchanged — it simply never receives the frame, so the request runs to
+completion. A custom worker that wants the cancellation savings must advertise
+v3 and understand the frame; nothing else in the v2 schema changed.
+
+Model-visible behavior is unchanged: a synchronous model call is never
+interrupted mid-call, on_error does not run for a cancelled request, and the
+cancelled uid's reply is discarded by the core either way.
+
+**Who is affected:** authors of custom workers that hard-code
+`protocol_version: 2`; they stay compatible but forgo cancellation until they
+move to v3.
+
+**Wire impact:** additive protobuf field and an additive worker-protocol
+version; no HTTP or gRPC surface change.
+
+## M29 — Worker error origin classification (0.9.3)
+
+`SingleResponse.error_origin` (field 6) and `BatchItemResponse.error_origin`
+(field 7) let a worker say where a failure originated:
+
+- `"model"` — an author-declared `HTTPException` or typed backend error;
+- `"internal"` — an unexpected exception in model code;
+- `"cancel"` — cooperative cancellation or a deadline;
+- `"worker"` — an infrastructure or malformed-response failure.
+
+Absent means legacy behavior. The bundled Python worker and the Rust worker
+SDK stamp the field; a custom worker may leave it unset and is unaffected.
+
+The core's retry and outlier-ejection policy follows the origin:
+
+- a 4xx is still forwarded verbatim, unscored, and unretried;
+- `"model"` is forwarded verbatim and never scored; it is retried only for
+  429/502/503/504 and fails fast otherwise;
+- `"internal"` and `"cancel"` are never scored and never retried;
+- `"worker"` and an absent 5xx keep today's retry and scoring behavior.
+
+A batch scores the worker only when a failed item has origin `"worker"` or no
+origin; model/internal/cancel item failures leave worker health untouched.
+
+Rendering also changes for unexpected model exceptions: they are now
+sanitized to HTTP 500 / gRPC `INTERNAL` (streaming already did this), and the
+detail plus a full bounded traceback stays in the server log. A
+`ValueError`'s text no longer reaches the client; raise an `HTTPException` if
+the message is meant for the caller.
+
+**Who is affected:** clients that relied on raw `ValueError` text from unary
+or batch failures, and deployments where deterministic model exceptions
+previously ejected workers after the configured streak.
+
+**Wire impact:** additive protobuf fields; no HTTP or gRPC schema change.
+
+## M30 — Typed OpenAI extension passthrough (0.9.3)
+
+The typed OpenAI containers now preserve provider extension fields instead of
+dropping them. `ChatDelta`, `ChatUsage`, `ChatChunkChoice`, and `ChatChunk`
+gain a flattened `extra: Map<String, Value>` (serde `#[serde(flatten)]`);
+unknown delta fields (`reasoning_content`, `refusal`, ...) and usage details
+(`prompt_tokens_details`, `completion_tokens_details`) now survive the typed
+stream and unary response. The Python `ChatDelta`/`ChatUsage`/chunk dataclasses
+mirror the map with an empty default.
+
+Because `ChatUsage` can no longer be `Copy`/`Eq` (the map owns `Value`), and
+`ChatUsage::new` is no longer `const`, Rust backend authors must:
+
+- construct it with `ChatUsage::new(...)` or
+  `ChatUsage { .., ..Default::default() }`;
+- replace `Copy` uses with `Clone` and `Eq` comparisons with `PartialEq` or
+  field-wise checks.
+
+**Who is affected:** Rust backend authors constructing or copying these typed
+containers; typed OpenAI clients that relied on extension fields being dropped
+(they now receive them).
+
+**Wire impact:** none — the JSON keys were already legal; this only stops the
+typed layer from discarding them. No HTTP, gRPC, or protobuf schema change.

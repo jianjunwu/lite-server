@@ -17,6 +17,13 @@ pub(super) fn inference_span(
         version = %version,
         request_id = %request_id,
         route = "/predict",
+        // OTel GenAI semconv (development stability; names live in
+        // engine::telemetry::genai_attrs).
+        "gen_ai.operation.name" = "stream",
+        "gen_ai.request.model" = %model,
+        "gen_ai.response.model" = %version,
+        "gen_ai.usage.input_tokens" = tracing::field::Empty,
+        "gen_ai.usage.output_tokens" = tracing::field::Empty,
         pinned_version = tracing::field::Empty,
         trace_id = tracing::field::Empty,
         span_id = tracing::field::Empty,

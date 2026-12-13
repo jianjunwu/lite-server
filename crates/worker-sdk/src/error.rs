@@ -96,8 +96,19 @@ impl BackendError {
     }
 
     /// Unexpected failure; maps to `500` / `INTERNAL`.
+    ///
+    /// The origin is `internal`, so the core sanitizes the detail and treats
+    /// the failure as a model-code bug. Use [`Self::server_error`] instead
+    /// when the detail is meant for the caller.
     pub fn internal(detail: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, Some(500), None, detail)
+    }
+
+    /// Author-declared `500` with wire type `server_error`; the origin is
+    /// `model`, so the detail reaches the caller (Python `InternalServerError`
+    /// parity).
+    pub fn server_error(detail: impl Into<String>) -> Self {
+        Self::model_error(500, detail).with_error_type("server_error")
     }
 
     /// Transient failure; maps to `503` / `UNAVAILABLE` and is retryable.
@@ -127,6 +138,18 @@ impl BackendError {
             Some(504),
             Some("deadline_exceeded".into()),
             detail,
+        )
+    }
+
+    /// The caller cancelled the in-flight request; maps to `504` with wire
+    /// type `server_error` and code `cancelled`. Not retryable: the caller
+    /// already abandoned the request.
+    pub fn cancelled() -> Self {
+        Self::new(
+            ErrorKind::DeadlineExceeded,
+            Some(504),
+            Some("cancelled".into()),
+            "request cancelled",
         )
     }
 
@@ -218,6 +241,22 @@ impl BackendError {
         self.retry_class().is_retryable()
     }
 
+    /// Where the failure originated, for the core's retry and outlier-ejection
+    /// policy.
+    ///
+    /// A deadline or cancellation maps to `"cancel"` (the caller's budget is
+    /// gone; it is not a model fault), an internal failure maps to
+    /// `"internal"` (unexpected backend state, not the request's fault), and
+    /// every author-declared class maps to `"model"`. The runtime stamps this
+    /// value onto the wire frame.
+    pub const fn error_origin(&self) -> &'static str {
+        match self.kind {
+            ErrorKind::DeadlineExceeded => "cancel",
+            ErrorKind::Internal => "internal",
+            _ => "model",
+        }
+    }
+
     /// Attach response headers to the error (for example `Retry-After`).
     #[must_use]
     pub fn with_headers(mut self, headers: Headers) -> Self {
@@ -276,9 +315,11 @@ mod tests {
             "forbidden" => BackendError::forbidden(detail),
             "not_found" => BackendError::not_found(detail),
             "internal" => BackendError::internal(detail),
+            "server_error" => BackendError::server_error(detail),
             "unavailable" => BackendError::unavailable(detail),
             "not_implemented" => BackendError::not_implemented(detail),
             "deadline_exceeded" => BackendError::deadline_exceeded(detail),
+            "cancelled" => BackendError::cancelled(),
             "model_error" => BackendError::model_error(418, detail),
             other => panic!("unexpected rust_constructor {other:?}"),
         }
@@ -291,9 +332,11 @@ mod tests {
             "forbidden",
             "not_found",
             "internal",
+            "server_error",
             "unavailable",
             "not_implemented",
             "deadline_exceeded",
+            "cancelled",
             "model_error",
         ]
         .into_iter()
@@ -443,6 +486,28 @@ mod tests {
         assert_eq!(err.error_type(), "model_error");
         assert_eq!(err.kind(), ErrorKind::ModelError);
         assert_eq!(err.headers().get("x-reason"), Some("test"));
+    }
+
+    #[test]
+    fn error_origin_maps_kind_to_core_policy() {
+        assert_eq!(
+            BackendError::deadline_exceeded("deadline elapsed").error_origin(),
+            "cancel"
+        );
+        assert_eq!(BackendError::cancelled().error_origin(), "cancel");
+        assert_eq!(BackendError::internal("boom").error_origin(), "internal");
+        for err in [
+            BackendError::bad_request("bad shape"),
+            BackendError::unauthorized("who"),
+            BackendError::forbidden("nope"),
+            BackendError::not_found("no such model"),
+            BackendError::unavailable("worker restarting"),
+            BackendError::not_implemented("bidi"),
+            BackendError::server_error("author 500"),
+            BackendError::model_error(418, "teapot"),
+        ] {
+            assert_eq!(err.error_origin(), "model", "{err}");
+        }
     }
 
     #[test]

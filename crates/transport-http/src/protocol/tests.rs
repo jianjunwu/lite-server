@@ -669,8 +669,8 @@ async fn probe(app: &axum::Router, method: &str, uri: &str) -> StatusCode {
         .status()
 }
 
-/// Mount serves every data-plane route a codec declares (path templates
-/// `{param}` become axum `:param`); undeclared paths still 404.
+/// Mount serves every data-plane route a codec declares (path templates use
+/// axum 0.8 `{param}` syntax directly); undeclared paths still 404.
 #[tokio::test]
 async fn test_protocol_mount_serves_codec_routes() {
     let registry = super::codec_registry();

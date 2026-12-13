@@ -53,6 +53,25 @@ FACADES_INTERNAL_WORKSPACE = WORKSPACE.replace(
     'members = ["crates/internal", "facades/internal-helper"]',
 )
 
+UV_LOCK = """\
+version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "miraserver"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+"""
+
+
+def uv_lock_with_version(version: str) -> str:
+    return UV_LOCK.replace('name = "miraserver"\nversion = "0.1.0"',
+                           f'name = "miraserver"\nversion = "{version}"')
+
 
 def member(
     *,
@@ -82,6 +101,7 @@ class WorkspaceGateTests(unittest.TestCase):
             '[project]\nversion = "0.1.0"\nlicense = {text = "MIT"}\n',
             encoding="utf-8",
         )
+        (self.root / "uv.lock").write_text(UV_LOCK, encoding="utf-8")
         crate = self.root / "crates" / "internal"
         crate.mkdir(parents=True)
         (crate / "Cargo.toml").write_text(member(), encoding="utf-8")
@@ -128,6 +148,30 @@ class WorkspaceGateTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertTrue(any("pyproject" in error for error in self.errors()))
+
+    def test_version_must_match_uv_lock(self):
+        (self.root / "uv.lock").write_text(
+            uv_lock_with_version("0.2.0"), encoding="utf-8"
+        )
+        errors = self.errors()
+        self.assertTrue(any("uv.lock" in error for error in errors), errors)
+        self.assertTrue(any("miraserver" in error for error in errors), errors)
+
+    def test_missing_locked_project_version_fails(self):
+        (self.root / "uv.lock").write_text(
+            UV_LOCK.replace('name = "miraserver"\nversion = "0.1.0"\n', ""),
+            encoding="utf-8",
+        )
+        errors = self.errors()
+        self.assertTrue(any("uv.lock" in error for error in errors), errors)
+        self.assertTrue(any("miraserver" in error for error in errors), errors)
+
+    def test_missing_uv_lock_fails(self):
+        (self.root / "uv.lock").unlink()
+        self.assertTrue(any("uv.lock" in error for error in self.errors()))
+
+    def test_real_repository_matches(self):
+        self.assertEqual(workspace.validate(workspace.DEFAULT_ROOT), [])
 
     def test_license_must_match_pyproject(self):
         (self.root / "pyproject.toml").write_text(

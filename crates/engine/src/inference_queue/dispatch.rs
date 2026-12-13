@@ -28,7 +28,7 @@ pub(super) struct BatchDispatch {
     pub(super) version: String,
     /// Recycle + health-kill escalation channel. None (tests) disables
     /// triggering — never eject a slot no one can respawn.
-    pub(super) respawn_tx: Option<mpsc::Sender<RespawnSignal>>,
+    pub(super) respawn_tx: Option<mpsc::UnboundedSender<RespawnSignal>>,
     pub(super) budgets: Vec<WorkerBudget>,
     /// Bound for the recycle drain-wait: request_timeout when set (each
     /// in-flight batch is bounded by it), else worker_kill_timeout. Not a
@@ -86,8 +86,10 @@ fn no_routable_worker(message: &str) -> BatchError {
         worker_idx: None,
         code: "Error".to_string(),
         message: message.to_string(),
+        retryable: true,
         single: Some((
             pb::SingleResponse {
+                error_origin: None,
                 status: Some(pb::Status {
                     code: "Error".to_string(),
                     message: "503".to_string(),
@@ -132,6 +134,12 @@ fn wait_deadline(
 /// deadline, whichever comes first. On selection the inflight count is
 /// incremented BEFORE the caller sends: the recycle drain waits on that count,
 /// and re-checking after the increment closes the claim-vs-send race.
+///
+/// Selection reads the circuit purely; the chosen slot is claimed with
+/// [`OutlierState::try_claim_dispatch`] at the final send decision. A losing
+/// claim (another half-open probe is in flight) is treated like an ejected
+/// slot for the rest of this attempt: it joins the local avoid list and the
+/// loop re-picks, rather than sending a second probe.
 async fn await_routable_worker(
     batch: &mut Vec<QueueItem>,
     dispatch: &BatchDispatch,
@@ -141,6 +149,9 @@ async fn await_routable_worker(
     queue_timeout: Duration,
 ) -> Result<usize, BatchError> {
     let mut warned_invalid_pin = false;
+    // Workers that failed the final claim during this wait must not be
+    // re-picked: their circuit is open or another probe is already in flight.
+    let mut avoid: Vec<usize> = exclude.to_vec();
     // Anchor the replacement window at entry (see `wait_deadline`): sliding it
     // every poll would let the wait outlive the configured window.
     let replacement_deadline = Instant::now() + dispatch.replacement_wait_timeout;
@@ -175,7 +186,7 @@ async fn await_routable_worker(
                     && !dispatch.outlier.is_ejected(w)
                     && !dispatch.outlier.is_dead(w)
                     && !dispatch.outlier.is_recycling(w)
-                    && !exclude.contains(&w) =>
+                    && !avoid.contains(&w) =>
             {
                 Some(w)
             }
@@ -196,7 +207,7 @@ async fn await_routable_worker(
                 pick_worker(
                     inflight,
                     &dispatch.outlier,
-                    exclude,
+                    &avoid,
                     affinity,
                     dispatch.balance,
                 )
@@ -211,7 +222,7 @@ async fn await_routable_worker(
                 pick_worker(
                     inflight,
                     &dispatch.outlier,
-                    exclude,
+                    &avoid,
                     affinity,
                     dispatch.balance,
                 )
@@ -220,14 +231,23 @@ async fn await_routable_worker(
 
         if let Some(worker_idx) = chosen {
             inflight[worker_idx].fetch_add(1, Ordering::SeqCst);
-            // The claim may have landed between selection and the increment.
-            // Increment first, then verify: either the recycle drain observes
-            // our count (and waits for this batch), or we see the claim and
-            // back out without sending.
-            if !dispatch.outlier.is_recycling(worker_idx) && !dispatch.outlier.is_dead(worker_idx) {
+            // The recycle claim may have landed between selection and the
+            // increment. Increment first, then verify: either the recycle
+            // drain observes our count (and waits for this batch), or we see
+            // the claim and back out without sending.
+            if !dispatch.outlier.is_recycling(worker_idx)
+                && !dispatch.outlier.is_dead(worker_idx)
+                && dispatch.outlier.try_claim_dispatch(worker_idx)
+            {
                 return Ok(worker_idx);
             }
             inflight[worker_idx].fetch_sub(1, Ordering::SeqCst);
+            // Failed claim (open circuit or a probe already in flight) or a
+            // raced recycle/death: do not send, avoid the slot for the rest
+            // of this wait, and re-pick.
+            if !avoid.contains(&worker_idx) {
+                avoid.push(worker_idx);
+            }
         }
 
         // Recompute from the SURVIVING items: batchmates removed above
@@ -283,8 +303,10 @@ pub(super) async fn do_send_batch(
             worker_idx: None,
             code: "Error".to_string(),
             message: "no workers available".to_string(),
+            retryable: true,
             single: Some((
                 pb::SingleResponse {
+                    error_origin: None,
                     status: Some(pb::Status {
                         code: "Error".to_string(),
                         message: "503".to_string(),
@@ -304,8 +326,10 @@ pub(super) async fn do_send_batch(
             worker_idx: None,
             code: "Error".to_string(),
             message: "all workers have exited".to_string(),
+            retryable: true,
             single: Some((
                 pb::SingleResponse {
+                    error_origin: None,
                     status: Some(pb::Status {
                         code: "Error".to_string(),
                         message: "503".to_string(),
@@ -434,10 +458,68 @@ pub(super) async fn do_send_batch(
     // Single timeout layer: the configured request_timeout is passed down to
     // the ZMQ wait itself, so it is the real effective bound (previously the
     // outer wrapper raced a hardcoded inner timeout and the shorter one won).
-    let result = if request_timeout > Duration::ZERO {
-        zmq_client.send_with_timeout(request, request_timeout).await
+    let send_fut = async {
+        if request_timeout > Duration::ZERO {
+            zmq_client.send_with_timeout(request, request_timeout).await
+        } else {
+            zmq_client.send(request).await
+        }
+    };
+    // Race the send against the batch items' cancellation tokens so a
+    // cancelled item tells the worker to stop instead of burning compute for
+    // a dead waiter. The send future is NOT abandoned until every item is
+    // gone: batchmates still waiting need their responses from this same
+    // reply frame. With no tokens the path is the plain direct await.
+    let has_tokens = batch.iter().any(|item| item.cancellation.is_some());
+    let result = if !has_tokens {
+        send_fut.await
     } else {
-        zmq_client.send(request).await
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut fired: FuturesUnordered<_> = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                item.cancellation.clone().map(|token| async move {
+                    token.cancelled_owned().await;
+                    idx
+                })
+            })
+            .collect();
+        tokio::pin!(send_fut);
+        loop {
+            tokio::select! {
+                result = &mut send_fut => break result,
+                Some(idx) = fired.next() => {
+                    zmq_client.cancel(&batch[idx].uid, "client_cancel");
+                    if batch.iter().all(QueueItem::is_abandoned) {
+                        // Nobody can receive the reply: tell the worker to
+                        // stop every item (the token that woke us is not
+                        // necessarily the only one already closed), then drop
+                        // the send future (the actor reaps the pending slot)
+                        // instead of holding a worker slot for a dead batch.
+                        for item in batch.iter() {
+                            zmq_client.cancel(&item.uid, "client_cancel");
+                        }
+                        if !all_warmup {
+                            prometheus::observe_inference_duration(
+                                model_name,
+                                version,
+                                send_start.elapsed().as_secs_f64(),
+                            );
+                        }
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        return Err(BatchError {
+                            worker_idx: Some(worker_idx),
+                            code: "Error".to_string(),
+                            message: "all batch items abandoned".to_string(),
+                            retryable: true,
+                            single: None,
+                        });
+                    }
+                }
+            }
+        }
     };
     if !all_warmup {
         prometheus::observe_inference_duration(
@@ -457,6 +539,23 @@ pub(super) async fn do_send_batch(
             // count the aggregate N times).
             match resp.payload {
                 Some(pb::response::Payload::Batch(batch_resp)) => {
+                    // Only a worker-origin (or legacy origin-less) failed item
+                    // is evidence the worker is sick. A model/internal/cancel
+                    // item is the request's outcome, so a batch of those keeps
+                    // the worker healthy even though not every item succeeded.
+                    let worker_failure = batch.iter().any(|queue_item| {
+                        match batch_resp
+                            .items
+                            .iter()
+                            .find(|item| item.uid == queue_item.uid)
+                        {
+                            None => true,
+                            Some(item) => {
+                                crate::worker::protocol::status_is_error(item.status.as_ref())
+                                    && matches!(item.error_origin.as_deref(), None | Some("worker"))
+                            }
+                        }
+                    });
                     let all_ok =
                         deliver_batch_responses(&mut *batch, batch_resp, resp.metrics, &|m| {
                             if !all_warmup {
@@ -466,25 +565,52 @@ pub(super) async fn do_send_batch(
 
                     inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                     update_worker_saturation(model_name, version, inflight);
-                    if all_ok {
-                        outlier.record_success(worker_idx);
-                        debug!(model = %model_name, version = %version, worker_idx = worker_idx, "batch ok");
-                        Ok(worker_idx)
-                    } else {
+                    if worker_failure {
                         if outlier.record_error(worker_idx) {
                             prometheus::inc_worker_ejection(model_name, version);
                         }
-                        // Per-item responses (real errors included) were
-                        // already delivered above — nothing left to retry.
-                        Err(BatchError {
-                            worker_idx: Some(worker_idx),
-                            code: "Error".to_string(),
-                            message: "one or more batch items failed".to_string(),
-                            single: None,
-                        })
+                        debug!(
+                            model = %model_name,
+                            version = %version,
+                            worker_idx = worker_idx,
+                            all_ok,
+                            "batch delivered with worker-origin failures"
+                        );
+                    } else {
+                        outlier.record_success(worker_idx);
+                        debug!(
+                            model = %model_name,
+                            version = %version,
+                            worker_idx = worker_idx,
+                            all_ok,
+                            "batch delivered"
+                        );
                     }
+                    // Per-item responses (real errors included) were already
+                    // delivered above — every item is settled, so no retry.
+                    Ok(worker_idx)
                 }
                 Some(pb::response::Payload::Single(single_resp)) => {
+                    // A worker that answers an N-item batch with a single
+                    // response has violated the batch contract. Popping one
+                    // item would silently deliver another item's response and
+                    // drop the rest, so reject the whole reply: the items stay
+                    // in the batch for a retry and the worker is scored.
+                    if batch.len() > 1 {
+                        inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
+                        update_worker_saturation(model_name, version, inflight);
+                        if outlier.record_error(worker_idx) {
+                            prometheus::inc_worker_ejection(model_name, version);
+                        }
+                        return Err(BatchError {
+                            worker_idx: Some(worker_idx),
+                            code: "Error".to_string(),
+                            message: "worker answered a multi-item batch with a single response"
+                                .to_string(),
+                            retryable: true,
+                            single: None,
+                        });
+                    }
                     let is_error =
                         crate::worker::protocol::status_is_error(single_resp.status.as_ref());
                     if is_error && (400..500).contains(&single_resp.status_code) {
@@ -507,22 +633,36 @@ pub(super) async fn do_send_batch(
                             worker_idx: Some(worker_idx),
                             code: "Error".to_string(),
                             message: "request-level error".to_string(),
+                            retryable: false,
                             single: None,
                         })
                     } else if is_error {
-                        // Worker-level failure: keep the item for retry on
-                        // another worker, carrying the worker's real response
-                        // for verbatim delivery if retries are exhausted.
+                        // Keep the item for a possible retry on another worker,
+                        // carrying the worker's real response for verbatim
+                        // delivery if retries are exhausted or skipped.
+                        let origin = single_resp.error_origin.as_deref();
+                        let worker_fault = matches!(origin, None | Some("worker"));
+                        // Author-declared transient statuses keep the retry
+                        // table; every other model/internal/cancel outcome is
+                        // deterministic for this request and fails fast.
+                        let retryable = match origin {
+                            Some("model") => {
+                                matches!(single_resp.status_code, 429 | 502 | 503 | 504)
+                            }
+                            Some("internal") | Some("cancel") => false,
+                            _ => true,
+                        };
                         let st = single_resp.status.clone().unwrap_or_default();
                         inflight[worker_idx].fetch_sub(1, Ordering::Relaxed);
                         update_worker_saturation(model_name, version, inflight);
-                        if outlier.record_error(worker_idx) {
+                        if worker_fault && outlier.record_error(worker_idx) {
                             prometheus::inc_worker_ejection(model_name, version);
                         }
                         Err(BatchError {
                             worker_idx: Some(worker_idx),
                             code: st.code,
                             message: st.message,
+                            retryable,
                             single: Some((single_resp, resp.metrics)),
                         })
                     } else {
@@ -560,6 +700,7 @@ pub(super) async fn do_send_batch(
                         worker_idx: Some(worker_idx),
                         code: "Error".to_string(),
                         message: "unexpected response type".to_string(),
+                        retryable: true,
                         single: None,
                     })
                 }
@@ -580,6 +721,7 @@ pub(super) async fn do_send_batch(
                     "request timeout".to_string(),
                     Some((
                         pb::SingleResponse {
+                            error_origin: None,
                             status: Some(pb::Status {
                                 code: "Error".to_string(),
                                 message: "504".to_string(),
@@ -602,6 +744,7 @@ pub(super) async fn do_send_batch(
                 worker_idx: Some(worker_idx),
                 code,
                 message,
+                retryable: true,
                 single,
             })
         }
@@ -722,6 +865,12 @@ pub(super) async fn send_batch_with_retry(
             Err(e) => {
                 if batch.is_empty() {
                     return; // per-item responses already delivered — nothing to retry
+                }
+                if !e.retryable {
+                    // A deterministic failure (model/internal/cancel) would
+                    // fail identically elsewhere; retrying only burns compute.
+                    fail_batch_items(&mut batch, &e);
+                    return;
                 }
                 // Only a real worker failure excludes that worker from the
                 // retry routing; synthetic routing errors name no worker and

@@ -714,3 +714,66 @@ class TestChildPoolWithChildEntry:
             assert [p.pid for p in pool.procs] == pids  # reused, not re-spawned
         finally:
             pool.close()
+
+
+# ---------------------------------------------------------------------------
+# ChildPool: a silently dead worker must not block the parent forever
+# ---------------------------------------------------------------------------
+
+def _die_entry(payload):
+    """Child that dies without queueing an outcome (OOM/SIGKILL shape)."""
+    import os
+    os._exit(1)
+
+
+def _ignore_sigterm_entry(payload):
+    """Child that ignores SIGTERM, forcing the pool's SIGKILL fallback."""
+    import os
+    import signal
+    import time
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(payload["ready"], "w") as fh:
+        fh.write("ready")
+    time.sleep(60)
+    return "never"
+
+
+class TestChildPoolCrashDetection:
+    def test_run_without_timeout_returns_after_worker_death(self):
+        pool = ChildPool(_die_entry, 1)
+        started = _time.monotonic()
+        try:
+            outcomes = pool.run([("x", {})], timeout_secs=None)
+        finally:
+            pool.close()
+        elapsed = _time.monotonic() - started
+
+        assert elapsed < 10, f"run blocked for {elapsed:.1f}s on a dead worker"
+        assert outcomes[0].result is None
+        assert "exited without producing a result" in outcomes[0].crash
+        assert pool._closed
+        with pytest.raises(RuntimeError, match="closed"):
+            pool.run([("y", {})], timeout_secs=None)
+
+    def test_terminate_kills_sigterm_unresponsive_worker(self, tmp_path):
+        ready = tmp_path / "ready"
+        pool = ChildPool(_ignore_sigterm_entry, 1)
+        try:
+            pool.task_q.put((999, {"ready": str(ready)}, {}))
+            deadline = _time.monotonic() + 10
+            while not ready.exists() and _time.monotonic() < deadline:
+                _time.sleep(0.01)
+            assert ready.exists(), "worker never reached its task"
+
+            started = _time.monotonic()
+            pool._terminate()
+            elapsed = _time.monotonic() - started
+
+            assert elapsed < 10
+            assert all(not p.is_alive() for p in pool.procs)
+        finally:
+            for p in pool.procs:
+                if p.is_alive():
+                    p.kill()
+                    p.join(1)

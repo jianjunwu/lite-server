@@ -71,10 +71,29 @@ async fn access_log_middleware(
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().chars().take(64).collect::<String>());
+    // Correlation ids live in the request extensions (filled by the outer
+    // observability/context stack). The trace id is only present when OTel is
+    // enabled; empty otherwise, so shippers never see a bogus all-zero id.
+    let (request_id, trace_id) = request
+        .extensions()
+        .get::<crate::request_context::RequestContext>()
+        .map(|cx| {
+            (
+                cx.request_id.as_str().to_string(),
+                crate::telemetry::trace_id_str(&cx.trace_cx),
+            )
+        })
+        .unwrap_or_default();
+    let version = resolved.clone().unwrap_or_default();
+    let route = crate::access_control::route_template(&path);
     let start = Instant::now();
     let response = next.run(request).await;
     info!(
         model = %model,
+        version = %version,
+        request_id = %request_id,
+        trace_id = %trace_id,
+        route,
         method = %method,
         path = %path,
         status = response.status().as_u16(),
@@ -109,23 +128,26 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         .route("/v2", get(v2_server_metadata_handler))
         .route("/v2/health/live", get(livez_handler))
         .route("/v2/health/ready", get(readyz_handler))
-        .route("/v2/models/:model_name", get(model_metadata_handler).delete(delete_model_handler))
-        .route("/v2/models/:model_name/versions/:version", get(model_metadata_version_handler))
+        .route("/v2/models/{model_name}", get(model_metadata_handler).delete(delete_model_handler))
+        .route("/v2/models/{model_name}/versions/{version}", get(model_metadata_version_handler))
         // Admin: list models
         .route("/v2/models", get(list_models_handler))
         // Admin: list versions
-        .route("/v2/models/:model_name/versions", get(list_versions_handler))
+        .route("/v2/models/{model_name}/versions", get(list_versions_handler))
         // Admin: model ready check
-        .route("/v2/models/:model_name/ready", get(model_ready_handler))
-        .route("/v2/models/:model_name/versions/:version/ready", get(model_ready_version_handler))
+        .route("/v2/models/{model_name}/ready", get(model_ready_handler))
+        .route("/v2/models/{model_name}/versions/{version}/ready", get(model_ready_version_handler))
         // Admin: model health (per-worker status)
-        .route("/v2/models/:model_name/health", get(model_health_handler))
-        .route("/v2/models/:model_name/versions/:version/health", get(model_health_version_handler))
+        .route("/v2/models/{model_name}/health", get(model_health_handler))
+        .route("/v2/models/{model_name}/versions/{version}/health", get(model_health_version_handler))
+        // Admin: bounded worker stderr tail (Python and Rust-native workers
+        // share the engine's stderr capture).
+        .route("/v2/models/{model_name}/versions/{version}/logs", get(model_version_logs_handler))
         // Admin: Triton model statistics (all loaded versions / one version).
         // `stats` is a reserved built-in segment: a same-named custom @route
         // is shadowed, exactly like the built-in dataplane tails.
-        .route("/v2/models/:model_name/stats", get(model_stats_handler))
-        .route("/v2/models/:model_name/versions/:version/stats", get(model_stats_version_handler))
+        .route("/v2/models/{model_name}/stats", get(model_stats_handler))
+        .route("/v2/models/{model_name}/versions/{version}/stats", get(model_stats_version_handler))
         // Admin: repository index
         .route("/v2/repository/index", post(repository_index_handler))
         // Admin: config↔disk drift report (read-only)
@@ -133,56 +155,56 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // Admin: load (bare aliases the active version; the old silent default
         // of version 1 was replaced by alias resolution to the active version
         // and is not restored)
-        .route("/v2/repository/models/:model_name/load", post(bare_load_model_handler))
-        .route("/v2/repository/models/:model_name/versions/:version/load", post(load_model_handler))
+        .route("/v2/repository/models/{model_name}/load", post(bare_load_model_handler))
+        .route("/v2/repository/models/{model_name}/versions/{version}/load", post(load_model_handler))
         // Admin: unload (bare = active version; versioned = explicit)
-        .route("/v2/repository/models/:model_name/unload", post(unload_model_handler))
-        .route("/v2/repository/models/:model_name/versions/:version/unload", post(unload_version_handler))
+        .route("/v2/repository/models/{model_name}/unload", post(unload_model_handler))
+        .route("/v2/repository/models/{model_name}/versions/{version}/unload", post(unload_version_handler))
         // Admin: reload (bare = active version; versioned = explicit)
-        .route("/v2/models/:model_name/reload", post(reload_model_handler))
-        .route("/v2/models/:model_name/versions/:version/reload", post(reload_version_handler))
+        .route("/v2/models/{model_name}/reload", post(reload_model_handler))
+        .route("/v2/models/{model_name}/versions/{version}/reload", post(reload_version_handler))
         // Admin: upload/download/list files
         // Artifact uploads are gated by `server.max_upload_bytes`
         // (default None = unlimited), NOT by the inference body cap —
-        // axum 0.7.9's Multipart consumes DefaultBodyLimit, so the upload
+        // axum's Multipart consumes DefaultBodyLimit, so the upload
         // routes opt out explicitly (fields stream to staging, RAM is
         // bounded without the body limit).
-        .route("/v2/repository/models/:model_name/versions/:version/upload",
+        .route("/v2/repository/models/{model_name}/versions/{version}/upload",
             post(upload_model_handler).route_layer(axum::extract::DefaultBodyLimit::disable()))
-        .route("/v2/repository/models/:model_name/versions/:version/download", get(download_model_handler))
-        .route("/v2/repository/models/:model_name/versions/:version/files", get(list_files_handler))
+        .route("/v2/repository/models/{model_name}/versions/{version}/download", get(download_model_handler))
+        .route("/v2/repository/models/{model_name}/versions/{version}/files", get(list_files_handler))
         // Admin: resumable chunked upload sessions (>1GiB files). Chunk PUT
         // bodies stream to disk like the multipart upload — the global body
         // cap is disabled on that route only (the handler enforces the
         // per-chunk size itself); session control messages stay JSON-small.
-        .route("/v2/repository/models/:model_name/versions/:version/upload-sessions",
+        .route("/v2/repository/models/{model_name}/versions/{version}/upload-sessions",
             post(create_upload_session))
-        .route("/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id",
+        .route("/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}",
             get(get_upload_session).delete(delete_upload_session))
-        .route("/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id/complete",
+        .route("/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}/complete",
             post(complete_upload_session))
-        .route("/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id/files/:file_index/chunks/:chunk_index",
+        .route("/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}/files/{file_index}/chunks/{chunk_index}",
             put(put_session_chunk).route_layer(axum::extract::DefaultBodyLimit::disable()))
         // Admin: model-level upload (.lma only — version from manifest)
-        .route("/v2/repository/models/:model_name/upload",
+        .route("/v2/repository/models/{model_name}/upload",
             post(upload_model_package_handler).route_layer(axum::extract::DefaultBodyLimit::disable()))
         // Admin: model-level download (bare = active version)
-        .route("/v2/repository/models/:model_name/download", get(download_model_package_handler))
+        .route("/v2/repository/models/{model_name}/download", get(download_model_package_handler))
         // Admin: delete version
-        .route("/v2/models/:model_name/versions/:version", delete(delete_version_handler))
+        .route("/v2/models/{model_name}/versions/{version}", delete(delete_version_handler))
         // Admin: batch retire — same path as list versions, DELETE method
-        .route("/v2/models/:model_name/versions", delete(delete_versions_handler))
+        .route("/v2/models/{model_name}/versions", delete(delete_versions_handler))
         // Admin: activate version
-        .route("/v2/models/:model_name/versions/:version/activate", post(activate_version_handler))
+        .route("/v2/models/{model_name}/versions/{version}/activate", post(activate_version_handler))
         // Admin: model version config read and merge-patch write
-        .route("/v2/models/:model_name/versions/:version/config",
+        .route("/v2/models/{model_name}/versions/{version}/config",
             get(model_version_config_handler).patch(model_version_config_patch_handler))
         // Admin: unversioned config read resolves the ACTIVE version — a
         // deliberate deviation from Triton's highest-numbered rule
         // (docs/protocol.md ④). `config` is a reserved built-in tail: a
         // same-named custom @route is shadowed, as on the versioned path.
         // No unversioned PATCH — writes name their version explicitly.
-        .route("/v2/models/:model_name/config", get(model_config_active_handler))
+        .route("/v2/models/{model_name}/config", get(model_config_active_handler))
         // Admin: effective server config read with source labels. No
         // model segment → access_log_target None → classify_http_path Admin
         // (fail-closed to loopback when access_control is unconfigured).
@@ -192,7 +214,7 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
         // fail-closed default and the cross-site CSRF guard apply.
         .route("/v2/logging", get(logging_get_handler).post(logging_post_handler))
         // Admin: weighted/canary routing weights
-        .route("/v2/models/:model_name/routing", put(set_routing_handler));
+        .route("/v2/models/{model_name}/routing", put(set_routing_handler));
 
     // The inference data plane (infer/generate, SSE/WS/h2 streaming, /v1/*)
     // is NOT static here: the codecs declare it and `protocol::mount` below
@@ -206,9 +228,12 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
     if features.timeline {
         router = router
             .route("/metrics/timeline", get(timeline_handler))
-            .route("/metrics/timeline/:model_name", get(timeline_model_handler))
             .route(
-                "/metrics/timeline/:model_name/versions/:version",
+                "/metrics/timeline/{model_name}",
+                get(timeline_model_handler),
+            )
+            .route(
+                "/metrics/timeline/{model_name}/versions/{version}",
                 get(timeline_model_version_handler),
             );
     }
@@ -220,13 +245,13 @@ pub fn create_routes(shared: Arc<AppState>) -> Router {
     }
     if features.version_compare {
         router = router.route(
-            "/v2/models/:model_name/compare",
+            "/v2/models/{model_name}/compare",
             get(compare_versions_handler),
         );
     }
     // Custom @route dispatch is handled by the fallback handler
     // (see http::route_fallback): exact system leaves above are matched by
-    // axum; any other `/v2/models/:m/<tail>` path falls through to it and is
+    // axum; any other `/v2/models/{m}/<tail>` path falls through to it and is
     // matched against the model version's declared routes. (A catch-all
     // `/{*tail}` route is rejected by matchit because `:model_name` already
     // has deeper registered children.)

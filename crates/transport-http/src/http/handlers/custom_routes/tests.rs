@@ -478,6 +478,7 @@ async fn route_stream_releases_its_guards_when_the_client_stops_reading() {
         None,
         // A short idle so the test does not wait 300s.
         Some(std::time::Duration::from_millis(200)),
+        None,
         std::sync::Arc::new(crate::callback::CallbackRunner::new()),
         crate::callback::InferenceContext {
             model_name: "m".to_string(),
@@ -608,6 +609,7 @@ async fn route_stream_sends_cancel_when_response_body_dropped() {
     let resp = build_route_stream_http_response(
         start,
         chunk_rx,
+        None,
         None,
         None,
         std::sync::Arc::new(crate::callback::CallbackRunner::new()),

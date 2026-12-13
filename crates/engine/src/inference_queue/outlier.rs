@@ -5,6 +5,13 @@ use tracing::info;
 
 // ===== Outlier Detection (inspired by Envoy) =====
 
+/// Floor for the half-open probe claim's lifetime. A probe is a single
+/// request; the deadline is a safety valve for a lost/cancelled probe, so it
+/// tracks the current backoff but never collapses to zero (a small or
+/// zero ejection timeout would otherwise let every concurrent caller reclaim
+/// the probe immediately).
+const MIN_HALF_OPEN_PROBE_WINDOW: Duration = Duration::from_secs(1);
+
 /// Per-worker ejection state.
 pub(super) struct EjectedWorker {
     ejected_at: Instant,
@@ -12,6 +19,12 @@ pub(super) struct EjectedWorker {
     /// elapsed, trial allowed — one failure re-opens with a longer backoff, one
     /// success closes and resets the series).
     half_open: bool,
+    /// Deadline of the single in-flight half-open probe. `Some` while the
+    /// caller that won the probe is still holding it; `None` in Open state and
+    /// after record_success/record_error. Once the deadline expires the claim
+    /// is reclaimable so a cancelled or lost probe cannot wedge the slot
+    /// ejected forever.
+    probe_deadline: Option<Instant>,
 }
 
 /// Per-worker outlier detection tracking.
@@ -26,6 +39,10 @@ pub(super) struct WorkerOutlier {
     /// whole point is bounding kill+respawn loops across replacements; only a
     /// demonstrated-healthy worker (record_success) ends the streak.
     consecutive_kills: AtomicUsize,
+    /// When the slot was last health-killed. Past the consecutive-kill cap
+    /// this gates the slow retry; a successful probe clears it with the
+    /// streak.
+    last_kill: Mutex<Option<Instant>>,
     /// Process liveness (set by the worker monitor on Crash/Killed). Unlike
     /// ejection this NEVER time-recovers: a dead process stays unroutable
     /// until `reset` (its replacement has spawned). Kept separate from the
@@ -122,6 +139,7 @@ impl OutlierState {
                     ejection_series: AtomicUsize::new(0),
                     ejected: Mutex::new(None),
                     consecutive_kills: AtomicUsize::new(0),
+                    last_kill: Mutex::new(None),
                     dead: AtomicBool::new(false),
                     recycling: AtomicBool::new(false),
                     stream_inflight: AtomicUsize::new(0),
@@ -148,19 +166,35 @@ impl OutlierState {
             .min(self.max_ejection_time)
     }
 
+    /// How long the single half-open probe may hold its claim before another
+    /// caller may reclaim it. Mirrors the current backoff with a floor.
+    fn half_open_probe_window(&self, series: usize) -> Duration {
+        self.backoff(series).max(MIN_HALF_OPEN_PROBE_WINDOW)
+    }
+
     /// Record a successful request — reset consecutive error count. A success
     /// while half-open closes the circuit: ejection cleared AND the backoff
     /// series reset, so the next ejection starts from the base timeout again.
+    /// An Open slot whose backoff has elapsed is likewise a trial that just
+    /// succeeded (the active health probe reaches it without claiming), so it
+    /// closes too; a success before the backoff elapsed leaves the ejection
+    /// in place.
     pub fn record_success(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_errors.store(0, Ordering::Relaxed);
-            // A healthy probe ends the kill streak.
+            // A healthy probe ends the kill streak and the slow-retry cooldown.
             w.consecutive_kills.store(0, Ordering::Relaxed);
+            *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, Some(ref e) if e.half_open) {
+            let series = w.ejection_series.load(Ordering::Relaxed);
+            let closes = match *guard {
+                Some(ref e) => e.half_open || e.ejected_at.elapsed() >= self.backoff(series),
+                None => false,
+            };
+            if closes {
                 *guard = None;
                 w.ejection_series.store(0, Ordering::Relaxed);
-                info!("Worker {worker_idx} circuit closed after a successful half-open probe");
+                info!("Worker {worker_idx} circuit closed after a successful probe");
             }
         }
     }
@@ -182,11 +216,21 @@ impl OutlierState {
             .unwrap_or(0)
     }
 
-    /// Count a kill escalation (see consecutive_kills for the reset rule).
+    /// Count a kill escalation (see consecutive_kills for the reset rule) and
+    /// stamp its time for the slow-retry gate.
     pub fn record_kill(&self, worker_idx: usize) {
         if let Some(w) = self.workers.get(worker_idx) {
             w.consecutive_kills.fetch_add(1, Ordering::Relaxed);
+            *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
+    }
+
+    /// Time of the slot's last health kill (`None` before the first kill or
+    /// after a successful probe cleared the streak).
+    pub fn last_kill(&self, worker_idx: usize) -> Option<Instant> {
+        self.workers
+            .get(worker_idx)
+            .and_then(|w| *w.last_kill.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Zero the consecutive error count without touching ejection state.
@@ -359,6 +403,7 @@ impl OutlierState {
         *guard = Some(EjectedWorker {
             ejected_at: Instant::now(),
             half_open: false,
+            probe_deadline: None,
         });
         info!(
             "Worker {worker_idx} force-ejected (series {series}, backoff {:?})",
@@ -413,23 +458,31 @@ impl OutlierState {
         };
         {
             let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, Some(ref e) if e.half_open) {
+            let series = w.ejection_series.load(Ordering::Relaxed);
+            let reopen = match *guard {
+                // A failed half-open probe, or a failed trial on an Open slot
+                // whose backoff elapsed (the active health probe sends without
+                // claiming), re-opens immediately with a longer backoff.
+                Some(ref e) => e.half_open || e.ejected_at.elapsed() >= self.backoff(series),
+                None => false,
+            };
+            if reopen {
                 let series = w.ejection_series.fetch_add(1, Ordering::Relaxed) + 1;
                 *guard = Some(EjectedWorker {
                     ejected_at: Instant::now(),
                     half_open: false,
+                    probe_deadline: None,
                 });
                 w.consecutive_errors.store(0, Ordering::Relaxed);
                 info!(
-                    "Worker {worker_idx} circuit re-opened after a failed half-open probe \
+                    "Worker {worker_idx} circuit re-opened after a failed probe \
                      (series {series}, backoff {:?})",
                     self.backoff(series)
                 );
                 return true;
             }
-            // An Open worker is not picked normally (only reachable via the
-            // all-ejected fallback) — failures only count and do not change
-            // the existing ejection.
+            // An Open worker before its backoff is not a trial — failures
+            // only count and do not change the existing ejection.
             if guard.is_some() {
                 w.consecutive_errors.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -471,6 +524,7 @@ impl OutlierState {
             *guard = Some(EjectedWorker {
                 ejected_at: Instant::now(),
                 half_open: false,
+                probe_deadline: None,
             });
             info!(
                 "Worker {worker_idx} ejected after {} consecutive errors (series {series}, backoff {:?})",
@@ -482,35 +536,103 @@ impl OutlierState {
         false
     }
 
-    /// Check if a worker is currently ejected, recovering if ejection time has passed.
+    /// Is the worker currently unable to take a request because its circuit is
+    /// open? Pure: it never transitions state and never claims a probe.
     ///
-    /// Circuit semantics: Open past its backoff → HalfOpen (returns false =
-    /// trial allowed, error count reset so the trial counts independently);
-    /// HalfOpen returns false (trial in flight); Open before expiry → true.
-    /// HalfOpen is not recovery — record_success/record_error decides.
+    /// None/closed → false. HalfOpen → false: the slot admits its single probe
+    /// (or a probe is in flight) and the dispatch path decides with
+    /// [`Self::try_claim_dispatch`]. Open before its backoff elapsed → true;
+    /// Open past it → false (a trial is allowed, subject to the claim).
+    ///
+    /// Keeping this pure matters because it is also the validation predicate
+    /// for direct pins at submit and for status display; those reads must not
+    /// consume the one probe the dispatch path is about to send.
     pub fn is_ejected(&self, worker_idx: usize) -> bool {
         let w = match self.workers.get(worker_idx) {
             Some(w) => w,
             None => return false,
         };
-        let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
             None => false,
             Some(ref e) if e.half_open => false,
             Some(ref e) => {
                 let series = w.ejection_series.load(Ordering::Relaxed);
-                if e.ejected_at.elapsed() >= self.backoff(series) {
+                e.ejected_at.elapsed() < self.backoff(series)
+            }
+        }
+    }
+
+    /// Alias of the pure [`Self::is_ejected`] for status/readiness callers:
+    /// an observed read must never claim the single half-open probe. Claiming
+    /// is only for callers that are about to send a request.
+    pub fn is_ejected_observed(&self, worker_idx: usize) -> bool {
+        self.is_ejected(worker_idx)
+    }
+
+    /// Observe-only variant of [`Self::is_usable`] (never claims a probe).
+    pub fn is_usable_observed(&self, worker_idx: usize) -> bool {
+        !self.is_ejected_observed(worker_idx) && !self.is_dead(worker_idx)
+    }
+
+    /// Claim the single dispatch slot for a worker the caller is about to
+    /// send to. Returns whether THIS caller may dispatch.
+    ///
+    /// - closed → true (nothing to claim);
+    /// - Open past its backoff → transition to HalfOpen and claim: true;
+    /// - Open before its backoff → false;
+    /// - HalfOpen unclaimed, or with an expired (lost/cancelled) probe claim
+    ///   → claim/reclaim: true;
+    /// - HalfOpen with a live probe claim → false (one probe at a time).
+    ///
+    /// A losing caller must re-pick or wait rather than send, otherwise a
+    /// recovering worker receives the whole concurrent burst at once. The
+    /// deadline is the safety valve: a probe that is never recorded
+    /// (cancelled request, dropped future) becomes reclaimable.
+    pub fn try_claim_dispatch(&self, worker_idx: usize) -> bool {
+        let w = match self.workers.get(worker_idx) {
+            Some(w) => w,
+            None => return true,
+        };
+        let mut guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            None => true,
+            Some(ref e) if e.half_open => match e.probe_deadline {
+                Some(deadline) if Instant::now() < deadline => false,
+                _ => {
+                    let series = w.ejection_series.load(Ordering::Relaxed);
+                    let deadline = Instant::now() + self.half_open_probe_window(series);
                     *guard = Some(EjectedWorker {
                         ejected_at: e.ejected_at,
                         half_open: true,
+                        probe_deadline: Some(deadline),
                     });
-                    w.consecutive_errors.store(0, Ordering::Relaxed);
-                    false
-                } else {
                     true
                 }
+            },
+            Some(ref e) => {
+                let series = w.ejection_series.load(Ordering::Relaxed);
+                if e.ejected_at.elapsed() < self.backoff(series) {
+                    return false;
+                }
+                let deadline = Instant::now() + self.half_open_probe_window(series);
+                *guard = Some(EjectedWorker {
+                    ejected_at: e.ejected_at,
+                    half_open: true,
+                    probe_deadline: Some(deadline),
+                });
+                w.consecutive_errors.store(0, Ordering::Relaxed);
+                true
             }
         }
+    }
+
+    /// Test-only: the current half-open probe deadline, if a probe is claimed.
+    #[cfg(test)]
+    pub(super) fn probe_deadline(&self, worker_idx: usize) -> Option<Instant> {
+        let w = self.workers.get(worker_idx)?;
+        let guard = w.ejected.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|e| e.probe_deadline)
     }
 
     /// Count currently active (non-ejected) workers.

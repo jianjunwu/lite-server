@@ -99,3 +99,73 @@ async fn route_stream_cancel_stops_iteration_and_closes_once_with_cancel() {
         }
     }
 }
+
+/// A route call runs in its own task while a StreamCancel is handled inline
+/// by the receive loop, so the cancel can land before the route task
+/// registers the uid. The socket thread marks the route call in flight; the
+/// cancel must reach that mark and the handler must never run.
+#[tokio::test]
+async fn cancel_before_route_registration_never_runs_the_handler() {
+    let h = hooked_harness(&["a"]);
+    let uid = "route-race";
+    h.state.enqueue_stream_action(&pb::Request {
+        uid: uid.to_string(),
+        meta: None,
+        payload: Some(pb::request::Payload::RouteCall(pb::SingleRequest {
+            data: Bytes::from_static(b"{}"),
+        })),
+    });
+    h.state
+        .handle_stream(
+            pb::StreamRequest {
+                stream_id: uid.to_string(),
+                action: Some(pb::stream_request::Action::Cancel(pb::StreamCancel {
+                    grace_ms: None,
+                    reason: None,
+                })),
+            },
+            &h.outbound,
+        )
+        .await;
+
+    let outcome = h
+        .state
+        .handle_route(
+            uid.to_string(),
+            Some(&route_meta("GET", "/probe/echo", &[])),
+            pb::SingleRequest {
+                data: Bytes::from_static(b"{}"),
+            },
+            &h.outbound,
+        )
+        .await;
+
+    assert!(matches!(outcome, Outcome::Consumed));
+    assert_eq!(
+        recorded_route(&h.events),
+        Vec::<String>::new(),
+        "a cancel that beat the registration must not run callbacks or the handler"
+    );
+    assert!(
+        h.state
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(
+        h.state
+            .opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(
+        h.state
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    assert!(h.frames.try_recv().is_err(), "the cancelled route must stay silent");
+}

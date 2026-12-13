@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { InstanceDetailPage } from '../pages/InstanceDetailPage';
+import type { RepositoryDriftResponse } from '../api/types';
 
 const timelineAllSpy = vi.fn((..._args: unknown[]) => ({
   data: { snapshots: [] as unknown[] },
@@ -16,6 +17,13 @@ const acceleratorSpy = vi.fn((..._args: unknown[]) => ({
   data: null,
   isLoading: false,
   error: null,
+  refetch: vi.fn(),
+}));
+let mockDrift: RepositoryDriftResponse | undefined;
+const driftSpy = vi.fn((..._args: unknown[]) => ({
+  data: mockDrift,
+  isLoading: false,
+  isError: false,
   refetch: vi.fn(),
 }));
 let mockModels: { models: { name: string; version: string; status: string; model_type: string; workers: number }[] } = {
@@ -38,6 +46,7 @@ vi.mock('../api/hooks', () => ({
   useServerInfo: () => ({ data: { version: '0.9.0', loaded_models: [] }, isError: false }),
   useModels: () => ({ data: mockModels, isLoading: false }),
   useHealthSummary: () => ({ data: mockHealth, isLoading: false, isError: false }),
+  useRepositoryDrift: (...args: unknown[]) => driftSpy(...args),
   useTimelineAll: (...args: unknown[]) => timelineAllSpy(...args),
   useAcceleratorMetrics: (...args: unknown[]) => acceleratorSpy(...args),
   useInstanceName: () => 'Prod',
@@ -61,8 +70,11 @@ vi.mock('../context/AuthContext', async (importOriginal) => {
   };
 });
 
+const serverConfigSpy = vi.hoisted(() =>
+  vi.fn((..._args: unknown[]) => ({ data: undefined, isLoading: false, isError: true })),
+);
 vi.mock('../api/config', () => ({
-  useServerConfig: () => ({ data: undefined, isLoading: false, isError: true }),
+  useServerConfig: (...args: unknown[]) => serverConfigSpy(...args),
 }));
 
 vi.mock('../context/ThemeModeContext', () => ({
@@ -96,9 +108,12 @@ function renderPage() {
 beforeEach(() => {
   timelineAllSpy.mockClear();
   acceleratorSpy.mockClear();
+  driftSpy.mockClear();
+  serverConfigSpy.mockClear();
   uploadProps.mockClear();
   mockModels = { models: [] };
   mockHealth = { status: 'ready', models: [] };
+  mockDrift = undefined;
 });
 
 afterEach(() => {
@@ -122,6 +137,19 @@ describe('InstanceDetailPage accelerator tab polling', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
     expect(lastAcceleratorActive()).toBe(false);
+  });
+});
+
+describe('InstanceDetailPage config tab polling', () => {
+  it('should_poll_server_config_only_while_the_config_tab_is_active', () => {
+    renderPage();
+    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    const onConfig = serverConfigSpy.mock.calls.at(-1);
+    expect(onConfig?.[1]).not.toBe(false);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
+    const offConfig = serverConfigSpy.mock.calls.at(-1);
+    expect(offConfig?.[1]).toBe(false);
   });
 });
 
@@ -216,5 +244,36 @@ describe('InstanceDetailPage overview timeline', () => {
     expect(lastCall?.open).toBe(true);
     expect(lastCall?.existingModels).toEqual(['echo']);
     expect(lastCall?.model).toBeUndefined();
+  });
+});
+
+describe('InstanceDetailPage repository drift', () => {
+  it('should_show_drift_counts_and_model_version_rows', () => {
+    mockDrift = {
+      configured_missing: [{ model: 'echo', version: 'v2' }],
+      on_disk_unconfigured: [
+        { model: 'ghost', version: 'v9', size_bytes: 2 * 1024 * 1024, ensemble_referenced: true },
+      ],
+    };
+    renderPage();
+    expect(screen.getByText('Repository drift')).toBeTruthy();
+    // The label appears on both the count tile and the section heading.
+    expect(screen.getAllByText('Configured but missing on disk').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('On disk but unconfigured').length).toBeGreaterThan(0);
+    expect(screen.getByText('echo / v2')).toBeTruthy();
+    expect(screen.getByText('ghost / v9')).toBeTruthy();
+    expect(screen.getByText('in ensemble')).toBeTruthy();
+    expect(screen.getByText('2.0 MB')).toBeTruthy();
+  });
+
+  it('should_show_an_in_sync_empty_state_when_both_lists_are_empty', () => {
+    mockDrift = { configured_missing: [], on_disk_unconfigured: [] };
+    renderPage();
+    expect(screen.getByText('Configuration and the on-disk repository are in sync.')).toBeTruthy();
+  });
+
+  it('should_poll_the_drift_report_only_for_instance_admins', () => {
+    renderPage();
+    expect(driftSpy).toHaveBeenCalledWith('inst-1', 10_000, true);
   });
 });

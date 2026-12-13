@@ -201,6 +201,25 @@ impl RequestContext {
     }
 }
 
+/// Case-insensitive lookup of a value in a gRPC proto `headers` map.
+///
+/// The map is client-supplied and keys are NOT normalized by the transport, so
+/// a literal `get("x-lite-version")` misses `X-Lite-Version`. Every consumer of
+/// the proto map must look up through here. An exact lowercase key wins when
+/// both spellings are present, keeping precedence deterministic.
+pub fn header_value_ci<'a>(
+    headers: &'a std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    if let Some(value) = headers.get(key) {
+        return Some(value.as_str());
+    }
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
 pub use crate::domain::RequestHints;
 
 impl RequestHints {
@@ -216,9 +235,10 @@ impl RequestHints {
         }
     }
 
-    /// Parse envelope hints off a gRPC `headers` map (lower-cased keys).
+    /// Parse envelope hints off a gRPC `headers` map. Keys are matched
+    /// case-insensitively because the map is client-supplied and unnormalized.
     pub fn from_grpc(headers: &std::collections::HashMap<String, String>) -> Self {
-        let get = |k: &str| headers.get(k).map(|s| s.as_str());
+        let get = |k: &str| header_value_ci(headers, k);
         Self {
             priority: get("x-lite-priority").and_then(|s| s.parse().ok()),
             affinity_key: get("x-lite-affinity-key")
@@ -299,6 +319,21 @@ mod tests {
         let hints = RequestHints::from_grpc(&m);
         assert_eq!(hints.priority, Some(2));
         assert_eq!(hints.direct_worker_id, Some(ids::WorkerId::new(1)));
+    }
+
+    #[test]
+    fn request_hints_parse_from_grpc_map_case_insensitively() {
+        // The proto `headers` map is client-supplied and not normalized, so a
+        // client spelling the keys with canonical HTTP casing must still be
+        // honored.
+        let mut m = std::collections::HashMap::new();
+        m.insert("X-Lite-Priority".to_string(), "3".to_string());
+        m.insert("X-Lite-Affinity-Key".to_string(), "sess-7".to_string());
+        m.insert("X-Lite-Worker-Id".to_string(), "4".to_string());
+        let hints = RequestHints::from_grpc(&m);
+        assert_eq!(hints.priority, Some(3));
+        assert_eq!(hints.affinity_key.as_deref(), Some("sess-7"));
+        assert_eq!(hints.direct_worker_id, Some(ids::WorkerId::new(4)));
     }
 
     fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {

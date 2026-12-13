@@ -12,15 +12,17 @@ Recording rules:
 - upload-session init → the initiating user owns the session id;
 - version delete / session abort-or-complete 2xx → records removed;
 - batch delete 2xx → records removed for the versions the instance
-  reports as deleted (partial failures keep theirs).
+  reports as deleted (partial failures keep theirs);
+- whole-model delete 2xx → every version/session record of the model removed.
 
 Enforcement rules (roles still apply first — see auth.check_request):
 - force=true on a versioned upload or complete → version owner or admin;
 - any op on an upload session (chunk PUT, complete, GET, DELETE) →
   session owner or admin;
 - version DELETE → version owner or admin;
-- batch DELETE and force=true on the model-level upload (version unknown
-  until the instance reads the manifest) → admin only;
+- batch DELETE, whole-model DELETE, and force=true on the model-level
+  upload (version unknown until the instance reads the manifest) → admin
+  only;
 - no ownership record (pre-v6 versions, direct instance writes) → admin
   only (reclaim rule).
 """
@@ -29,14 +31,23 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 import httpx
 from fastapi.responses import JSONResponse
 
 
+class InvalidPath(ValueError):
+    """A proxied tail that resolves to path-delimiter syntax.
+
+    The policy layer cannot classify such a path the same way the instance
+    will receive it, so the proxy rejects it before forwarding.
+    """
+
+
 @dataclass(frozen=True)
 class Mutation:
-    kind: str  # upload | model_upload | init | complete | chunk | session | delete | batch_delete
+    kind: str  # upload | model_upload | init | complete | chunk | session | delete | batch_delete | model_delete
     model: str
     version: str | None
     session_id: str | None
@@ -57,7 +68,30 @@ _LIST_FILTERS: dict[str, list[tuple[str, str | None]]] = {
     "info": [("loaded_models", None)],
     "v2/repository/drift": [("configured_missing", "model"),
                             ("on_disk_unconfigured", "model")],
+    # OpenAI model list: rows are objects keyed by `id`.
+    "v1/models": [("data", "id")],
 }
+
+# Endpoints that expose every model/version and cannot be filtered per model;
+# a whitelist user is denied outright.
+_ADMIN_ONLY_TAILS = frozenset({"metrics", "v2/server/config"})
+
+
+# How many times a tail may be percent-decoded before we stop probing for
+# delimiter syntax. A request layer that decodes once turns `%3F` into `?`;
+# a second decoder turns `%253F` into `?` as well.
+_DECODE_PROBES = 3
+
+
+def _has_delimiter_syntax(tail: str) -> bool:
+    for _ in range(_DECODE_PROBES):
+        if "?" in tail or "#" in tail:
+            return True
+        decoded = unquote(tail)
+        if decoded == tail:
+            return False
+        tail = decoded
+    return "?" in tail or "#" in tail
 
 
 def normalize_tail(tail: str) -> str:
@@ -68,8 +102,21 @@ def normalize_tail(tail: str) -> str:
     `v2/models/alpha/../beta/infer` is served as `v2/models/beta/infer`; a
     policy read of the *raw* tail would authorize `alpha` and hand the
     instance `beta`.
+
+    Raises InvalidPath when the tail carries query/fragment syntax, literal
+    or percent-encoded, at any decode depth. The policy matches exact paths,
+    while the instance (or an intervening decoder) would split the suffix
+    into a query string, so the two would not agree on the request. Failing
+    closed keeps the path the policy reads and the path sent upstream the
+    same.
     """
-    return httpx.URL(f"http://instance.invalid/{tail}").raw_path.decode().lstrip("/")
+    url = httpx.URL(f"http://instance.invalid/{tail}")
+    normalized = url.raw_path.decode().lstrip("/")
+    # A literal `#` is moved into the fragment and dropped from raw_path; a
+    # literal `?` survives inside raw_path as a query separator.
+    if url.fragment or _has_delimiter_syntax(normalized):
+        raise InvalidPath("path contains query or fragment delimiters")
+    return normalized
 
 
 def parse_model_path(tail: str) -> str | None:
@@ -81,7 +128,13 @@ def parse_model_path(tail: str) -> str | None:
         return segs[3]
     if len(segs) >= 3 and segs[:2] == ["metrics", "timeline"]:
         return segs[2]
+    if len(segs) >= 3 and segs[:2] == ["v1", "models"]:
+        return segs[2]
     return None
+
+
+def is_admin_only_tail(tail: str) -> bool:
+    return tail.strip("/") in _ADMIN_ONLY_TAILS
 
 
 def is_inference_tail(tail: str) -> bool:
@@ -109,9 +162,9 @@ def check_model_grant(store, inst_id: str, user: dict, model: str, *,
         return None
     grant = store.model_grant(user.get("username", ""), inst_id, model)
     if write and grant != "operator":
-        return _deny("model_denied", model=model)
+        return deny("model_denied", model=model)
     if not write and grant is None:
-        return _deny("model_denied", model=model)
+        return deny("model_denied", model=model)
     return None
 
 
@@ -176,9 +229,11 @@ def parse_model_mutation(tail: str) -> Mutation | None:
                 return None
             return None
         return None
-    # v2/models/{m}/versions[/{v}]
+    # v2/models/{m}[/versions[/{v}]]
     if len(segs) >= 3 and segs[:2] == ["v2", "models"]:
         model = segs[2]
+        if len(segs) == 3:
+            return Mutation("model_delete", model, None, None)
         if len(segs) == 4 and segs[3] == "versions":
             return Mutation("batch_delete", model, None, None)
         if len(segs) == 5 and segs[3] == "versions":
@@ -186,7 +241,7 @@ def parse_model_mutation(tail: str) -> Mutation | None:
     return None
 
 
-def _deny(reason: str, **extra) -> JSONResponse:
+def deny(reason: str, **extra) -> JSONResponse:
     return JSONResponse({"error": "forbidden", "reason": reason, **extra}, status_code=403)
 
 
@@ -200,7 +255,8 @@ def check_ownership(store, inst_id: str, user: dict, mutation: Mutation,
     batch delete the same path is for DELETE."""
     method_for = {"upload": "POST", "model_upload": "POST", "init": "POST",
                   "complete": "POST", "chunk": "PUT",
-                  "delete": "DELETE", "batch_delete": "DELETE"}
+                  "delete": "DELETE", "batch_delete": "DELETE",
+                  "model_delete": "DELETE"}
     expected = method_for.get(mutation.kind)
     if expected is not None and method != expected:
         return None
@@ -212,7 +268,10 @@ def check_ownership(store, inst_id: str, user: dict, mutation: Mutation,
     username = user.get("username", "")
 
     if mutation.kind == "batch_delete":
-        return _deny("admin_required", detail="batch version delete is admin-only")
+        return deny("admin_required", detail="batch version delete is admin-only")
+
+    if mutation.kind == "model_delete":
+        return deny("admin_required", detail="whole-model delete is admin-only")
 
     if mutation.kind == "init":
         return None  # any operator may start a session (role guard already ran)
@@ -220,11 +279,11 @@ def check_ownership(store, inst_id: str, user: dict, mutation: Mutation,
     if mutation.kind in ("chunk", "session", "complete"):
         row = store.session_owner_row(inst_id, mutation.session_id)
         if row is None or row["owner"] != username:
-            return _deny("not_session_owner")
+            return deny("not_session_owner")
         # The URL must agree with the recorded session binding — a sid from
         # one version must not be driven through another version's URL.
         if row["model"] != mutation.model or row["version"] != mutation.version:
-            return _deny("session_binding_mismatch")
+            return deny("session_binding_mismatch")
         if mutation.kind == "complete" and query_params.get("force") == "true":
             return _require_version_owner(store, inst_id, mutation, username)
         return None
@@ -235,8 +294,8 @@ def check_ownership(store, inst_id: str, user: dict, mutation: Mutation,
         if mutation.kind == "model_upload":
             # The version is only known after the instance reads the
             # manifest — ownership cannot be checked up front.
-            return _deny("admin_required",
-                         detail="force on a model-level upload is admin-only")
+            return deny("admin_required",
+                        detail="force on a model-level upload is admin-only")
         return _require_version_owner(store, inst_id, mutation, username)
 
     if mutation.kind == "delete":
@@ -249,20 +308,22 @@ def _require_version_owner(store, inst_id: str, mutation: Mutation,
                            username: str) -> JSONResponse | None:
     owner = store.version_owner(inst_id, mutation.model, mutation.version)
     if owner is None:
-        return _deny("admin_required",
-                     detail="version has no ownership record; admin only")
+        return deny("admin_required",
+                    detail="version has no ownership record; admin only")
     if owner != username:
-        return _deny("not_version_owner", owner=owner)
+        return deny("not_version_owner", owner=owner)
     return None
 
 
 def record_success(store, inst_id: str, user: dict, mutation: Mutation,
                    method: str, session_id: str | None = None,
-                   deleted_versions: list[str] | None = None) -> None:
-    """Post-2xx bookkeeping. `session_id` is set only for init and
-    `deleted_versions` only for batch delete (both parsed from the instance
-    response by the proxy). Model-level uploads are skipped: their version
-    is only known to the instance."""
+                   deleted_versions: list[str] | None = None,
+                   version: str | None = None) -> None:
+    """Post-2xx bookkeeping. `session_id` is set only for init,
+    `deleted_versions` only for batch delete, and `version` only for a
+    model-level upload (all parsed from the instance response by the proxy;
+    a model-level upload's version is unknown until the instance reads the
+    manifest)."""
     username = user.get("username", "")
     if mutation.kind == "init" and method == "POST" and session_id:
         store.record_session_owner(inst_id, session_id, mutation.model,
@@ -271,6 +332,8 @@ def record_success(store, inst_id: str, user: dict, mutation: Mutation,
         store.record_version_owner(inst_id, mutation.model, mutation.version, username)
         if mutation.kind == "complete":
             store.remove_session_owner(inst_id, mutation.session_id)
+    elif mutation.kind == "model_upload" and method == "POST" and version:
+        store.record_version_owner(inst_id, mutation.model, version, username)
     elif mutation.kind in ("delete", "session") and method == "DELETE":
         if mutation.kind == "delete":
             store.remove_version_owner(inst_id, mutation.model, mutation.version)
@@ -281,3 +344,6 @@ def record_success(store, inst_id: str, user: dict, mutation: Mutation,
         # keep their ownership rows.
         for version in deleted_versions or []:
             store.remove_version_owner(inst_id, mutation.model, version)
+    elif mutation.kind == "model_delete" and method == "DELETE":
+        # A recreated model of the same name must start unowned.
+        store.remove_model_owners(inst_id, mutation.model)

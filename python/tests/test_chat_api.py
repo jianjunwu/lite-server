@@ -64,6 +64,73 @@ def test_usage_total_is_derived():
         "completion_tokens": 5,
         "total_tokens": 8,
     }
+    assert usage.extra == {}
+
+
+def test_delta_round_trip_preserves_vendor_extension_fields():
+    wire = {
+        "role": "assistant",
+        "content": "hello",
+        "reasoning_content": "because",
+        "refusal": None,
+        "audio": {"id": "a1"},
+    }
+    delta = ChatDelta.from_wire(wire)
+    assert delta.role == "assistant"
+    assert delta.content == "hello"
+    assert delta.extra == {
+        "reasoning_content": "because",
+        "refusal": None,
+        "audio": {"id": "a1"},
+    }
+    assert delta.to_wire() == wire
+
+
+def test_usage_round_trip_preserves_token_detail_fields():
+    wire = {
+        "prompt_tokens": 3,
+        "completion_tokens": 5,
+        "total_tokens": 8,
+        "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    }
+    usage = ChatUsage.from_wire(wire)
+    assert usage.prompt_tokens == 3
+    assert usage.completion_tokens == 5
+    assert usage.total_tokens == 8
+    assert usage.extra == {
+        "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    }
+    assert usage.to_wire() == wire
+
+
+def test_chunk_round_trip_preserves_unknown_fields_at_every_level():
+    wire = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "system_fingerprint": "fp_123",
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "hi", "reasoning_content": "why"},
+            "finish_reason": "stop",
+            "service_tier": "default",
+        }],
+        "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 2,
+            "total_tokens": 3,
+            "prompt_tokens_details": {"cached_tokens": 1},
+        },
+    }
+    chunk = ChatChunk.from_wire(wire)
+    assert chunk.extra == {"system_fingerprint": "fp_123"}
+    assert chunk.choices[0].extra == {"service_tier": "default"}
+    assert chunk.choices[0].delta.extra == {"reasoning_content": "why"}
+    assert chunk.usage.extra == {"prompt_tokens_details": {"cached_tokens": 1}}
+    assert chunk.to_wire() == wire
 
 
 class LegacyModel(LitAPI):

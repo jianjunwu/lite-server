@@ -35,7 +35,9 @@ pub fn parse_embedding_request(body: &[u8]) -> Result<EmbeddingRequest, Canonica
         None => return Err(invalid_param(Some("input"), "input is required".into())),
     }
     if let Some(format) = object.get("encoding_format") {
-        if !matches!(format.as_str(), Some("float" | "base64")) {
+        // Null mirrors the omitted field (the documented default), matching
+        // the optional-field handling on the other OpenAI endpoints.
+        if !format.is_null() && !matches!(format.as_str(), Some("float" | "base64")) {
             return Err(invalid_param(
                 Some("encoding_format"),
                 "encoding_format must be \"float\" or \"base64\"".into(),

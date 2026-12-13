@@ -2,8 +2,7 @@
 """Static gate for Rust e2e test isolation.
 
 Real-server e2e targets in top-level ``tests/*.rs`` run concurrently under
-default libtest threads, nextest's process-per-test scheduler, and repeated
-invocations of the same compiled binary. Isolation therefore cannot rely on
+default libtest threads and repeated invocations of the same compiled binary. Isolation therefore cannot rely on
 process-local port counters, fixed listener ports, unkeyed ``#[serial]``
 locks, or process cleanup by port/name. This gate rejects:
 

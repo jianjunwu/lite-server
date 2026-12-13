@@ -100,8 +100,10 @@ The separate `grpc.admin_bind` listener still binds at serve time and is not
 announced.
 
 The existing static port ranges, ownership gate, and serial CI execution remain
-in place. Migrating those fixtures, dynamic admin binding, per-test nextest
-concurrency, WebUI ports, and telemetry endpoints remain separate work.
+in place. Migrating those fixtures, dynamic admin binding, per-test concurrency,
+WebUI ports, and telemetry endpoints remain separate work; the fixture
+migration is now covered by
+[the parallel isolation note](2026-12-10-parallel-e2e-isolation.md).
 
 ## Verification
 

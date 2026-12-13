@@ -4,6 +4,8 @@ parse_inputs: binary_data memoryview -> ndarray zero-copy view;
 build_response: envelope construction + id echo.
 """
 
+import struct
+
 import numpy as np
 import pytest
 
@@ -74,6 +76,31 @@ class TestParseInputs:
         with pytest.raises(HTTPException) as ei:
             parse_inputs(ctx)
         assert ei.value.status_code == 400
+
+    def test_parse_inputs_bytes_shape_mismatch_400(self):
+        """BYTES validates its decoded element count against shape, like the
+        numeric path (a mismatch would mislead a backend reshaping by
+        shape)."""
+        block = b"".join(
+            struct.pack("<I", len(e)) + e for e in (b"a", b"bb", b"ccc")
+        )
+        mv = memoryview(block)
+
+        def head(shape):
+            return {"inputs": [{
+                "name": "a", "datatype": "BYTES", "shape": shape,
+                "parameters": {"binary_data_size": len(block)},
+            }]}
+
+        with pytest.raises(HTTPException) as ei:
+            parse_inputs(_ctx(head([2]), {"a": mv}))
+        assert ei.value.status_code == 400
+
+        out = parse_inputs(_ctx(head([3]), {"a": mv}))
+        assert out["a"] == [b"a", b"bb", b"ccc"]
+
+        out = parse_inputs(_ctx(head(None), {"a": mv}))
+        assert out["a"] == [b"a", b"bb", b"ccc"]
 
     def test_parse_inputs_bf16_view(self):
         """BF16 has no native dtype -> uint16 bit-pattern view."""

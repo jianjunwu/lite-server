@@ -426,7 +426,9 @@ pub fn parse_inputs(
             Some(value) => Some(parse_shape(name, value)?),
         };
         let elements = if datatype == TensorDatatype::Bytes {
-            Some(decode_bytes_elements(name, raw)?)
+            let elements = decode_bytes_elements(name, raw)?;
+            check_shape_count(name, shape.as_deref(), elements.len())?;
+            Some(elements)
         } else {
             check_numeric_length(name, datatype, shape.as_deref(), raw.len())?;
             None
@@ -503,15 +505,32 @@ fn check_numeric_length(
             "byte length {byte_len} is not a multiple of itemsize {itemsize}"
         )));
     }
-    if let Some(dims) = shape {
-        let product = shape_product(dims)
-            .ok_or_else(|| mismatch(format!("shape {dims:?} product overflows usize")))?;
-        let count = byte_len / itemsize;
-        if product != count {
-            return Err(mismatch(format!(
-                "shape {dims:?} implies {product} elements, got {count}"
-            )));
-        }
+    check_shape_count(name, shape, byte_len / itemsize)
+}
+
+/// Reject a declared shape whose product differs from the element count.
+/// Both the fixed-width and `BYTES` paths share this rule; an absent shape
+/// leaves the count derived from the payload, and an empty shape has product
+/// one (the scalar case).
+fn check_shape_count(
+    name: &str,
+    shape: Option<&[usize]>,
+    count: usize,
+) -> Result<(), BackendError> {
+    let Some(dims) = shape else {
+        return Ok(());
+    };
+    let mismatch = |detail: String| {
+        invalid_head(format!(
+            "input {name} data does not match declared datatype/shape: {detail}"
+        ))
+    };
+    let product = shape_product(dims)
+        .ok_or_else(|| mismatch(format!("shape {dims:?} product overflows usize")))?;
+    if product != count {
+        return Err(mismatch(format!(
+            "shape {dims:?} implies {product} elements, got {count}"
+        )));
     }
     Ok(())
 }

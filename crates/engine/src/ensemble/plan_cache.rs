@@ -249,6 +249,13 @@ impl Drop for LoadingGuard<'_> {
     }
 }
 
+/// Test-only async callback invoked at the successful-load handoff point
+/// (cell no longer `Loading`, holder has not returned). Lets a test pause
+/// the holder so a concurrent caller can be interleaved deterministically.
+#[cfg(test)]
+pub(crate) type PlanCacheTestHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// `DashMap<(model, version), Arc<EnsemblePlan>>` with single-flight
 /// loads, mtime interval re-check (coarse tokio clock,
 /// no syscall on the hot path) and model-prefix invalidation
@@ -260,6 +267,8 @@ pub struct EnsemblePlanCache {
     stat_interval: Duration,
     /// Single-flight cell generation counter (ownership after invalidation).
     epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    test_handoff_hooks: DashMap<PlanKey, PlanCacheTestHook>,
 }
 
 impl Default for EnsemblePlanCache {
@@ -274,6 +283,26 @@ impl EnsemblePlanCache {
             plans: DashMap::new(),
             stat_interval: Duration::from_secs(1),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_handoff_hooks: DashMap::new(),
+        }
+    }
+
+    /// Installs the test-only handoff hook for `key` (see
+    /// [`PlanCacheTestHook`]).
+    #[cfg(test)]
+    pub(crate) fn install_test_handoff_hook(&self, key: PlanKey, hook: PlanCacheTestHook) {
+        self.test_handoff_hooks.insert(key, hook);
+    }
+
+    /// Runs the test-only handoff hook for `key`, if one is installed. The
+    /// `Arc` is cloned out before awaiting so no shard guard is held across
+    /// the yield.
+    #[cfg(test)]
+    async fn run_test_handoff_hook(&self, key: &PlanKey) {
+        let hook = self.test_handoff_hooks.get(key).map(|h| Arc::clone(&*h));
+        if let Some(hook) = hook {
+            hook().await;
         }
     }
     /// Get-or-load with single-flight: concurrent first requests share one
@@ -394,26 +423,38 @@ impl EnsemblePlanCache {
                             // holder): only write back while WE still own it.
                             // No panic paths — unload/reload racing a cold
                             // first load is normal operation.
-                            let waiters = match self.plans.get_mut(&key) {
-                                Some(mut cell) => match cell.value_mut() {
-                                    PlanCell::Loading { id, waiters } if *id == my_id => {
-                                        std::mem::take(waiters)
-                                    }
-                                    _ => Vec::new(),
-                                },
-                                None => Vec::new(),
-                            };
-                            for w in waiters {
-                                let _ = w.send(Ok(plan.clone()));
-                            }
+                            //
+                            // Drain the waiters AND publish `Ready` in the
+                            // same shard critical section. Splitting them
+                            // leaves a window where a caller entering the loop
+                            // sees `Loading` with an empty waiter list, parks,
+                            // and is then abandoned by the `Ready` overwrite —
+                            // its sender drops and it surfaces a spurious
+                            // Internal error. Notifications go out outside the
+                            // guard so a woken waiter never re-enters while
+                            // the shard is still locked.
+                            let mut waiters = Vec::new();
                             if let Some(mut cell) = self.plans.get_mut(&key) {
-                                if matches!(&*cell, PlanCell::Loading { id, .. } if *id == my_id) {
+                                let owned =
+                                    matches!(&*cell, PlanCell::Loading { id, .. } if *id == my_id);
+                                if owned {
+                                    if let PlanCell::Loading {
+                                        waiters: parked, ..
+                                    } = cell.value_mut()
+                                    {
+                                        waiters = std::mem::take(parked);
+                                    }
                                     *cell.value_mut() = PlanCell::Ready {
                                         plan: plan.clone(),
                                         mtime,
                                         last_stat: tokio::time::Instant::now(),
                                     };
                                 }
+                            }
+                            #[cfg(test)]
+                            self.run_test_handoff_hook(&key).await;
+                            for w in waiters {
+                                let _ = w.send(Ok(plan.clone()));
                             }
                             return Ok(plan);
                         }
@@ -497,6 +538,104 @@ impl EnsemblePlanCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dummy_plan() -> Arc<EnsemblePlan> {
+        Arc::new(EnsemblePlan {
+            steps: Vec::new(),
+            layers: Vec::new(),
+            output_step: 0,
+            output_field: None,
+            chains: Vec::new(),
+            inputs_decl: None,
+            input_modes: Vec::new(),
+            conditional_refs: Vec::new(),
+            step_dep_keys: Vec::new(),
+            step_raw_eligible: Vec::new(),
+            outputs: None,
+            dag_sets: None,
+            dag_selector: None,
+            config_path: PathBuf::from("/nonexistent/ensemble/config.yaml"),
+            source_mtime: None,
+        })
+    }
+
+    /// A caller that enters the single-flight loop in the window between the
+    /// holder draining its waiters and publishing `Ready` must still receive
+    /// the loaded plan. In the buggy ordering the caller observes `Loading`
+    /// with an empty waiter list, parks, and is then abandoned by the
+    /// `Ready` overwrite — its oneshot sender drops and it surfaces a
+    /// spurious `AppError::Internal`.
+    ///
+    /// The hook pauses the holder at the handoff point so the second caller
+    /// races the exact interval deterministically.
+    #[tokio::test]
+    async fn caller_entering_during_handoff_receives_plan() {
+        let cache = Arc::new(EnsemblePlanCache::new());
+        let key = PlanKey {
+            model: "handoff_m".to_string(),
+            version: "1".to_string(),
+        };
+
+        let (reached_tx, reached_rx) = oneshot::channel::<()>();
+        let reached_tx = Arc::new(std::sync::Mutex::new(Some(reached_tx)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_in_hook = Arc::clone(&release);
+
+        cache.install_test_handoff_hook(
+            key.clone(),
+            Arc::new(move || {
+                let reached_tx = Arc::clone(&reached_tx);
+                let release = Arc::clone(&release_in_hook);
+                Box::pin(async move {
+                    if let Some(tx) = reached_tx.lock().expect("hook mutex").take() {
+                        let _ = tx.send(());
+                    }
+                    release.notified().await;
+                })
+            }),
+        );
+
+        let holder = {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_load(key, || async { Ok::<_, AppError>(dummy_plan()) })
+                    .await
+            })
+        };
+
+        // Wait until the holder is paused at the handoff point, then let the
+        // second caller enter the loop while the cell is still mid-handoff.
+        reached_rx
+            .await
+            .expect("holder must reach the handoff point");
+        let second = {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_load(key, || async {
+                        panic!("the interleaved caller must observe the in-flight load")
+                    })
+                    .await
+            })
+        };
+        // Let the second caller run to its park/return decision, then release
+        // the holder to finish the handoff.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.notify_one();
+
+        let second_result = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("the interleaved caller must resolve (no hang)")
+            .expect("the interleaved caller task must not panic");
+        assert!(
+            second_result.is_ok(),
+            "a caller entering during the handoff must receive the plan, got {second_result:?}"
+        );
+        assert!(holder.await.expect("holder task").is_ok());
+    }
 
     /// Evidence: a holder that is
     /// CANCELLED (its `get_or_load` future is dropped) mid-load leaves the

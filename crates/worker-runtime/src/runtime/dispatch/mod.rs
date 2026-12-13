@@ -5,7 +5,7 @@
 //! structured error body, metrics projection) live here so the backend never
 //! sees protobuf types.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -18,7 +18,7 @@ use crate::pb::liteserver as pb;
 use worker_backend::backend::Backend;
 use worker_backend::callbacks::{Callback, StreamCloseReason};
 use worker_sdk::context::{
-    Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode, TeardownContext,
+    Cancellation, ChangeContext, ChangeOutcome, RequestContext, RequestMode,
 };
 use worker_sdk::error::BackendError;
 use worker_sdk::metrics::{AcceleratorReading, MetricsHandle};
@@ -36,12 +36,18 @@ use super::Outbound;
 
 mod batch;
 mod bidi;
+mod cancel;
+#[cfg(test)]
+mod error_origin_tests;
 mod lifecycle;
 mod pending;
+mod shutdown;
 mod stream;
 mod unary;
 
+pub(crate) use cancel::InflightRegistration;
 pub(crate) use pending::{FlushPending, PendingCommands, PENDING_OVERFLOW_MESSAGE};
+pub(crate) use shutdown::teardown;
 
 /// One open stream, keyed by the core's stream id.
 pub(crate) enum ActiveStream {
@@ -70,6 +76,26 @@ impl ActiveStream {
             | Self::Route { cancellation } => cancellation,
         }
     }
+}
+
+/// State of an accepted stream open whose session has not registered yet.
+///
+/// The socket thread marks every accepted stream open (and every route call,
+/// whose uid is the stream id) synchronously, before the per-frame tasks race,
+/// so this is the only in-order decision point. A cancel and the open's
+/// registration both take the `streams` lock and then this map, so whichever
+/// runs first decides the session: a cancel that wins leaves
+/// [`OpeningMark::Cancelled`], and a registration that wins clears the mark and
+/// is then found by the cancel, which flips the session token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpeningMark {
+    /// The open task is still running. Only a bidi open buffers overtaking
+    /// chunk/close frames; for every other shape they keep the unknown-id
+    /// behavior (an explicit error for a chunk, a quiet drop for a close).
+    Pending { bidi: bool },
+    /// A cancel reached the runtime before the open registered. The open must
+    /// abandon without starting user code when it reaches the stream table.
+    Cancelled,
 }
 
 /// One active continuous-batching sequence.
@@ -110,16 +136,32 @@ pub(crate) struct RuntimeState<B: Backend> {
     pub(crate) config: worker_sdk::context::WorkerConfig,
     /// Open stream state; a cancel/close frame finds the session here.
     pub(crate) streams: Mutex<HashMap<String, ActiveStream>>,
+    /// In-flight unary/batch requests keyed by request uid; a `Cancel` frame
+    /// flips the token and the running pipeline races against it.
+    pub(crate) inflight: Mutex<HashMap<String, Cancellation>>,
+    /// Cancels that arrived before their request registered. The request task
+    /// consumes its tombstone and starts already cancelled; entries are
+    /// bounded by age and count so late cancels for finished requests cannot
+    /// grow the map.
+    pub(crate) cancel_tombstones: Mutex<cancel::CancelTombstones>,
     /// Chunk/close frames that beat their open frame. The socket loop spawns
     /// each frame independently, so a fast client can deliver data before the
     /// open task registered its session; the open drains this queue.
     pub(crate) pending_commands: Mutex<HashMap<String, PendingCommands>>,
-    /// Bidi opens the socket thread accepted whose session has not registered
-    /// yet. A chunk for an id in this set queues behind the open; a chunk for
-    /// any other unknown id is an explicit "bidi stream not found" error
-    /// (Python parity), never a silent buffer. The mark is cleared when the
-    /// session registers and on every open failure/close/cancel path.
-    pub(crate) opening: Mutex<HashSet<String>>,
+    /// Stream opens the socket thread accepted whose session has not registered
+    /// yet, plus the route calls that will register under their request uid. A
+    /// chunk for a pending bidi open queues behind it; a chunk for any other
+    /// unknown id is an explicit "bidi stream not found" error (Python parity),
+    /// never a silent buffer. A cancel that arrives while the open is in flight
+    /// leaves [`OpeningMark::Cancelled`] here, which the open observes
+    /// atomically with registration so the session never starts. The mark is
+    /// cleared when the session registers and on every open failure/close
+    /// path.
+    pub(crate) opening: Mutex<HashMap<String, OpeningMark>>,
+    /// Deferred grace-cancel sleeps. Each holds a `RuntimeState` clone for the
+    /// whole grace window, so a stop aborts them instead of letting the clone
+    /// outlive the receive loop and block teardown.
+    pub(crate) grace_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// `None` unless the worker was launched in continuous-batching mode.
     pub(crate) cb: tokio::sync::Mutex<Option<CbState<B::Input>>>,
     /// Typed OpenAI adapter; `None` when the worker serves inference only.
@@ -192,6 +234,13 @@ impl<B: Backend> RuntimeState<B> {
                 self.handle_cb_remove(&remove.uid).await;
                 Outcome::Consumed
             }
+            // Cooperative unary/batch cancellation: mark the uid and never
+            // reply (the core already dropped the waiter). An unknown uid is
+            // a no-op — the request may have finished moments ago.
+            Some(pb::request::Payload::Cancel(_)) => {
+                self.cancel_inflight(&uid);
+                Outcome::Consumed
+            }
             Some(pb::request::Payload::CbAdd(_)) => Outcome::Reply(error_response(
                 uid,
                 &BackendError::not_implemented("continuous batching"),
@@ -201,29 +250,6 @@ impl<B: Backend> RuntimeState<B> {
                 &BackendError::bad_request("request has no payload"),
             )),
         }
-    }
-}
-
-/// Run the lifecycle teardown sequence while the builder still owns `B`.
-pub(crate) async fn teardown<B: Backend>(
-    backend: &mut B,
-    callbacks: &[Arc<dyn Callback<B>>],
-    config: &worker_sdk::context::WorkerConfig,
-    metrics: &MetricsHandle,
-) {
-    for callback in callbacks {
-        callback.before_teardown(backend).await;
-    }
-    let mut ctx = TeardownContext {
-        config: &config.settings,
-        worker: config,
-        metrics,
-    };
-    if let Err(error) = backend.teardown(&mut ctx).await {
-        tracing::warn!(%error, "backend teardown failed");
-    }
-    for callback in callbacks {
-        callback.after_teardown(backend).await;
     }
 }
 
@@ -675,6 +701,7 @@ fn ok_response(
                 .collect(),
             status_code: i32::from(response.status_code),
             media_type: response.media_type.unwrap_or_default(),
+            error_origin: None,
         })),
     }
 }
@@ -723,6 +750,7 @@ fn error_frame(uid: String, error: &BackendError, headers: Headers) -> pb::Respo
                 .collect(),
             status_code: i32::from(status_code),
             media_type: "application/json".to_string(),
+            error_origin: Some(error.error_origin().to_string()),
         })),
     }
 }
@@ -766,6 +794,7 @@ fn batch_item_ok(uid: String, response: worker_sdk::wire::WorkerResponse) -> pb:
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+        error_origin: None,
     }
 }
 
@@ -800,6 +829,7 @@ fn batch_item_error(
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
+        error_origin: Some(error.error_origin().to_string()),
     }
 }
 
@@ -1003,6 +1033,13 @@ fn snapshot_metrics(snapshot: worker_sdk::metrics::MetricsSnapshot) -> pb::Metri
         counters: values(snapshot.counters),
         histograms: values(snapshot.histograms),
         tokens_generated: snapshot.tokens_generated.min(i32::MAX as u64) as i32,
+        input_tokens: snapshot
+            .input_tokens
+            .map(|tokens| tokens.min(i32::MAX as u64) as i32),
+        output_tokens: snapshot
+            .output_tokens
+            .map(|tokens| tokens.min(i32::MAX as u64) as i32),
+        kv_cache_utilization: snapshot.kv_cache_utilization,
         accelerator: snapshot
             .accelerator
             .into_iter()
@@ -1137,5 +1174,37 @@ mod tests {
         };
         let body: serde_json::Value = serde_json::from_slice(&single.data).unwrap();
         assert_eq!(body["error"]["param"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn snapshot_metrics_preserves_optional_token_and_kv_presence() {
+        let snapshot = worker_sdk::metrics::MetricsSnapshot {
+            input_tokens: Some(12),
+            output_tokens: Some(34),
+            kv_cache_utilization: Some(0.75),
+            ..worker_sdk::metrics::MetricsSnapshot::default()
+        };
+        let metrics = snapshot_metrics(snapshot);
+        assert_eq!(metrics.input_tokens, Some(12));
+        assert_eq!(metrics.output_tokens, Some(34));
+        assert_eq!(metrics.kv_cache_utilization, Some(0.75));
+
+        // Absent stays absent — the core must not see fabricated zeros.
+        let bare = snapshot_metrics(worker_sdk::metrics::MetricsSnapshot::default());
+        assert_eq!(bare.input_tokens, None);
+        assert_eq!(bare.output_tokens, None);
+        assert_eq!(bare.kv_cache_utilization, None);
+    }
+
+    #[test]
+    fn snapshot_metrics_saturates_token_counts_to_i32() {
+        let snapshot = worker_sdk::metrics::MetricsSnapshot {
+            input_tokens: Some(u64::MAX),
+            output_tokens: Some(u64::MAX),
+            ..worker_sdk::metrics::MetricsSnapshot::default()
+        };
+        let metrics = snapshot_metrics(snapshot);
+        assert_eq!(metrics.input_tokens, Some(i32::MAX));
+        assert_eq!(metrics.output_tokens, Some(i32::MAX));
     }
 }

@@ -12,7 +12,7 @@ from typing import Callable, Optional, Tuple
 
 from lite_server import _json
 from lite_server.artifact.manifest import Manifest
-from lite_server.artifact.packer import _validate_name
+from lite_server.artifact.packer import _PUBLIC_FILE_NAMES, _validate_name
 
 
 class ArtifactCorruptedError(ValueError):
@@ -21,6 +21,94 @@ class ArtifactCorruptedError(ValueError):
 
 class SignatureInvalidError(ValueError):
     """Raised when signature verification fails."""
+
+
+# The manifest is small by contract. Reading it through the same bounded
+# stream as members keeps a crafted archive from materializing an
+# arbitrarily large manifest before it can be rejected.
+_MANIFEST_MAX_BYTES = 1024 * 1024
+_CHUNK_SIZE = 65536
+
+
+def _read_manifest_bytes(zf: zipfile.ZipFile) -> bytes:
+    """Read manifest.json in fixed-size chunks, bounded by the cap."""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open("manifest.json") as src:
+        while chunk := src.read(_CHUNK_SIZE):
+            total += len(chunk)
+            if total > _MANIFEST_MAX_BYTES:
+                raise ArtifactCorruptedError(
+                    "manifest.json exceeds the "
+                    f"{_MANIFEST_MAX_BYTES}-byte limit"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _hash_member(zf: zipfile.ZipFile, rel_path: str, entry) -> None:
+    """Stream-hash one member and check it against the manifest.
+
+    A small deflate zip bomb expands fully in RAM under ``zf.read()`` before
+    any size cap can run, so the member is consumed in fixed-size chunks and
+    never materialized whole. Checksum is compared before the declared size
+    to keep the existing error precedence.
+    """
+    try:
+        src = zf.open(rel_path)
+    except KeyError:
+        raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
+    digest = hashlib.sha256()
+    written = 0
+    with src:
+        while chunk := src.read(_CHUNK_SIZE):
+            written += len(chunk)
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if actual != entry.sha256:
+        raise ArtifactCorruptedError(
+            f"Checksum mismatch for {rel_path}: "
+            f"expected {entry.sha256[:16]}..., got {actual[:16]}..."
+        )
+    # Declared size is a separate (unhashed) field: verify it against the
+    # bytes actually shipped.
+    if written != entry.size:
+        raise ArtifactCorruptedError(
+            f"Size mismatch for {rel_path}: manifest declares "
+            f"{entry.size} bytes, archive holds {written}"
+        )
+
+
+def _validate_manifest_layout(manifest: Manifest) -> None:
+    """Reject manifest paths that do not match the artifact layout contract.
+
+    The packer writes ``<version_dir>/<rel>`` for model files (version_dir is
+    ``<version>`` or ``v<version>``) plus a few public files at the root. The
+    server unpacks a .lma flat into its upload staging root and then moves
+    every top-level directory into the model repository with swap semantics,
+    so a v1 artifact that lists ``2/model.py`` would silently replace version
+    2, and an arbitrary root file would overwrite a model-root file. Manifest
+    paths are attacker-controlled, so confine each one to the declared
+    version directory or the root-file whitelist before any bytes are read.
+    """
+    allowed_dirs = {manifest.version, f"v{manifest.version}"}
+    for rel_path in manifest.files:
+        rel = PurePosixPath(rel_path)
+        if (rel.is_absolute() or not rel_path or "\\" in rel_path
+                or any(part in ("", ".", "..") for part in rel.parts)):
+            raise ArtifactCorruptedError(f"Unsafe file path in manifest: {rel_path!r}")
+        if len(rel.parts) == 1:
+            if rel.parts[0] not in _PUBLIC_FILE_NAMES:
+                raise ArtifactCorruptedError(
+                    "Artifact file path outside the declared version layout: "
+                    f"{rel_path!r} is not a root public file"
+                )
+        elif rel.parts[0] not in allowed_dirs:
+            raise ArtifactCorruptedError(
+                "Artifact file path outside the declared version layout: "
+                f"{rel_path!r} is not under '{manifest.version}' "
+                f"or 'v{manifest.version}'"
+            )
 
 
 def _safe_out_path(extract_dir: Path, rel_path: str) -> Path:
@@ -73,6 +161,23 @@ def _copy_verified(src, dst, declared_size: int, rel_path: str) -> int:
     return written
 
 
+def _verify_manifest_signature(manifest_raw: bytes, manifest: Manifest,
+                               verify_key: bytes) -> None:
+    """Verify the HMAC over the manifest, failing closed.
+
+    A configured verification key accepts only a *valid* signature. Skipping
+    an unsigned manifest would let anyone downgrade a signed-artifact policy
+    to no check by deleting the `signature` field."""
+    if not manifest.signature:
+        raise SignatureInvalidError("Artifact is not signed")
+    manifest_dict = _json.loads(manifest_raw)
+    manifest_dict.pop("signature", None)
+    canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
+    expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, manifest.signature):
+        raise SignatureInvalidError("Artifact signature verification failed")
+
+
 class ModelUnpacker:
     """Unpack and validate a .lma artifact."""
 
@@ -90,38 +195,21 @@ class ModelUnpacker:
             raise FileNotFoundError(f"Artifact not found: {self.artifact_path}")
 
         with zipfile.ZipFile(self.artifact_path, "r") as zf:
-            manifest_raw = zf.read("manifest.json").decode("utf-8")
+            manifest_raw = _read_manifest_bytes(zf).decode("utf-8")
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
 
-            # Verify file checksums
+            # Confine every declared path to the artifact's version layout
+            # before hashing or extracting anything.
+            _validate_manifest_layout(manifest)
+
+            # Verify file checksums in a streaming pass.
             for rel_path, entry in manifest.files.items():
-                try:
-                    content = zf.read(rel_path)
-                except KeyError:
-                    raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
-                actual = hashlib.sha256(content).hexdigest()
-                if actual != entry.sha256:
-                    raise ArtifactCorruptedError(
-                        f"Checksum mismatch for {rel_path}: "
-                        f"expected {entry.sha256[:16]}..., got {actual[:16]}..."
-                    )
-                # Declared size is a separate (unhashed) field: verify it
-                # against the bytes actually shipped.
-                if len(content) != entry.size:
-                    raise ArtifactCorruptedError(
-                        f"Size mismatch for {rel_path}: manifest declares "
-                        f"{entry.size} bytes, archive holds {len(content)}"
-                    )
+                _hash_member(zf, rel_path, entry)
 
             # Verify signature (recompute HMAC over manifest without signature field)
-            if verify_key and manifest.signature:
-                manifest_dict = _json.loads(manifest_raw)
-                manifest_dict.pop("signature", None)
-                canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
-                expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected, manifest.signature):
-                    raise SignatureInvalidError("Artifact signature verification failed")
+            if verify_key is not None:
+                _verify_manifest_signature(manifest_raw, manifest, verify_key)
 
         return manifest
 
@@ -144,8 +232,13 @@ class ModelUnpacker:
         target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        # `_ensure_manifest()` validates checksums and the layout; re-check
+        # here so a caller that cached a manifest elsewhere is still bound by
+        # the layout contract before anything is written.
+        manifest = self._ensure_manifest()
+        _validate_manifest_layout(manifest)
+
         if prepend_name:
-            manifest = self._ensure_manifest()
             # manifest.name becomes a directory component: reject anything
             # that is not a plain identifier (path traversal guard).
             target_dir = target_dir / _validate_name(manifest.name)
@@ -165,7 +258,7 @@ class ModelUnpacker:
                 # out to this for repository auto-unpack and for untrusted
                 # uploads, and the worker puts the model dir on `sys.path`, so
                 # an unlisted `1/json.py` shadows a stdlib import and runs.
-                for rel_path, entry in self._ensure_manifest().files.items():
+                for rel_path, entry in manifest.files.items():
                     out_path = _safe_out_path(target_dir, rel_path)
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(rel_path) as src, open(out_path, "wb") as dst:
@@ -212,9 +305,17 @@ class ModelUnpacker:
             raise FileNotFoundError(f"Artifact not found: {self.artifact_path}")
 
         with zipfile.ZipFile(self.artifact_path, "r") as zf:
-            manifest_raw = zf.read("manifest.json").decode("utf-8")
+            manifest_raw = _read_manifest_bytes(zf).decode("utf-8")
             manifest = Manifest.from_dict(_json.loads(manifest_raw))
             self.manifest = manifest
+
+            _validate_manifest_layout(manifest)
+
+            # Signature first: nothing may be written for an artifact whose
+            # manifest does not authenticate, and an unsigned manifest is not
+            # acceptable when a verification key is configured.
+            if verify_key is not None:
+                _verify_manifest_signature(manifest_raw, manifest, verify_key)
 
             if prepend_name:
                 extract_dir = target_dir / _validate_name(manifest.name)
@@ -228,7 +329,10 @@ class ModelUnpacker:
                 except KeyError:
                     raise ArtifactCorruptedError(f"File missing in artifact: {rel_path}")
 
-                # Single pass: stream-read, hash, and write
+                # Single pass: stream-read, hash, and write. The declared
+                # size bounds the write: a member that ships more bytes than
+                # the manifest declares is aborted before the excess is
+                # written (see `_copy_verified`).
                 h = hashlib.sha256()
                 written = 0
                 out_path = _safe_out_path(extract_dir, rel_path)
@@ -236,6 +340,11 @@ class ModelUnpacker:
                 with zf.open(info) as src, open(out_path, "wb") as dst:
                     while chunk := src.read(65536):
                         written += len(chunk)
+                        if written > entry.size:
+                            raise ArtifactCorruptedError(
+                                f"Size mismatch for {rel_path}: manifest declares "
+                                f"{entry.size} bytes, archive holds more"
+                            )
                         h.update(chunk)
                         dst.write(chunk)
 
@@ -252,15 +361,6 @@ class ModelUnpacker:
                         f"Size mismatch for {rel_path}: manifest declares "
                         f"{entry.size} bytes, archive holds {written}"
                     )
-
-            # Verify signature
-            if verify_key and manifest.signature:
-                manifest_dict = _json.loads(manifest_raw)
-                manifest_dict.pop("signature", None)
-                canonical = json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"))
-                expected = hmac.new(verify_key, canonical.encode(), hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected, manifest.signature):
-                    raise SignatureInvalidError("Artifact signature verification failed")
 
         return manifest, extract_dir
 

@@ -21,6 +21,7 @@ from lite_server.artifact import (
     _should_ignore,
 )
 from lite_server.artifact.packer import _validate_version, _validate_name, _resolve_version_dir
+from lite_server.artifact import unpacker as unpacker_module
 
 
 class TestShouldIgnore:
@@ -497,13 +498,17 @@ class TestModelUnpacker:
         assert (target / "my_model" / "1" / "config.yaml").read_text() == "stream: true\n"
 
     def test_unpack_and_validate_detects_corruption(self, artifact, tmp_path):
-        """Single-pass: corrupted file must be detected during extraction."""
+        """Single-pass: corrupted file must be detected during extraction.
+
+        The replacement is the same length as the original so this pins the
+        checksum check rather than the (now earlier) over-size abort.
+        """
         tampered = tmp_path / "tampered.lma"
         with zipfile.ZipFile(artifact, "r") as src:
             with zipfile.ZipFile(tampered, "w") as dst:
                 for info in src.infolist():
                     if info.filename == "1/model.py":
-                        dst.writestr(info, "tampered content")
+                        dst.writestr(info, "tampered_data!")
                     else:
                         dst.writestr(info, src.read(info.filename))
 
@@ -525,6 +530,85 @@ class TestModelUnpacker:
         unpacker = ModelUnpacker(tmp_path / "missing.lma")
         with pytest.raises(FileNotFoundError):
             unpacker.validate()
+
+    # ===== fail-closed signature verification =====
+    #
+    # A configured verification key means "only signed artifacts are
+    # acceptable". An unsigned manifest used to skip the check entirely, and
+    # `unpack_and_validate` verified only after writing every member.
+
+    def test_validate_rejects_unsigned_artifact_when_key_configured(self, artifact):
+        key = b"secret_key_32_bytes_long_12345678"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(artifact).validate(verify_key=key)
+
+    def test_unpack_and_validate_rejects_unsigned_artifact_when_key_configured(
+            self, artifact, tmp_path):
+        key = b"secret_key_32_bytes_long_12345678"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(artifact).unpack_and_validate(
+                tmp_path / "extracted", verify_key=key)
+
+    def test_unpack_and_validate_verifies_signature_before_writing(self, artifact, tmp_path):
+        key = b"secret_key_32_bytes_long_12345678"
+        signed = ModelPacker(
+            artifact.parent.parent / "my_model", version="1"
+        ).pack(artifact.parent, sign_key=key)
+        target = tmp_path / "extracted"
+        with pytest.raises(SignatureInvalidError):
+            ModelUnpacker(signed).unpack_and_validate(
+                target, verify_key=b"wrong_key_32_bytes_long_123456789",
+                prepend_name=False)
+        assert list(target.iterdir()) == [], (
+            "no member may be written before the manifest signature verifies")
+
+    def test_unpack_and_validate_bounds_an_over_declared_member(self, artifact, tmp_path):
+        """A member larger than its declared size must be aborted while
+        streaming: the declared size is the input to the server's size cap."""
+        lying = tmp_path / "size-lie.lma"
+        with zipfile.ZipFile(artifact, "r") as src:
+            manifest = json.loads(src.read("manifest.json").decode("utf-8"))
+            for entry in manifest["files"].values():
+                entry["size"] = 1
+            with zipfile.ZipFile(lying, "w") as dst:
+                dst.writestr("manifest.json", json.dumps(manifest))
+                for info in src.infolist():
+                    if info.filename != "manifest.json":
+                        dst.writestr(info, src.read(info.filename))
+
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
+            ModelUnpacker(lying).unpack_and_validate(target, prepend_name=False)
+
+        written = [p for p in target.rglob("*") if p.is_file()]
+        assert written, "the extraction should have started before aborting"
+        assert all(p.stat().st_size <= 1 for p in written), (
+            "the unpack wrote more bytes than the manifest declared: "
+            + ", ".join(f"{p.name}={p.stat().st_size}" for p in written))
+
+    def test_missing_verification_key_file_is_an_error(self, tmp_path):
+        from lite_server.artifact import _load_key
+        key_path = tmp_path / "missing.key"
+        with pytest.raises(FileNotFoundError):
+            _load_key(key_path)
+        assert not key_path.exists()
+
+    def test_cli_unpack_missing_key_file_fails_without_creating_it(
+            self, artifact, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from lite_server import cli
+
+        key_path = tmp_path / "missing.key"
+        monkeypatch.setenv("LITE_SERVER_SIGN_KEY", str(key_path))
+        args = SimpleNamespace(
+            artifact=str(artifact),
+            target_dir=str(tmp_path / "extracted"),
+            expect_version=None,
+            flat=True,
+        )
+        assert cli._cmd_unpack(args) == 1
+        assert not key_path.exists(), "verification must never generate a key"
 
     # ===== declared-size verification (zip-bomb cap input) =====
     #
@@ -575,6 +659,134 @@ class TestModelUnpacker:
         unpacker = ModelUnpacker(sizeless)
         with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
             unpacker.unpack(tmp_path / "extracted", prepend_name=False)
+
+
+class _BoundedMember:
+    """Zip member that refuses an unbounded read(size=None)."""
+
+    def __init__(self, payload: bytes):
+        self._payload = payload
+        self._pos = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, size=None):
+        if size is None:
+            raise AssertionError("validate() must not call read() without a size")
+        chunk = self._payload[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _BoundedZip:
+    """Minimal ZipFile stand-in whose `read()` is forbidden outright."""
+
+    def __init__(self, members: dict[str, bytes]):
+        self._members = members
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, name=None, pwd=None):
+        raise AssertionError(
+            "validate() must stream members via open(), never ZipFile.read()")
+
+    def open(self, name, pwd=None):
+        if name not in self._members:
+            raise KeyError(name)
+        return _BoundedMember(self._members[name])
+
+
+class TestValidateStreamsMembers:
+    """validate() must hash in chunks instead of materializing every member.
+
+    A small deflate zip bomb expands fully in RAM under `zf.read()` before
+    the post-unpack size cap can run; validation therefore streams each
+    member (and the manifest) in fixed-size chunks.
+    """
+
+    @staticmethod
+    def _install(monkeypatch, members: dict[str, bytes]):
+        monkeypatch.setattr(
+            unpacker_module.zipfile, "ZipFile", lambda *a, **k: _BoundedZip(members))
+
+    def _manifest_entry(self, payload: bytes) -> dict:
+        return {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+    def test_validate_streams_every_member(self, tmp_path, monkeypatch):
+        payload = b"x" * (3 * 65536 + 7)  # several chunks
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": self._manifest_entry(payload)},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        parsed = ModelUnpacker(artifact).validate()
+
+        assert "1/model.py" in parsed.files
+
+    def test_validate_rejects_size_mismatch_while_streaming(self, tmp_path, monkeypatch):
+        payload = b"y" * 100
+        entry = {"size": 10, "sha256": hashlib.sha256(payload).hexdigest()}
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": entry},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="Size mismatch"):
+            ModelUnpacker(artifact).validate()
+
+    def test_validate_rejects_checksum_mismatch(self, tmp_path, monkeypatch):
+        payload = b"z" * 100
+        entry = {"size": len(payload), "sha256": "0" * 64}
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": entry},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode(),
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="Checksum mismatch"):
+            ModelUnpacker(artifact).validate()
+
+    def test_validate_bounds_the_manifest(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(unpacker_module, "_MANIFEST_MAX_BYTES", 64)
+        payload = b"x"
+        manifest = {
+            "manifest_version": "1.0", "name": "m", "version": "1",
+            "files": {"1/model.py": self._manifest_entry(payload)},
+        }
+        self._install(monkeypatch, {
+            "manifest.json": json.dumps(manifest).encode() * 4,
+            "1/model.py": payload,
+        })
+        artifact = tmp_path / "fake.lma"
+        artifact.write_bytes(b"")
+
+        with pytest.raises(ArtifactCorruptedError, match="manifest.json"):
+            ModelUnpacker(artifact).validate()
 
 
 class TestArtifactCache:
@@ -694,6 +906,101 @@ class TestUnpackAndValidatePathSafety:
 
         assert not (tmp_path / "escaped.txt").exists(), \
             "a crafted manifest must not write outside the target directory"
+
+
+class TestManifestLayoutValidation:
+    """Manifest paths must stay inside the artifact's declared version layout.
+
+    A .lma is unpacked flat into the upload staging root and every top-level
+    directory is then moved into the model repository with swap semantics. A
+    version-1 artifact that lists ``2/model.py`` would therefore replace
+    version 2 without a force flag. Manifest paths are attacker-controlled
+    input, so the unpacker confines them to the layout the packer writes: a
+    version directory (bare or ``v``-prefixed) plus a few root files.
+    """
+
+    @staticmethod
+    def _artifact(tmp_path, version, files):
+        artifact = tmp_path / "artifact.lma"
+        manifest = {
+            "manifest_version": "1.0",
+            "name": "m",
+            "version": version,
+            "files": {
+                rel: {
+                    "size": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+                for rel, content in files.items()
+            },
+        }
+        with zipfile.ZipFile(artifact, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            for rel, content in files.items():
+                zf.writestr(rel, content)
+        return artifact
+
+    def test_accepts_bare_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"1/model.py": b"x"})
+        assert "1/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_v_prefixed_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"v1/model.py": b"x"})
+        assert "v1/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_nested_file_inside_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"1/pkg/model.py": b"x"})
+        assert "1/pkg/model.py" in ModelUnpacker(artifact).validate().files
+
+    def test_accepts_root_public_files(self, tmp_path):
+        artifact = self._artifact(
+            tmp_path,
+            "1",
+            {
+                "1/model.py": b"x",
+                "requirements.txt": b"torch\n",
+                "README.md": b"# m\n",
+                "readme.md": b"# m\n",
+            },
+        )
+        manifest = ModelUnpacker(artifact).validate()
+        assert "requirements.txt" in manifest.files
+
+    def test_rejects_foreign_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).validate()
+
+    def test_rejects_arbitrary_root_file(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"evil_root.py": b"x"})
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).validate()
+
+    def test_unpack_refuses_foreign_version_dir_without_writing(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).unpack(target, prepend_name=False)
+        assert not (target / "2").exists()
+        assert not (target / "model.py").exists()
+
+    def test_unpack_and_validate_refuses_foreign_version_dir(self, tmp_path):
+        artifact = self._artifact(tmp_path, "1", {"2/model.py": b"x"})
+        target = tmp_path / "extracted"
+        with pytest.raises(ArtifactCorruptedError, match="version layout"):
+            ModelUnpacker(artifact).unpack_and_validate(target, prepend_name=False)
+        assert not (target / "2").exists()
+
+    def test_unpack_still_accepts_valid_layout(self, tmp_path):
+        artifact = self._artifact(
+            tmp_path,
+            "1",
+            {"1/model.py": b"x", "requirements.txt": b"torch\n"},
+        )
+        target = tmp_path / "extracted"
+        ModelUnpacker(artifact).unpack(target, prepend_name=False)
+        assert (target / "1" / "model.py").read_text() == "x"
+        assert (target / "requirements.txt").read_text() == "torch\n"
 
 
 class TestArtifactCacheAudit:

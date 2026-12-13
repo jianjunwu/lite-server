@@ -475,3 +475,45 @@ class TestOpenLoop:
         assert result.successful > 0
         # With concurrency=3, rate=200, sleep=10ms: max in-flight ≤ 3
         assert max_inflight <= 3
+
+    @pytest.mark.asyncio
+    async def test_open_loop_caps_stored_errors(self):
+        """A failing target must not grow result.errors without bound."""
+        async def failing_target(payload):
+            raise RuntimeError("boom")
+
+        engine = BenchmarkEngine()
+        result = await engine.run(
+            target=failing_target,
+            payload={},
+            concurrency=8,
+            rate=10_000,
+            total_requests=300,
+        )
+        assert result.successful == 0
+        assert result.failed == 300
+        assert result.total_requests == 300
+        # Only the first 100 messages are retained; `failed` is the total and
+        # `errors_truncated` accounts for messages that were not stored.
+        assert len(result.errors) <= 100
+        assert result.errors_truncated == 300 - len(result.errors)
+
+
+@pytest.mark.asyncio
+async def test_inflight_tracker_discards_completed_tasks():
+    """Tracking must hold in-flight tasks only, not every dispatched task."""
+    from lite_server.benchmark.benchmark import _InflightTasks
+
+    async def quick():
+        await asyncio.sleep(0)
+        return None
+
+    tracker = _InflightTasks()
+    tasks = [asyncio.create_task(quick()) for _ in range(4)]
+    for task in tasks:
+        tracker.add(task)
+    assert len(tracker) == 4
+    await asyncio.gather(*tasks)
+    # Done callbacks run on the next event-loop turn.
+    await asyncio.sleep(0)
+    assert len(tracker) == 0

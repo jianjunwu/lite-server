@@ -1,6 +1,8 @@
 """Local-account auth: login, cookie sessions, RBAC, password policy."""
 
+import asyncio
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import httpx
@@ -8,7 +10,7 @@ import pytest
 
 import lite_server.webui.auth as auth_module
 from lite_server.webui.app import build_app
-from lite_server.webui.auth import UserStore
+from lite_server.webui.auth import RequestBodyTooLarge, UserStore, _json_body
 from lite_server.webui.config import InstanceStore
 
 
@@ -262,6 +264,25 @@ def test_should_reject_overlong_password_with_400_not_500(ctx):
     assert res.status_code == 400
 
 
+def test_should_truncate_login_attempt_username_consistently(ctx):
+    # login_attempts is keyed by a username the login route never validates;
+    # a 64 KiB body could otherwise be persisted per row. The write and every
+    # query/delete must clip identically so lock counting stays consistent.
+    long_name = "q" * 1000
+    for _ in range(auth_module.LOCK_THRESHOLD):
+        ctx["store"].record_failed_attempt("127.0.0.1", long_name)
+    rows = ctx["store"]._db.query(
+        "SELECT username FROM login_attempts WHERE ip = ?", ("127.0.0.1",))
+    assert rows
+    assert all(len(r["username"]) == auth_module.LOGIN_ATTEMPT_FIELD_MAX for r in rows)
+
+    since = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    assert len(ctx["store"].failed_attempts(username=long_name, since=since)) \
+        == auth_module.LOCK_THRESHOLD
+    ctx["store"].clear_failed_attempts(long_name)
+    assert ctx["store"].failed_attempts(username=long_name, since=since) == []
+
+
 def test_should_return_401_not_500_when_login_password_exceeds_bcrypt_limit(ctx):
     # bcrypt rejects passwords over 72 bytes with ValueError; the login
     # endpoint must turn that into a plain invalid-credentials 401.
@@ -372,3 +393,58 @@ def test_should_reject_new_password_equal_to_old(ctx):
     res = client.post("/api/auth/change-password", headers=CSRF, json={
         "currentPassword": "boot-pass-1", "newPassword": "boot-pass-1"})
     assert res.status_code == 400
+
+
+# ===== bounded auth request bodies =====
+#
+# /api/auth/login|register|totp are reachable without a session. Reading the
+# whole body before authentication lets a chunked multi-GB payload exhaust
+# BFF memory, so the reader is bounded and rejects oversized bodies up front.
+
+def test_should_reject_oversized_login_body_with_413_before_verifying(ctx, monkeypatch):
+    verified = []
+    monkeypatch.setattr(ctx["store"], "verify",
+                        lambda *args, **kwargs: verified.append(args))
+
+    res = ctx["client"].post(
+        "/api/auth/login",
+        headers={**CSRF, "content-type": "application/json"},
+        content=b"x" * (1024 * 1024),
+    )
+
+    assert res.status_code == 413
+    assert res.json() == {"error": "request_body_too_large"}
+    assert verified == [], "an oversized body must not reach password verification"
+
+
+def test_should_cap_streamed_auth_body_without_content_length():
+    class StreamRequest:
+        headers = {}
+
+        async def stream(self):
+            yield b"a" * (32 * 1024)
+            yield b"b" * (40 * 1024)  # total exceeds the 64 KiB cap
+            raise AssertionError("the reader must stop once the cap is exceeded")
+
+    with pytest.raises(RequestBodyTooLarge):
+        asyncio.run(_json_body(StreamRequest()))
+
+
+def test_should_still_parse_a_normal_auth_body():
+    class StreamRequest:
+        headers = {"content-length": "27"}
+
+        async def stream(self):
+            yield b'{"username": "alice", "x": 1}'
+
+    assert asyncio.run(_json_body(StreamRequest())) == {"username": "alice", "x": 1}
+
+
+def test_should_map_malformed_auth_body_to_empty_dict():
+    class StreamRequest:
+        headers = {}
+
+        async def stream(self):
+            yield b"{not json"
+
+    assert asyncio.run(_json_body(StreamRequest())) == {}

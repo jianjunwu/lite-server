@@ -207,6 +207,7 @@ pub(super) fn reject_queue_timeout(item: QueueItem) {
     let _ = item.response_tx.send(pb::Response {
         uid: item.uid.clone(),
         payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+            error_origin: None,
             status: Some(pb::Status {
                 code: "Error".to_string(),
                 message: "503".to_string(),

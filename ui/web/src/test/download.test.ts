@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadModelPackage, __test__ } from '../api/download';
+import { ApiError, setAdminKey } from '../api/client';
+import { setKeyRequester } from '../api/mutations';
 
 interface WriteRec {
   position: number;
@@ -9,6 +11,8 @@ interface WriteRec {
 interface PickerOptions {
   /** Size of the file already on disk; the resume paths read this first. */
   fileSize?: number;
+  /** Existing file content when the resume check needs to read the prefix. */
+  fileContent?: string;
   /** Fail the first write, as a disk fault would. */
   writeError?: Error;
 }
@@ -39,6 +43,7 @@ function installPicker(opts: PickerOptions = {}) {
   };
   const getFile = vi.fn(async () => {
     order.push('getFile');
+    if (opts.fileContent !== undefined) return new File([opts.fileContent], 'partial');
     return { size: opts.fileSize ?? 0 } as File;
   });
   const picker = vi.fn(async (_opts?: { suggestedName?: string }) => {
@@ -78,6 +83,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setKeyRequester(null);
   delete (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
 });
 
@@ -107,6 +113,23 @@ describe('downloadModelPackage', () => {
     // No Range header on a fresh download.
     const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
     expect('range' in reqHeaders).toBe(false);
+  });
+
+  it('should_open_the_save_picker_before_starting_a_fresh_download', async () => {
+    // The picker needs the click's transient user activation. A cold pack can
+    // stall for minutes before the first byte, so fetching first would let
+    // the activation expire and make showSaveFilePicker throw SecurityError.
+    const { order } = installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(order).toEqual(['pick', 'fetch']);
   });
 
   it('should_resume_from_stored_offset_with_if_range', async () => {
@@ -291,32 +314,21 @@ describe('downloadModelPackage', () => {
     expect(cancelSpy).toHaveBeenCalled();
   });
 
-  it('should_release_the_response_stream_when_the_picker_is_cancelled', async () => {
+  it('should_not_fetch_when_the_picker_is_cancelled', async () => {
+    // The picker runs before the request on the fresh path, so cancelling it
+    // must abandon the download rather than start a pack nobody will save.
     (window as unknown as { showSaveFilePicker: unknown }).showSaveFilePicker = vi.fn(
       async () => {
         throw new DOMException('The user aborted a request', 'AbortError');
       },
     );
-    const cancelSpy = vi.fn();
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('01234'));
-          },
-          cancel: cancelSpy,
-        }),
-        { headers: { etag: '"e1"', 'content-length': '10' } },
-      ),
-    );
+    const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toBeInstanceOf(ApiError);
     await expect(handle.promise).rejects.toThrow('download cancelled');
-
-    const init = fetchMock.mock.calls[0][1] as RequestInit;
-    expect(init.signal?.aborted).toBe(true);
-    expect(cancelSpy).toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('should_rethrow_and_release_the_stream_when_createWritable_fails', async () => {
@@ -347,13 +359,273 @@ describe('downloadModelPackage', () => {
   });
 
   it('should_fall_back_to_anchor_navigation_without_fs_access_api', async () => {
-    // No showSaveFilePicker installed.
+    // No showSaveFilePicker installed; the URL is preflighted first.
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(null, { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, 'click')
       .mockImplementation(() => {});
     const handle = downloadModelPackage('prod', 'm', '1');
     await handle.promise;
     expect(click).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('HEAD');
+    // A plain anchor cannot be cancelled; do not advertise one.
+    expect(handle.cancellable).toBe(false);
     click.mockRestore();
+  });
+
+  it('should_fail_the_fallback_without_navigating_when_the_preflight_rejects', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: 'not found' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toThrow('HTTP 404');
+    expect(click).not.toHaveBeenCalled();
+    click.mockRestore();
+  });
+
+  it('should_preflight_with_a_ranged_get_when_head_is_unsupported', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null, { status: 405 });
+      return new Response(new Uint8Array([0]), { status: 206 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const ranged = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(ranged.range).toBe('bytes=0-0');
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+});
+
+describe('authenticated anchor fallback', () => {
+  function stubObjectUrls() {
+    const createObjectURL = vi.fn(() => 'blob:mock-package');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    return { createObjectURL, revokeObjectURL };
+  }
+
+  it('should_fetch_with_the_browser_admin_key_instead_of_an_anonymous_anchor', async () => {
+    // No File System Access API: the fallback would normally be an anchor,
+    // which cannot attach headers. The BFF has no server-side key here, so an
+    // anchor navigation would 401 while the preflight (with the header) passed.
+    setAdminKey('prod', 'browser-key');
+    const payload = new Blob(['package-bytes']);
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      new Response(payload, {
+        status: 200,
+        headers: { etag: '"e1"', 'content-length': String(payload.size) },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    const result = await handle.promise;
+
+    expect(result.fileName).toBe('m_v1.lma');
+    // One authenticated request carrying the header, not a header-less HEAD.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain('/versions/1/download');
+    expect((init?.method ?? 'GET')).toBe('GET');
+    expect((init?.headers as Record<string, string>)['x-admin-key']).toBe('browser-key');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(handle.cancellable).toBe(false);
+    click.mockRestore();
+  });
+
+  it('should_reject_an_authenticated_fallback_above_the_size_cap', async () => {
+    setAdminKey('prod', 'browser-key');
+    const fetchMock = vi.fn(async () =>
+      new Response('x', {
+        status: 200,
+        headers: {
+          'content-length': String(__test__.AUTHENTICATED_FALLBACK_LIMIT_BYTES + 1),
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await expect(handle.promise).rejects.toThrow(/too large/i);
+    await expect(handle.promise).rejects.toBeInstanceOf(ApiError);
+    // Never materialize an over-cap package as an in-memory Blob.
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    click.mockRestore();
+  });
+
+  it('should_keep_the_anonymous_anchor_when_no_browser_admin_key_is_stored', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(null, { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { createObjectURL } = stubObjectUrls();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('HEAD');
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+});
+
+describe('download admin key prompt', () => {
+  it('should_prompt_for_the_key_and_send_it_before_the_first_request', async () => {
+    const prompt = vi.fn(async () => 'typed-key');
+    setKeyRequester(prompt);
+    installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await downloadModelPackage('prod', 'm', '1').promise;
+
+    expect(prompt).toHaveBeenCalledWith('prod');
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['x-admin-key']).toBe('typed-key');
+  });
+
+  it('should_abort_without_a_request_when_the_key_prompt_is_cancelled', async () => {
+    setKeyRequester(async () => null);
+    const { picker } = installPicker();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+
+    await expect(handle.promise).rejects.toThrow('download cancelled');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(picker).not.toHaveBeenCalled();
+  });
+
+  it('should_prompt_for_a_key_in_the_anchor_fallback_when_none_is_stored', async () => {
+    setKeyRequester(async () => 'typed-key');
+    const payload = new Blob(['package-bytes']);
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(payload, {
+          status: 200,
+          headers: { etag: '"e1"', 'content-length': String(payload.size) },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:mock'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await downloadModelPackage('prod', 'm', '1').promise;
+
+    // The prompted key turns the header-less anchor navigation into an
+    // authenticated fetch, exactly as a stored key already does.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const headers = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['x-admin-key']).toBe('typed-key');
+    click.mockRestore();
+  });
+});
+
+describe('download resume fingerprint', () => {
+  // SHA-256("01234")
+  const HASH_01234 = 'c565fe03ca9b6242e01dfddefe9bba3d98b270e19cd02fd85ceaf75e2b25bf12';
+
+  it('should_restart_when_a_same_size_file_has_a_different_prefix', async () => {
+    // The stored resume state expects the partial file to start with
+    // "01234"; the user picked a different 5-byte file ("xxxxx"). Size alone
+    // would accept it and splice two artifacts together.
+    const { writes, state, order } = installPicker({ fileContent: 'xxxxx' });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma', prefixHash: HASH_01234 }),
+    );
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['0123456789'], { headers: { etag: '"e1"', 'content-length': '10' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    expect(order).toEqual(['pick', 'getFile', 'fetch']);
+    const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect('range' in reqHeaders).toBe(false);
+    expect(state.writableOpts).toEqual([{ keepExistingData: false }]);
+    expect(writes.map((w) => w.position)).toEqual([0]);
+    expect(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))).toBeNull();
+  });
+
+  it('should_resume_when_the_existing_prefix_matches_the_fingerprint', async () => {
+    const { writes, state, order } = installPicker({ fileContent: '01234' });
+    localStorage.setItem(
+      __test__.storageKey('prod', 'm', '1'),
+      JSON.stringify({ etag: '"e1"', offset: 5, fileName: 'm_v1.lma', prefixHash: HASH_01234 }),
+    );
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      order.push('fetch');
+      return okResponse(['56789'], {
+        status: 206,
+        headers: { etag: '"e1"', 'content-range': 'bytes 5-9/10', 'content-length': '5' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = downloadModelPackage('prod', 'm', '1');
+    await handle.promise;
+
+    const reqHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(reqHeaders['range']).toBe('bytes=5-');
+    expect(state.writableOpts).toEqual([{ keepExistingData: true }]);
+    expect(writes.map((w) => w.position)).toEqual([5]);
+  });
+
+  it('should_persist_the_prefix_fingerprint_when_a_download_pauses', async () => {
+    installPicker();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new TextEncoder().encode('01234'));
+            } else {
+              controller.error(new Error('connection reset'));
+            }
+          },
+        }),
+        { headers: { etag: '"e1"', 'content-length': '10' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(downloadModelPackage('prod', 'm', '1').promise).rejects.toThrow();
+
+    const stored = JSON.parse(localStorage.getItem(__test__.storageKey('prod', 'm', '1'))!);
+    expect(stored.offset).toBe(5);
+    expect(stored.prefixHash).toBe(HASH_01234);
   });
 });

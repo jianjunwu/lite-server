@@ -18,11 +18,11 @@
 //! so it covers all `/v1` endpoints without leaking onto `/v2`, gRPC, custom
 //! routes, or admin. It is independent of per-model `policies.auth`; when both
 //! are configured they apply in addition to each other. The check lives in the
-//! handlers rather than in `route_layer`: axum 0.7.9 applies route layers only
+//! handlers rather than in `route_layer`: axum applies route layers only
 //! to paths registered on the router at call time, so a route layer around
 //! the codec-mounted routes would cover `/health` and `/v2` too.
 
-use super::inference::{run_infer, run_openai_infer};
+use super::inference::run_openai_infer;
 use super::{ApiBody, RequestBody};
 use crate::error::AppError;
 use crate::http::api_error::ProtocolError;
@@ -358,17 +358,11 @@ async fn forward_legacy(
         .await
         .map_err(|error| ProtocolError { error, protocol })
     } else {
-        run_infer(
-            state,
-            route.model,
-            None,
-            "/predict".to_string(),
-            headers,
-            body,
-            cx.inner,
-            crate::request_context::ProtocolHint::new(protocol),
-        )
-        .await
+        // A legacy model still takes the thin-forward path inside `do_infer`
+        // (the typed payload is built but the raw body is forwarded), but the
+        // envelope must carry the OpenAI endpoint path: the codec selects the
+        // request shape from it, and `/predict` is not an OpenAI endpoint.
+        run_openai_infer(state, endpoint, route.model, headers, body, cx).await
     }
 }
 
@@ -527,7 +521,7 @@ mod audit_tests {
             .route("/v1/embeddings", axum::routing::post(embeddings_handler))
             .route("/v1/models", axum::routing::get(v1_models_handler))
             .route(
-                "/v1/models/:model",
+                "/v1/models/{model}",
                 axum::routing::get(v1_model_retrieve_handler),
             )
             .with_state(state)

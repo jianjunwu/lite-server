@@ -2,13 +2,37 @@
 //! coordination from outlier-ejection state, and load-failure marking.
 
 use super::WorkerManager;
+use crate::config::ReadinessPolicy;
 use crate::inference_queue::{model_version_key, OutlierState};
 use crate::registry::types::VersionStatus;
 use crate::registry::ModelRegistry;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+
+/// Process-wide readiness rollup policy. The server config is immutable for
+/// the lifetime of the process, so a static is a faithful carrier: the gRPC
+/// health sync runs from background tasks that have no path to `Config`.
+static READINESS_POLICY: AtomicU8 = AtomicU8::new(0);
+
+/// Install the configured readiness rollup policy (called once by the
+/// composition root before workers start). 0 = any, 1 = all.
+pub fn set_readiness_policy(policy: ReadinessPolicy) {
+    let encoded = match policy {
+        ReadinessPolicy::Any => 0,
+        ReadinessPolicy::All => 1,
+    };
+    READINESS_POLICY.store(encoded, Ordering::Relaxed);
+}
+
+fn readiness_policy() -> ReadinessPolicy {
+    match READINESS_POLICY.load(Ordering::Relaxed) {
+        1 => ReadinessPolicy::All,
+        _ => ReadinessPolicy::Any,
+    }
+}
 
 /// Transport-neutral health status pushed through [`HealthReporter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +69,9 @@ pub(super) struct GrpcHealthState {
 pub(super) type GrpcHealthHandle = Arc<RwLock<Option<GrpcHealthState>>>;
 
 /// Push registry health to the gRPC Health service:
-/// - service `""` — whole server: SERVING while any version is serving
+/// - service `""` — whole server: follows `health.readiness_policy` (`any`:
+///   SERVING while any version is serving; `all`: SERVING only when every
+///   loaded version is serving, and NOT_SERVING for an empty registry)
 /// - service `"{model}"` — SERVING when the model's active version is serving;
 ///   Loading/Failed/no-active → NOT_SERVING
 ///
@@ -55,6 +81,16 @@ pub(super) type GrpcHealthHandle = Arc<RwLock<Option<GrpcHealthState>>>;
 /// health and a 503 from inference. Services for models no longer in the
 /// registry are cleared.
 async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
+    sync_grpc_health_with_policy(registry, handle, readiness_policy()).await;
+}
+
+/// Policy-explicit variant (unit-testable without touching the process
+/// global).
+async fn sync_grpc_health_with_policy(
+    registry: &ModelRegistry,
+    handle: &GrpcHealthHandle,
+    policy: ReadinessPolicy,
+) {
     let status = registry.server_status();
 
     // Mirror per-version readiness to Prometheus BEFORE the
@@ -73,7 +109,15 @@ async fn sync_grpc_health(registry: &ModelRegistry, handle: &GrpcHealthHandle) {
         return;
     };
 
-    let overall = if status.has_serving() {
+    let overall = match policy {
+        // An empty registry has nothing to serve, so `all` must not be
+        // vacuously ready.
+        ReadinessPolicy::Any => status.has_serving(),
+        ReadinessPolicy::All => {
+            !status.entries.is_empty() && status.entries.iter().all(|e| e.status.is_serving())
+        }
+    };
+    let overall = if overall {
         ServingState::Serving
     } else {
         ServingState::NotServing
@@ -208,7 +252,7 @@ fn reconcile_version_status(
         Some(o) => mv
             .workers
             .iter()
-            .filter(|w| o.is_usable(w.worker_id.as_u32() as usize))
+            .filter(|w| o.is_usable_observed(w.worker_id.as_u32() as usize))
             .count(),
         None => total,
     };
@@ -324,12 +368,19 @@ impl WorkerManager {
         let registry = self.registry.clone();
         let outlier_states = self.outlier_states.clone();
         let grpc_health = self.grpc_health.clone();
+        let shutdown = self.shutdown_token.clone();
         let model = model_name.to_string();
         let ver = version.to_string();
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    // Defense in depth: shutdown also aborts this task, but a
+                    // token check guarantees no tick starts after teardown
+                    // even if the abort races the interval wakeup.
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                };
                 let outlier = {
                     let guard = outlier_states.read().await;
                     guard.get(&task_key).cloned()
@@ -355,7 +406,23 @@ impl WorkerManager {
                 sync_grpc_health(&registry, &grpc_health).await;
             }
         });
-        self.status_coordinators.write().await.insert(key, handle);
+        self.replace_status_coordinator(key, handle).await;
+    }
+
+    /// Install a coordinator handle, aborting and returning any handle it
+    /// replaces. A plain `insert` would overwrite (and detach) a live task,
+    /// leaking it past the unload that should have stopped it.
+    async fn replace_status_coordinator(
+        &self,
+        key: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut coordinators = self.status_coordinators.write().await;
+        let previous = coordinators.insert(key, handle);
+        if let Some(previous) = &previous {
+            previous.abort();
+        }
+        previous
     }
 
     /// Stop the status coordinator for a model version (on unload).
@@ -364,6 +431,15 @@ impl WorkerManager {
         if let Some(handle) = self.status_coordinators.write().await.remove(&key) {
             handle.abort();
         }
+    }
+
+    /// Select the readiness rollup policy (`health.readiness_policy`) used by
+    /// the aggregate gRPC health service. Builder-style so the composition
+    /// root can chain it onto construction; the value is process-wide because
+    /// the server config is immutable after startup.
+    pub fn with_readiness_policy(self, policy: ReadinessPolicy) -> Self {
+        set_readiness_policy(policy);
+        self
     }
 
     /// Install the gRPC Health reporter (called once by start_grpc_server).
@@ -707,12 +783,144 @@ mod tests {
         );
     }
 
-    /// The per-version readiness gauge must be written even when gRPC
-    /// health is disabled. It used to be set only INSIDE the reporter scope,
-    /// which returns early when no reporter is installed (`grpc.enabled: false`
-    /// / `--no-grpc`) — so `liteserver_model_ready` was never emitted at all,
-    /// and an orchestrator or alert scraping it saw nothing while `/readyz` and
-    /// inference behaved perfectly normally.
+    // ===== readiness policy (aggregate gRPC service) =====
+    //
+    // The per-version readiness gauge must be written even when gRPC health is
+    // disabled. It used to be set only INSIDE the reporter scope, which returns
+    // early when no reporter is installed (`grpc.enabled: false` / `--no-grpc`)
+    // — so `liteserver_model_ready` was never emitted at all, and an
+    // orchestrator or alert scraping it saw nothing while `/readyz` and
+    // inference behaved perfectly normally.
+
+    /// Health reporter that records every pushed status in shared storage, so
+    /// a test can inspect it after the reporter was type-erased.
+    struct RecordingReporter {
+        statuses: Arc<std::sync::Mutex<std::collections::HashMap<String, ServingState>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HealthReporter for RecordingReporter {
+        async fn set_service_status(&self, service: &str, status: ServingState) {
+            self.statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(service.to_string(), status);
+        }
+
+        async fn clear_service_status(&self, service: &str) {
+            self.statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(service);
+        }
+    }
+
+    type RecordedStatuses = Arc<std::sync::Mutex<std::collections::HashMap<String, ServingState>>>;
+
+    fn recording_handle() -> (GrpcHealthHandle, RecordedStatuses) {
+        let statuses: RecordedStatuses =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let reporter: Arc<dyn HealthReporter> = Arc::new(RecordingReporter {
+            statuses: statuses.clone(),
+        });
+        let handle = Arc::new(RwLock::new(Some(GrpcHealthState {
+            reporter,
+            known_models: std::collections::HashSet::new(),
+            draining: false,
+        })));
+        (handle, statuses)
+    }
+
+    fn status_of(statuses: &RecordedStatuses, service: &str) -> Option<ServingState> {
+        statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service)
+            .copied()
+    }
+
+    /// `any` (the default) keeps a serving sibling enough for the aggregate.
+    #[tokio::test]
+    async fn aggregate_any_policy_serves_with_one_healthy_version() {
+        let reg = ready_registry(1);
+        reg.register(
+            "bad",
+            "1",
+            crate::config::ModelConfig::default(),
+            ModelType::LitAPI,
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        reg.mark_failed("bad", "1", "boom").unwrap();
+
+        let (handle, statuses) = recording_handle();
+        sync_grpc_health_with_policy(&reg, &handle, ReadinessPolicy::Any).await;
+
+        assert_eq!(status_of(&statuses, ""), Some(ServingState::Serving));
+        // Per-version/model services keep their own semantics.
+        assert_eq!(
+            status_of(&statuses, "bad"),
+            Some(ServingState::NotServing),
+            "a failed model stays not-serving even when the aggregate is ready"
+        );
+    }
+
+    /// `all` requires every loaded version to be serving.
+    #[tokio::test]
+    async fn aggregate_all_policy_requires_every_version() {
+        let reg = ready_registry(1);
+        reg.register(
+            "bad",
+            "1",
+            crate::config::ModelConfig::default(),
+            ModelType::LitAPI,
+            std::env::temp_dir(),
+        )
+        .unwrap();
+        reg.mark_failed("bad", "1", "boom").unwrap();
+
+        let (handle, statuses) = recording_handle();
+        sync_grpc_health_with_policy(&reg, &handle, ReadinessPolicy::All).await;
+
+        assert_eq!(
+            status_of(&statuses, ""),
+            Some(ServingState::NotServing),
+            "one non-serving version must take the aggregate down under `all`"
+        );
+        // Per-version services keep their own semantics regardless of policy.
+        assert_eq!(status_of(&statuses, "m/1"), Some(ServingState::Serving));
+    }
+
+    /// A fully serving registry is ready under `all`; an empty registry is
+    /// not (no models is not the same as all-models-serving).
+    #[tokio::test]
+    async fn aggregate_all_policy_ready_when_all_serve_and_not_when_empty() {
+        let reg = ready_registry(1);
+        let (handle, statuses) = recording_handle();
+        sync_grpc_health_with_policy(&reg, &handle, ReadinessPolicy::All).await;
+        assert_eq!(status_of(&statuses, ""), Some(ServingState::Serving));
+
+        let empty = ModelRegistry::new();
+        let (handle, statuses) = recording_handle();
+        sync_grpc_health_with_policy(&empty, &handle, ReadinessPolicy::All).await;
+        assert_eq!(status_of(&statuses, ""), Some(ServingState::NotServing));
+    }
+
+    /// Draining forces the aggregate down regardless of policy.
+    #[tokio::test]
+    async fn aggregate_draining_forces_not_serving_under_all_policy() {
+        let reg = ready_registry(1);
+        let (handle, statuses) = recording_handle();
+        handle
+            .write()
+            .await
+            .as_mut()
+            .expect("reporter installed")
+            .draining = true;
+        sync_grpc_health_with_policy(&reg, &handle, ReadinessPolicy::All).await;
+        assert_eq!(status_of(&statuses, ""), Some(ServingState::NotServing));
+    }
+
     #[tokio::test]
     async fn model_ready_gauge_is_written_without_a_grpc_reporter() {
         const MODEL: &str = "gauge-without-grpc";
@@ -748,5 +956,75 @@ mod tests {
             "the serving-state gauge must be written whether or not gRPC health is running"
         );
         crate::metrics::prometheus::remove_model_ready(MODEL, "1");
+    }
+
+    /// A repeated start (a load racing a stale coordinator, or a reload)
+    /// must abort the old task instead of overwriting the map entry and
+    /// leaking the task forever.
+    #[tokio::test]
+    async fn start_status_coordinator_aborts_previous_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let registry = Arc::new(ModelRegistry::new());
+        registry
+            .register(
+                "coord_replace",
+                "1",
+                crate::config::ModelConfig::default(),
+                ModelType::LitAPI,
+                std::env::temp_dir(),
+            )
+            .unwrap();
+        registry.mark_ready("coord_replace", "1").unwrap();
+        let wm = Arc::new(WorkerManager::new(
+            registry,
+            std::path::PathBuf::new(),
+            Arc::new(crate::inference_queue::InferenceQueue::new()),
+            "warn".to_string(),
+            Arc::new(crate::callback::CallbackRunner::new()),
+        ));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        // The flag is constructed inside the task body, so wait until the
+        // task actually started before replacing it. Aborting a task that was
+        // never polled would drop only its captured variables, never the flag.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let old = tokio::spawn({
+            let dropped = dropped.clone();
+            async move {
+                let _flag = DropFlag(dropped);
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            }
+        });
+        started_rx
+            .await
+            .expect("the old coordinator task must start");
+        wm.status_coordinators
+            .write()
+            .await
+            .insert(model_version_key("coord_replace", "1"), old);
+
+        wm.start_status_coordinator("coord_replace", "1", Duration::from_secs(3600))
+            .await;
+
+        // Abort is observed asynchronously, but the future (and its flag
+        // guard) is dropped as soon as the task is cancelled.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "start_status_coordinator must abort the previously registered task"
+        );
+        wm.stop_status_coordinator("coord_replace", "1").await;
     }
 }

@@ -2,47 +2,47 @@
   "files": {
     "crates/engine/src/config.rs": {
       "expires": "0.10.0",
-      "lines": 1377,
+      "lines": 1076,
       "owner": "H11"
     },
     "crates/engine/src/ensemble/exec.rs": {
       "expires": "0.10.0",
-      "lines": 2427,
+      "lines": 2320,
       "owner": "H8"
     },
     "crates/engine/src/ensemble/tests.rs": {
       "expires": "0.10.0",
-      "lines": 4313,
+      "lines": 4311,
       "owner": "H8"
     },
     "crates/engine/src/inference_queue.rs": {
       "expires": "0.10.0",
-      "lines": 3552,
+      "lines": 3526,
       "owner": "H14"
     },
     "crates/engine/src/metrics/prometheus.rs": {
       "expires": "0.10.0",
-      "lines": 3349,
+      "lines": 3257,
       "owner": "E7"
     },
     "crates/engine/src/worker/lifecycle.rs": {
       "expires": "0.10.0",
-      "lines": 4109,
+      "lines": 4065,
       "owner": "W10"
     },
     "crates/engine/src/worker/process.rs": {
       "expires": "0.10.0",
-      "lines": 3020,
+      "lines": 2783,
       "owner": "W10"
     },
     "crates/transport-grpc/src/grpc/admin.rs": {
       "expires": "0.10.0",
-      "lines": 2904,
+      "lines": 2890,
       "owner": "H15"
     },
     "crates/transport-grpc/src/grpc/mod.rs": {
       "expires": "0.10.0",
-      "lines": 3178,
+      "lines": 3099,
       "owner": "H15"
     },
     "crates/transport-http/src/http/handlers/admin.rs": {
@@ -52,7 +52,7 @@
     },
     "crates/transport-http/src/http/handlers/bidi.rs": {
       "expires": "0.10.0",
-      "lines": 1733,
+      "lines": 1658,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/config.rs": {
@@ -65,14 +65,9 @@
       "lines": 2615,
       "owner": "H15"
     },
-    "crates/transport-http/src/http/handlers/inference.rs": {
-      "expires": "0.10.0",
-      "lines": 1134,
-      "owner": "H8a"
-    },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4879,
+      "lines": 4788,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/tests.rs": {
@@ -92,7 +87,7 @@
     },
     "tests/integration_test.rs": {
       "expires": "0.10.0",
-      "lines": 6660,
+      "lines": 6518,
       "owner": "E6"
     },
     "tests/model_repository_test.rs": {

@@ -1,6 +1,9 @@
 //! Model lifecycle: load/unload/reload, warmup, LRU version-cap eviction,
 //! max_requests auto-recycle listener, and FILE_CHANGED hot-reload notify.
 
+use super::handshake::{
+    await_ready, exited_before_ready_message, line_too_long_message, ReadyOutcome,
+};
 use super::hooks::{execute_hook, policies_from_config};
 use super::launch::{
     ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
@@ -23,10 +26,19 @@ use crate::worker::protocol::*;
 use crate::worker::{select_warmup_route_method, warmup_fallback_budget};
 use futures::StreamExt;
 use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
+
+// Lifecycle serialization + post-warmup completion guard (kept in a child
+// module so this file stays under the size ratchet).
+mod locks;
+
+// Test-only pause points inside the load path (kept in a child module file so
+// this file stays under the size ratchet).
+#[cfg(test)]
+mod lifecycle_test_hooks;
 
 /// May phase-2 registration continue for this version? False once
 /// a concurrent unload removed the registry entry or flipped its status out
@@ -190,6 +202,8 @@ struct WorkerReady {
     worker_id: usize,
     device: String,
     endpoint: String,
+    /// Loopback credential injected into this process's environment.
+    server_token: String,
     /// Bundled with its Windows tree guard, which rides to the phase-2
     /// monitor; dropping the slot on any load error kills the whole tree.
     child: SupervisedChild,
@@ -233,6 +247,9 @@ impl WorkerManager {
             .await?;
 
         ensure_supported_backend(model_config.backend, model_name, version)?;
+        // A fresh credential per spawned process: a respawn must not inherit
+        // the token of the process it replaced.
+        let server_token = super::new_worker_token();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => {
                 // Shared resolver: discovery, this initial spawn, and
@@ -250,6 +267,7 @@ impl WorkerManager {
                     log_level: &self.log_level,
                     continuous_batching: model_config.continuous_batching,
                     server_http: self.server_http().as_deref(),
+                    server_token: &server_token,
                     startup_timeout: model_config.startup_timeout,
                 })
             }
@@ -263,12 +281,16 @@ impl WorkerManager {
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http().as_deref(),
+                server_token: &server_token,
                 startup_timeout: model_config.startup_timeout,
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
             }),
         }?;
 
+        // Startup duration is measured from process spawn to the ready
+        // handshake, so it reflects what an operator waits for.
+        let startup_started = std::time::Instant::now();
         let child = self.launcher.command(&spec)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -280,8 +302,8 @@ impl WorkerManager {
 
         // Tree supervision attaches before the worker can spawn descendants;
         // every error return below (and the load-error funnel dropping
-        // unregistered WorkerReadys) releases the job, and kill-on-job-close
-        // terminates the whole tree instead of just the direct child.
+        // unregistered WorkerReadys) releases the guard, which terminates the
+        // whole tree instead of just the direct child.
         let mut child = SupervisedChild::supervise(child, model_name, version, worker_id as u32);
 
         let stdout = child
@@ -301,40 +323,30 @@ impl WorkerManager {
         // load (via the spawn block's error path) as soon as shutdown
         // starts instead of holding the process until the timeout.
         let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        let n = tokio::select! {
+        let mut ready_line: Vec<u8> = Vec::new();
+        let context = format!("worker {worker_id} for {model_name} v{version}");
+        let outcome = tokio::select! {
             _ = self.shutdown_token.cancelled() => Err(AppError::Internal(
                 "load cancelled: server shutting down".to_string(),
             )),
-            result = timeout(
-                spec.startup_timeout,
-                reader.read_line(&mut ready_line),
-            ) => result
-                .map_err(|_| AppError::InferenceTimeout("worker startup timeout".to_string()))
-                .and_then(|r| r.map_err(AppError::Io)),
+            result = await_ready(&mut reader, &mut ready_line, spec.startup_timeout, &context) => result,
         }?;
-        let exited_check: Result<(), AppError> = if n == 0 {
-            let stderr = stderr.take().unwrap_or_else(|| unreachable!("piped"));
-            let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-            let msg = if stderr_tail.trim().is_empty() {
-                "worker exited before ready".to_string()
-            } else {
-                format!("worker exited before ready: {stderr_tail}")
-            };
-            Err(AppError::WorkerCrashed(msg))
-        } else {
-            Ok(())
+        let startup = match outcome {
+            ReadyOutcome::Ready(startup) => startup,
+            other => {
+                let stderr = stderr.take().unwrap_or_else(|| unreachable!("piped"));
+                let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
+                let msg = match other {
+                    ReadyOutcome::ExitedBeforeReady => exited_before_ready_message(&stderr_tail),
+                    _ => line_too_long_message(&context, &stderr_tail),
+                };
+                return Err(AppError::WorkerCrashed(msg));
+            }
         };
-        exited_check?;
+        // `into_inner` drops any stdout bytes the BufReader prefetched past the
+        // ready newline. The drain below only discards stdout, so dropping
+        // noise bytes is equivalent to reading them; the pipe is unaffected.
         let stdout = reader.into_inner();
-
-        let startup = WorkerHandshake::parse(ready_line.trim()).map_err(|e| match e {
-            HandshakeParseError::UnsupportedVersion(version) => AppError::Config(format!(
-                "worker {} for {} v{}: {}",
-                worker_id, model_name, version, e
-            )),
-            HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
-        })?;
         if startup.is_legacy() {
             warn!(
                 model = %model_name,
@@ -360,6 +372,12 @@ impl WorkerManager {
             Ok(())
         };
         not_ready?;
+
+        crate::metrics::prometheus::record_worker_startup(
+            model_name,
+            version,
+            startup_started.elapsed().as_secs_f64(),
+        );
 
         info!(
             "Worker {} for {} v{} ready (pid={:?})",
@@ -450,6 +468,7 @@ impl WorkerManager {
             worker_id,
             device,
             endpoint,
+            server_token,
             child,
             startup,
             prebound_client,
@@ -535,7 +554,28 @@ impl WorkerManager {
     /// registration, and spawn/handshake/warmup failures (for example
     /// [`AppError::Internal`], [`AppError::Io`], [`AppError::Backend`],
     /// [`AppError::WorkerCrashed`], [`AppError::InferenceTimeout`]).
+    /// # Errors
+    ///
+    /// Returns [`AppError::Config`] for invalid tunables or a rejected
+    /// capability gate, [`AppError::ModelNotFound`] when the model directory
+    /// is absent, and the spawn/handshake/warmup error when the model cannot
+    /// be brought to `Ready`.
     pub async fn load_model(
+        &self,
+        model_name: &str,
+        version: &str,
+        config: &ModelConfig,
+    ) -> Result<(), AppError> {
+        // Lock order: model lifecycle lock, then version lifecycle lock. The
+        // load may evict another version of this model (LRU), which takes that
+        // version's lock; the model lock keeps two simultaneous loads of
+        // different versions from waiting on each other's version locks.
+        let _model_guard = self.lock_model_lifecycle(model_name).await;
+        let _guard = self.lock_lifecycle(model_name, version).await;
+        self.load_model_locked(model_name, version, config).await
+    }
+
+    async fn load_model_locked(
         &self,
         model_name: &str,
         version: &str,
@@ -787,9 +827,10 @@ impl WorkerManager {
         let spawn_result: Result<(Vec<WorkerInfo>, Vec<Arc<WorkerZmqClient>>), AppError> = async {
             // Phase 1 — concurrent spawn + handshake (startup_concurrency;
             // 1 = legacy serial). Each future owns its child: on the first
-            // error the `?` drops the stream (in-flight handshakes die via
-            // kill_on_drop) and the completed-but-unregistered WorkerReadys
-            // in `ready` die the same way.
+            // error the `?` drops the stream (in-flight handshakes die with
+            // their SupervisedChild drop: kill_on_drop for the direct child,
+            // the tree guard for descendants) and the completed-but-
+            // unregistered WorkerReadys in `ready` die the same way.
             let concurrency = model_config.startup_concurrency.unwrap_or(1).max(1);
             let mut handshakes = futures::stream::iter((0..total_workers).map(|worker_id| {
                 self.spawn_and_handshake(
@@ -856,6 +897,7 @@ impl WorkerManager {
                 let WorkerReady {
                     device,
                     endpoint,
+                    server_token,
                     child,
                     startup,
                     prebound_client,
@@ -904,6 +946,9 @@ impl WorkerManager {
                     &model_config,
                     self.stream_channel_size,
                 );
+                // The handshake is the only source of the worker's protocol
+                // version; the transport gates cancel frames on it.
+                zmq_client.set_supports_cancel(supports_unary_cancel(startup.protocol_version));
                 zmq_clients_for_model.push(zmq_client.clone());
 
                 let pid = child.id();
@@ -930,6 +975,10 @@ impl WorkerManager {
                         version.to_string(),
                         worker_id as u32,
                         pid,
+                        super::restart::CrashRecovery {
+                            respawn_tx: Some(self.respawn_tx.clone()),
+                            refresh_status: self.refresh_status_closure(model_name, version),
+                        },
                     ),
                     Some(Arc::new(model_config.hooks.clone())),
                     self.hook_tasks.clone(),
@@ -982,6 +1031,7 @@ impl WorkerManager {
                     workers.entry(key.clone()).or_default().push(WorkerProcess {
                         worker_id: worker_id as u32,
                         endpoint,
+                        server_token,
                         shutdown_tx: Some(shutdown_tx),
                         done_rx: Some(done_rx),
                         kill_timeout: Duration::from_secs_f32(model_config.worker_kill_timeout),
@@ -1013,34 +1063,19 @@ impl WorkerManager {
             }
         };
 
-        // These post-registration steps fail precisely when a
-        // concurrent unload/shutdown removed the registry entry mid-load —
-        // funnel them into the same cleanup so the phase-2-registered
-        // workers are never stranded.
-        //
-        // If warmup is enabled the version enters WarmingUp
-        // (NOT_SERVING) here; the final Ready transition is deferred until the
-        // dummy warmup below completes. Disabled → straight to Ready (legacy).
+        // Publish the serving status only AFTER the inference queue is wired.
+        // The old no-warmup path marked the version Ready and registered the
+        // queue afterwards, so a request that observed Ready in that window
+        // found no queue and answered 503. Order: set_workers → register_model
+        // → mark_ready (or mark_warming_up when warmup defers Ready).
         let warmup = model_config.policies.warmup.clone();
-        let finalize: Result<(), AppError> = async {
-            self.registry
-                .set_workers(model_name, version, worker_infos.clone())?;
-            match warmup {
-                Some(ref p) if p.enabled => {
-                    self.registry.mark_warming_up(model_name, version)?;
-                }
-                _ => {
-                    self.registry.mark_ready(model_name, version)?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = finalize {
-            self.mark_load_failed(model_name, version);
-            self.teardown_version_runtime(model_name, version).await;
-            // Deregister custom families, same as the spawn-failure arm.
-            crate::metrics::prometheus::remove_custom_version_metrics(model_name, version);
+        let warmup_enabled = matches!(&warmup, Some(ref p) if p.enabled);
+
+        if let Err(e) = self
+            .registry
+            .set_workers(model_name, version, worker_infos.clone())
+        {
+            self.abandon_registered_load(model_name, version).await;
             return Err(e);
         }
 
@@ -1054,6 +1089,19 @@ impl WorkerManager {
             outlier.clone(),
             Some(self.respawn_tx.clone()),
         );
+
+        #[cfg(test)]
+        lifecycle_test_hooks::pause_before_ready(model_name, version).await;
+
+        let publish = if warmup_enabled {
+            self.registry.mark_warming_up(model_name, version)
+        } else {
+            self.registry.mark_ready(model_name, version)
+        };
+        if let Err(e) = publish {
+            self.abandon_registered_load(model_name, version).await;
+            return Err(e);
+        }
 
         // With the queue wired, drive N dummy inferences to warm
         // the engine before the version becomes Ready. The version is still
@@ -1073,14 +1121,7 @@ impl WorkerManager {
                 };
                 match warmup_result {
                     Ok(()) => {
-                        // A concurrent unload may have
-                        // removed the entry while the warmup ran — tear down
-                        // the runtime state instead of stranding it.
-                        if let Err(e) = self.registry.mark_ready(model_name, version) {
-                            self.mark_load_failed(model_name, version);
-                            self.teardown_version_runtime(model_name, version).await;
-                            return Err(e);
-                        }
+                        self.complete_warmup(model_name, version).await?;
                         info!(
                             model = %model_name, version = %version,
                             scope = ?policy.scope,
@@ -1153,6 +1194,17 @@ impl WorkerManager {
             .await;
 
         Ok(())
+    }
+
+    /// Tear down the runtime footprint of a load that failed after its
+    /// workers were registered (phase-2 spawn or the queue/status steps).
+    /// The registry entry stays `Failed` so `/health` can show why the
+    /// version is not serving; workers, queue, routes, and the version's
+    /// custom metric families are reaped through the shared teardown path.
+    async fn abandon_registered_load(&self, model_name: &str, version: &str) {
+        self.mark_load_failed(model_name, version);
+        self.teardown_version_runtime(model_name, version).await;
+        crate::metrics::prometheus::remove_custom_version_metrics(model_name, version);
     }
 
     /// Drive each warmup sample's dummy inferences through the inference queue
@@ -1746,48 +1798,16 @@ impl WorkerManager {
         }
     }
 
-    /// Enforce the model's `max_loaded_versions` strategy: evict
-    /// least-recently-used non-active versions until there is room for one
-    /// more. The active version is never evicted; if it is the only version
-    /// left, the limit is exceeded with a warning rather than blocking the
-    /// load (e.g. limit=1 must not break "load v2 → activate v2" cutover).
-    async fn enforce_max_loaded_versions(&self, model_name: &str) -> Result<(), AppError> {
-        let max = self
-            .registry
-            .strategy(model_name)
-            .and_then(|s| s.max_loaded_versions);
-        let Some(max) = max else { return Ok(()) };
-
-        loop {
-            let loaded = self.registry.list_versions(model_name).len();
-            if loaded < max {
-                return Ok(());
-            }
-            match self.registry.lru_eviction_candidate(model_name) {
-                Some(victim) => {
-                    info!(
-                        model = %model_name, version = %victim,
-                        max_loaded_versions = max,
-                        "evicting LRU version to satisfy max_loaded_versions"
-                    );
-                    self.unload_version(model_name, &victim).await?;
-                }
-                None => {
-                    warn!(
-                        model = %model_name, max_loaded_versions = max,
-                        "max_loaded_versions exceeded: only the active version remains"
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    }
-
     pub(super) async fn unload_version(
         &self,
         model_name: &str,
         version: &str,
     ) -> Result<(), AppError> {
+        let _guard = self.lock_lifecycle(model_name, version).await;
+        self.unload_version_locked(model_name, version).await
+    }
+
+    async fn unload_version_locked(&self, model_name: &str, version: &str) -> Result<(), AppError> {
         info!("Unloading {} version {}", model_name, version);
 
         // Invalidate the ensemble plan cache BEFORE any registry
@@ -1880,14 +1900,7 @@ impl WorkerManager {
             (workers.remove(&key), clients)
         };
 
-        // Bounded-respawn retry state is per version: a removed version must
-        // not leave entries behind that would throttle a later reload of the
-        // same slot. A retry already sleeping for this slot is dropped at
-        // fire time (no live process / no registry entry).
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
+        self.clear_restart_bookkeeping(model_name, version);
 
         if let Some(mut procs) = procs {
             // Phase 1 — graceful: send each worker the ZMQ stop message.
@@ -1989,14 +2002,7 @@ impl WorkerManager {
             (workers.remove(&key), clients)
         };
 
-        // Bounded-respawn retry state is per version: a removed version must
-        // not leave entries behind that would throttle a later reload of the
-        // same slot. A retry already sleeping for this slot is dropped at
-        // fire time (no live process / no registry entry).
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(m, v, _), _| !(m == model_name && v == version));
+        self.clear_restart_bookkeeping(model_name, version);
 
         // Force-unload skips the graceful phases but the actor
         // teardown must still precede the socket-file delete.
@@ -2008,10 +2014,36 @@ impl WorkerManager {
 
         if let Some(mut procs) = procs {
             // Skip the stop request — trigger the monitor's SIGKILL path
-            // directly (kill_on_drop reaps the process group on drop).
+            // directly (the monitor signals the process group / Job Object,
+            // then reaps the direct child).
             for proc in procs.iter_mut() {
                 if let Some(tx) = proc.shutdown_tx.take() {
                     let _ = tx.send(());
+                }
+            }
+            // Wait for the monitor to reap each killed worker before deleting
+            // its socket path. A live worker can still re-create the IPC
+            // socket, and a replacement binding the same path would race the
+            // delete; the monitor resolves `done_rx` only after the waitpid
+            // completes. Bounded by `kill_timeout` so a wedged monitor cannot
+            // hold the delete hostage.
+            for proc in procs.iter_mut() {
+                let Some(done_rx) = proc.done_rx.take() else {
+                    continue;
+                };
+                if proc.kill_timeout.is_zero() {
+                    continue;
+                }
+                if tokio::time::timeout(proc.kill_timeout, done_rx)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        model = %model_name, version = %version,
+                        worker_id = proc.worker_id,
+                        "force-unloaded worker was not reaped within kill_timeout; \
+                         removing its socket path anyway"
+                    );
                 }
             }
             // Clean up ZMQ socket files (Unix only).
@@ -2102,6 +2134,12 @@ impl WorkerManager {
         // Snapshot the running config and the active pointer BEFORE the
         // unload — the unload drops the registry entry, and the restore
         // needs exactly the config that was serving.
+        // Hold the same locks as a load for the whole unload+load swap, so a
+        // concurrent load/warmup of this version cannot interleave with the
+        // teardown. The locked helpers below must not re-acquire them.
+        let _model_guard = self.lock_model_lifecycle(model_name).await;
+        let _guard = self.lock_lifecycle(model_name, &v).await;
+
         let Some(mv) = self.registry.get(model_name, Some(&v)) else {
             return Ok(false);
         };
@@ -2129,12 +2167,12 @@ impl WorkerManager {
             .map_err(|e| AppError::Config(e.to_string()))?;
 
         info!("Reloading {} version {}", model_name, v);
-        self.unload_version(model_name, &v).await?;
+        self.unload_version_locked(model_name, &v).await?;
 
         // Small delay to ensure cleanup
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        if let Err(e) = self.load_model(model_name, &v, &config).await {
+        if let Err(e) = self.load_model_locked(model_name, &v, &config).await {
             if !recover {
                 return Err(e);
             }
@@ -2146,7 +2184,7 @@ impl WorkerManager {
                 "reload failed after unload; restoring version with previous config"
             );
             let _ = self.registry.remove(model_name, &v);
-            match self.load_model(model_name, &v, &old_config).await {
+            match self.load_model_locked(model_name, &v, &old_config).await {
                 Ok(()) => {
                     // Same rule as the success path: only a version that was
                     // active before the reload gets the pointer back — a
@@ -2218,12 +2256,13 @@ mod tests {
     // Test moved out of this file to keep it under the size ratchet.
     include!("lifecycle_extra_tests.rs");
 
-    /// A version unloaded while its load is still mid-flight must not
-    /// have its map entries re-created by the load's phase-2 registration
-    /// (which runs AFTER the unload's teardown removed them), and no worker
-    /// process may survive. Deterministic: the unload runs while phase 1 is
-    /// blocked in a slow setup(), so the whole of phase 2 executes after the
-    /// unload completed.
+    /// A version force-unloaded (the escalation path, intentionally exempt
+    /// from the per-version lifecycle lock) while its load is still mid-flight
+    /// must not have its map entries re-created by the load's phase-2
+    /// registration (which runs AFTER the force teardown removed them), and no
+    /// worker process may survive. Deterministic: the force unload runs while
+    /// phase 1 is blocked in a slow setup(), so the whole of phase 2 executes
+    /// after the teardown completed.
     #[cfg(unix)]
     #[tokio::test]
     async fn should_leave_no_residue_when_unload_lands_mid_load() {
@@ -2300,14 +2339,14 @@ class TestAPI(LitAPI):
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        wm.unload_version(tag, "1")
+        wm.force_unload_version(tag, "1")
             .await
-            .expect("unload of a mid-load version must succeed");
+            .expect("force unload of a mid-load version must succeed");
 
         let result = (&mut load).await.expect("load task panicked");
         assert!(
             result.is_err(),
-            "the load must not report success for a version unloaded underneath it"
+            "the load must not report success for a version force-unloaded underneath it"
         );
 
         // The phase-2 registration runs after the unload's teardown — it
@@ -2639,7 +2678,7 @@ class TestAPI(LitAPI):
             !crate::metrics::prometheus::REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_loadfail_gauge"),
+                .any(|f| f.name() == "liteserver_loadfail_gauge"),
             "the family must not be exported after the failed load"
         );
         let _ = std::fs::remove_dir_all(&repo);
@@ -2846,20 +2885,6 @@ class TestAPI(LitAPI):
         let _ = std::fs::remove_dir_all(&model_dir);
     }
 
-    #[test]
-    fn rewarm_fallback_budget_is_max_of_startup_timeout_and_300s() {
-        let small = crate::config::ModelConfig {
-            startup_timeout: 10.0,
-            ..Default::default()
-        };
-        assert_eq!(warmup_fallback_budget(&small), Duration::from_secs(300));
-        let large = crate::config::ModelConfig {
-            startup_timeout: 600.0,
-            ..Default::default()
-        };
-        assert_eq!(warmup_fallback_budget(&large), Duration::from_secs(600));
-    }
-
     // ===== LRU eviction tests =====
 
     fn lru_test_manager(registry: &Arc<ModelRegistry>) -> WorkerManager {
@@ -2937,31 +2962,6 @@ class TestAPI(LitAPI):
         assert!(
             registry.get("m", Some("1")).is_some(),
             "active version must never be evicted"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_enforce_max_loaded_versions_no_limit_is_noop() {
-        let registry = Arc::new(ModelRegistry::new());
-        registry.set_strategy("m", &lru_strategy(None)).unwrap();
-        for v in ["1", "2", "3"] {
-            registry
-                .register(
-                    "m",
-                    v,
-                    ModelConfig::default(),
-                    ModelType::LitAPI,
-                    std::path::PathBuf::new(),
-                )
-                .unwrap();
-        }
-
-        let wm = lru_test_manager(&registry);
-        wm.enforce_max_loaded_versions("m").await.unwrap();
-        assert_eq!(
-            registry.list_versions("m").len(),
-            3,
-            "no limit → nothing evicted"
         );
     }
 
@@ -3425,30 +3425,6 @@ class TestAPI(LitAPI):
         );
 
         let _ = wm.unload_model("serial", Some("1")).await;
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    /// Concurrent handshakes complete out of order, but registration must
-    /// stay index-aligned by worker_id (routing pins by Vec index).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_parallel_startup_preserves_worker_order() {
-        let (wm, registry, repo) = parallel_harness("order", 1, Some(2)).await;
-
-        let workers = registry
-            .get("order", Some("1"))
-            .expect("version registered")
-            .workers;
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[0].worker_id.as_u32(), 0, "slot 0 must be worker 0");
-        assert_eq!(workers[1].worker_id.as_u32(), 1, "slot 1 must be worker 1");
-        assert_eq!(
-            wm.get_zmq_clients("order", "1").await.map(|c| c.len()),
-            Some(2),
-            "one zmq client per worker, index-aligned"
-        );
-
-        let _ = wm.unload_model("order", Some("1")).await;
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -169,6 +169,36 @@ async fn watcher_must_flush_within_a_bounded_window_under_continuous_churn() {
     );
 }
 
+/// The reload path removes stale `.pyc`/`.pyo` before a worker respawns so a
+/// rapid same-length edit cannot execute old bytecode. Invalidation runs on
+/// the blocking pool now; the observable contract is unchanged — caches for
+/// the changed source disappear, caches for other modules stay.
+#[tokio::test]
+async fn reload_path_invalidates_bytecode_for_changed_sources() {
+    let tmp = test_repo_dir("bytecode");
+    let version_dir = tmp.join("m").join("1");
+    let cache_dir = version_dir.join("__pycache__");
+    tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+    let changed_pyc = cache_dir.join("model.cpython-310.pyc");
+    let other_pyc = cache_dir.join("helper.cpython-310.pyc");
+    tokio::fs::write(&changed_pyc, b"stale").await.unwrap();
+    tokio::fs::write(&other_pyc, b"stale").await.unwrap();
+
+    let changed = vec![version_dir.join("model.py").to_string_lossy().into_owned()];
+    invalidate_python_bytecode(&changed).await;
+
+    assert!(
+        !changed_pyc.exists(),
+        "bytecode for the changed source must be removed"
+    );
+    assert!(
+        other_pyc.exists(),
+        "bytecode for other modules must be kept"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
 // ===== Watcher lifecycle events → reconcile trigger (control_mode = "auto") =====
 
 use crate::config::ModelConfig;

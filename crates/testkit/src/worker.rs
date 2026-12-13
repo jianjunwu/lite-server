@@ -81,7 +81,7 @@ impl ScriptedHandshake {
     /// here is plain data, so this only fails on a broken custom type.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(&WorkerHandshakeV2 {
-            protocol_version: worker_protocol::WORKER_PROTOCOL_VERSION_V2,
+            protocol_version: worker_protocol::WORKER_PROTOCOL_VERSION_V3,
             backend_kind: BackendKind::Rust,
             status: self.status.clone(),
             worker_id: self.worker_id,
@@ -100,6 +100,7 @@ pub fn unary_json(uid: &str, body: &Value) -> pb::Response {
     pb::Response {
         uid: uid.to_string(),
         payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+            error_origin: None,
             data: serde_json::to_vec(body)
                 .map(bytes::Bytes::from)
                 .unwrap_or_default(),
@@ -121,6 +122,7 @@ pub fn unary_error(uid: &str, http_status: u16, message: &str) -> pb::Response {
     pb::Response {
         uid: uid.to_string(),
         payload: Some(pb::response::Payload::Single(pb::SingleResponse {
+            error_origin: None,
             data: bytes::Bytes::from(
                 serde_json::to_vec(&serde_json::json!({
                     "error": {"message": message}

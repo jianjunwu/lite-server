@@ -7,6 +7,54 @@ are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-13
+
+### Added
+
+- Chinese mirrors for [docs/observability.md](docs/observability.md) and
+  [docs/protocol.md](docs/protocol.md).
+- `tools/check_workspace.py` now fails when the `miraserver` version in
+  `uv.lock` drifts from `Cargo.toml` / `pyproject.toml`.
+- Rust worker SDK: `BackendError::server_error` declares an author-owned 500
+  (`server_error` wire type) whose detail reaches the caller, matching
+  Python's `InternalServerError` (plain `internal` stays a sanitized
+  unexpected-failure origin).
+
+### Changed
+
+- **Breaking: the Prometheus metric prefix is unified on `liteserver_`.** The
+  families renamed are `lite_server_http_request_body_bytes` →
+  `liteserver_http_request_body_bytes`, `lite_server_prefill_ms` →
+  `liteserver_prefill_ms`, `lite_server_decode_ms` → `liteserver_decode_ms`,
+  `lite_server_tokens_generated_total` → `liteserver_tokens_generated_total`,
+  `lite_server_tokens_input_total` → `liteserver_tokens_input_total`,
+  `lite_server_tokens_output_total` → `liteserver_tokens_output_total`,
+  `lite_server_kv_cache_utilization` → `liteserver_kv_cache_utilization`, and
+  `lite_server_accelerator_{utilization_percent,memory_used_bytes,memory_total_bytes,temperature_celsius}`
+  → `liteserver_accelerator_*`. The six previously unprefixed
+  `ensemble_{streaming_active,autoload_wait_seconds,pipeline_chain_depth,pipeline_channel_saturation_seconds,bidi_aggregate_bytes,bidi_aggregate_seconds}`
+  families also gain the prefix → `liteserver_ensemble_*`. Python and Rust
+  worker custom metrics likewise
+  move to `liteserver_<name>` (counters: `liteserver_<name>_total`, suffix
+  idempotent and never doubled). Dashboards, recording rules, and alerts must
+  be updated; no alias series are emitted.
+- CI runs the real Rust and pytest suites on every push to `main` and on the
+  nightly schedule, not only on pull requests and release tags.
+- Dependencies: `axum` is unified on 0.8, `prometheus` is on 0.14, and `pyo3`
+  is on 0.30. The lockfile refresh resolves the unsound/yanked crates and the
+  protobuf, prometheus, and pyo3 advisories, so `cargo audit` no longer
+  ignores any advisory.
+- Example runner readiness probes use `127.0.0.1` and a proxy-free opener so
+  macOS system proxies cannot hijack loopback requests.
+
+### Fixed
+
+- A bidi stream cancel that arrives before the session registers now aborts
+  the session instead of leaking it until the client disconnects.
+- Hot reload integration tests are no longer ignored. Each probe is bounded by
+  the remaining deadline, so a stalled inference cannot mask a reload failure,
+  and the bytecode-invalidation regression assertion now runs in normal CI.
+
 ## [0.9.2] — 2026-12-11
 
 Triton/KServe parity, sequence lifecycle enforcement, read-only CLI probes,

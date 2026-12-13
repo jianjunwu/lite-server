@@ -10,6 +10,10 @@ use prometheus::{
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::naming::custom_family_name;
+
+pub use super::stream_close::StreamCloseReason;
+
 lazy_static! {
     pub static ref REGISTRY: Registry = Registry::new();
 
@@ -346,14 +350,14 @@ lazy_static! {
     // existing record_stream_open/terminal model labels, aligning with the
     // label-cardinality constraint).
     pub static ref ENSEMBLE_STREAMING_ACTIVE: prometheus::IntGauge = prometheus::IntGauge::new(
-        "ensemble_streaming_active",
+        "liteserver_ensemble_streaming_active",
         "Number of concurrent streaming ensemble DAGs (semaphore in use)"
     ).unwrap();
 
     // Sub-model autoload wait for cold-start tracking.
     pub static ref ENSEMBLE_AUTOLOAD_WAIT: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_autoload_wait_seconds",
+            "liteserver_ensemble_autoload_wait_seconds",
             "Sub-model autoload wait duration for ensemble DAG steps"
         )
     ).unwrap();
@@ -361,7 +365,7 @@ lazy_static! {
     // Cumulative backpressure time on chain inter-hop channels.
     pub static ref ENSEMBLE_PIPELINE_CHANNEL_SATURATION: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_pipeline_channel_saturation_seconds",
+            "liteserver_ensemble_pipeline_channel_saturation_seconds",
             "Cumulative time a pipeline chain inter-hop channel was full"
         )
     ).unwrap();
@@ -369,7 +373,7 @@ lazy_static! {
     // Pipeline chain depth (streaming steps on the chain).
     pub static ref ENSEMBLE_PIPELINE_CHAIN_DEPTH: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_pipeline_chain_depth",
+            "liteserver_ensemble_pipeline_chain_depth",
             "Streaming steps on a pipeline chain"
         )
     ).unwrap();
@@ -377,13 +381,13 @@ lazy_static! {
     // Bidi upstream aggregation observability.
     pub static ref ENSEMBLE_BIDI_AGGREGATE_BYTES: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_bidi_aggregate_bytes",
+            "liteserver_ensemble_bidi_aggregate_bytes",
             "Bytes aggregated for a bidi ensemble request"
         )
     ).unwrap();
     pub static ref ENSEMBLE_BIDI_AGGREGATE_SECONDS: prometheus::Histogram = prometheus::Histogram::with_opts(
         prometheus::HistogramOpts::new(
-            "ensemble_bidi_aggregate_seconds",
+            "liteserver_ensemble_bidi_aggregate_seconds",
             "Elapsed time aggregating a bidi ensemble request"
         )
     ).unwrap();
@@ -426,7 +430,7 @@ lazy_static! {
     /// tensor bodies.
     pub static ref HTTP_REQUEST_BODY_BYTES: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
-            "lite_server_http_request_body_bytes",
+            "liteserver_http_request_body_bytes",
             "HTTP request body size in bytes by content-type and route"
         ).buckets(vec![
             1_024.0, 4_096.0, 16_384.0, 65_536.0, 262_144.0,
@@ -464,8 +468,9 @@ lazy_static! {
     /// (tcp|tls|uds). Connection-level observability was missing entirely —
     /// request-level metrics cannot see idle keep-alive connections, TLS
     /// handshakes, or slowloris holds. Incremented at accept, decremented
-    /// when the connection task ends (the reaper makes the decrement
-    /// observable on idle close).
+    /// when the connection IO is dropped (at the connection task's end for a
+    /// plain request, at session close for an upgraded WebSocket; the idle
+    /// reaper makes the decrement observable on idle close).
     ///
     /// Blind spot: the tls series counts only POST-handshake connections
     /// (CountedTlsStream is constructed after the handshake completes), so a
@@ -557,6 +562,7 @@ pub fn register_metrics() -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(STREAM_DURATION_SECONDS.clone()))?;
     REGISTRY.register(Box::new(STREAM_OUTPUT_BYTES_TOTAL.clone()))?;
     REGISTRY.register(Box::new(STREAM_REJECTED_TOTAL.clone()))?;
+    super::observability::register(&REGISTRY)?;
     REGISTRY.register(Box::new(INFERENCE_DURATION.clone()))?;
     REGISTRY.register(Box::new(BATCH_SIZE.clone()))?;
     REGISTRY.register(Box::new(HEALTH_CHECK_TOTAL.clone()))?;
@@ -677,11 +683,12 @@ pub fn register_gie_metrics(namespace: &str) -> Result<(), prometheus::Error> {
     REGISTRY.register(Box::new(queued.clone()))?;
     let kv = prometheus::Gauge::new(
         format!("{}:kv_cache_utilization", namespace),
-        "GIE/EPP KVCacheUtilization: NaN — lite-server has no KV-cache concept (N/A)",
+        "GIE/EPP KVCacheUtilization: max across models (NaN until a model reports)",
     )?;
     kv.set(f64::NAN);
-    REGISTRY.register(Box::new(kv))?;
+    REGISTRY.register(Box::new(kv.clone()))?;
     guard.insert(namespace.to_string(), queued);
+    super::observability::register_gie_kv(namespace, kv);
     Ok(())
 }
 
@@ -813,18 +820,17 @@ pub fn set_worker_pid(model: &str, version: &str, worker_id: u32, pid: u32) {
 /// would otherwise re-create the just-purged series from a live registry
 /// entry.
 pub fn clear_worker_pids(model: &str, version: &str) {
+    crate::worker::log_buffer::clear(model, version);
     let mut st = PROCESS_SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    let keys: Vec<WorkerKey> = st
-        .worker_pids
-        .keys()
-        .filter(|k| k.0 == model && k.1 == version)
-        .cloned()
-        .collect();
-    for key in keys {
-        st.worker_pids.remove(&key);
-        let _ = WORKER_RSS_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
-        let _ = WORKER_VIRT_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
-    }
+    st.worker_pids.retain(|key, _| {
+        if key.0 == model && key.1 == version {
+            let _ = WORKER_RSS_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
+            let _ = WORKER_VIRT_BYTES.remove_label_values(&[&key.0, &key.1, &key.2]);
+            false
+        } else {
+            true
+        }
+    });
     let _ = WORKERS_RSS_BYTES.remove_label_values(&[model, version]);
 }
 
@@ -967,6 +973,20 @@ pub fn record_request_end(model: &str, version: &str, status: &str, duration_sec
     // feature). Exemplar-ready plumbing; opentelemetry_sdk 0.30 stubs exemplars.
     crate::telemetry::record_request_duration(status, duration_secs);
 }
+
+// Observability families and their recording helpers live in a sibling
+// module so this file stays under the size ratchet; re-exported here so
+// callers keep the single `metrics::prometheus` path.
+use super::observability::derive_tpot;
+pub use super::observability::{
+    record_grpc_route, record_http_route, record_kv_cache_utilization, record_panic,
+    record_request_rejection, record_stream_tpot, record_token_usage, record_worker_crash,
+    record_worker_crash_signal, record_worker_recycle, record_worker_startup, GRPC_ROUTE_DURATION,
+    GRPC_ROUTE_REQUESTS_TOTAL, HTTP_ROUTE_DURATION, HTTP_ROUTE_REQUESTS_TOTAL,
+    KV_CACHE_UTILIZATION, PANICS_TOTAL, REQUESTS_REJECTED_TOTAL, STREAMING_TPOT,
+    TOKENS_INPUT_TOTAL, TOKENS_OUTPUT_TOTAL, WORKER_CRASHES_TOTAL, WORKER_CRASH_SIGNALS_TOTAL,
+    WORKER_RECYCLES_TOTAL, WORKER_STARTUP_DURATION,
+};
 
 /// Constant label for reject-path recording when the requested (model,
 /// version) never resolved to a registry entry:
@@ -1222,15 +1242,15 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     let families = REGISTRY.gather();
     macro_rules! purge {
         ($vec:expr, $family:expr, $order:expr) => {
-            if let Some(mf) = families.iter().find(|f| f.get_name() == $family) {
+            if let Some(mf) = families.iter().find(|f| f.name() == $family) {
                 for m in mf.get_metric() {
                     let labels = m.get_label();
                     let matches = labels
                         .iter()
-                        .any(|l| l.get_name() == "model" && l.get_value() == model)
+                        .any(|l| l.name() == "model" && l.value() == model)
                         && labels
                             .iter()
-                            .any(|l| l.get_name() == "version" && l.get_value() == version);
+                            .any(|l| l.name() == "version" && l.value() == version);
                     if !matches {
                         continue;
                     }
@@ -1239,8 +1259,8 @@ pub fn remove_version_metrics(model: &str, version: &str) {
                         .map(|name| {
                             labels
                                 .iter()
-                                .find(|l| l.get_name() == *name)
-                                .map(|l| l.get_value())
+                                .find(|l| l.name() == *name)
+                                .map(|l| l.value())
                                 .unwrap_or("")
                         })
                         .collect();
@@ -1351,6 +1371,11 @@ pub fn remove_version_metrics(model: &str, version: &str) {
         ["model", "version", "worker_id"]
     );
     purge!(
+        RECYCLE_STREAMS_EVICTED_TOTAL,
+        "liteserver_recycle_streams_evicted_total",
+        ["model", "version"]
+    );
+    purge!(
         WORKER_RESPAWNS_TOTAL,
         "liteserver_worker_respawns_total",
         ["model", "version", "reason"]
@@ -1399,6 +1424,7 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     for g in guard.values() {
         let _ = g.remove_label_values(&[model, version]);
     }
+    super::observability::purge_version(model, version);
     // Worker-reported dynamic families (prefill_ms / decode_ms /
     // tokens_generated_total + worker gauges/counters/histograms) and the
     // pre-registered custom metric objects. Only the (model, version) SERIES
@@ -1469,15 +1495,15 @@ pub fn remove_version_metrics(model: &str, version: &str) {
     // between surviving versions stay.
     if let Some(mf) = families
         .iter()
-        .find(|f| f.get_name() == "liteserver_version_switches_total")
+        .find(|f| f.name() == "liteserver_version_switches_total")
     {
         for m in mf.get_metric() {
             let labels = m.get_label();
             let get = |name: &str| {
                 labels
                     .iter()
-                    .find(|l| l.get_name() == name)
-                    .map(|l| l.get_value())
+                    .find(|l| l.name() == name)
+                    .map(|l| l.value())
                     .unwrap_or("")
             };
             if get("model") == model && (get("from") == version || get("to") == version) {
@@ -1646,73 +1672,6 @@ pub fn record_stream_close(model: &str, version: &str, protocol: &str) {
 
 // ===== Unified stream-close recording =====
 
-/// Stream-close reason enum: each "silent break" point only **sets the
-/// reason**, and the close funnel consumes it centrally. The family mapping
-/// plus cancelled/errors/duration/bytes all come from this single source, and
-/// the close log uses the same reason. On the HTTP path the family is derived
-/// from [`StreamCloseReason::status_family`]; gRPC Error frames override it
-/// with their grpc code mapping (existing semantics, not covered by this enum).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamCloseReason {
-    /// Completed normally with a Done frame.
-    Done,
-    /// Error frame / worker-reported error.
-    Error,
-    /// Client interruption (downstream send failure / disconnect / decoupled
-    /// cancel frame).
-    Cancel,
-    /// Overall deadline timeout (RecvElapsed::Deadline).
-    Deadline,
-    /// Chunk idle timeout (RecvElapsed::Idle).
-    Idle,
-    /// Worker EOF without a Done frame.
-    WorkerEof,
-    /// WS protocol violation (decoupled data frame / unknown control frame).
-    Protocol,
-    /// Writer task panic (reachable only over WS).
-    Panic,
-    /// Ensemble streaming step produced a binary chunk on a text
-    /// endpoint (SSE/OpenAI) after the stream opened — closed with an Error
-    /// frame; the static binary-flag 400 was not set for this model.
-    TypeMismatch,
-}
-
-impl StreamCloseReason {
-    /// Family mapping: done/cancel→2xx; error/deadline/idle/panic/worker_eof
-    /// →5xx; protocol→4xx. gRPC Error frames are the exception (mapped by
-    /// their grpc code). worker_eof moved from 2xx to 5xx — a worker dying
-    /// mid-stream (recycle/health kill/unload) is a server-side failure and
-    /// must not be conflated with a normal end (Done) in the metrics.
-    pub fn status_family(self) -> &'static str {
-        match self {
-            StreamCloseReason::Done | StreamCloseReason::Cancel => "2xx",
-            StreamCloseReason::Error
-            | StreamCloseReason::Deadline
-            | StreamCloseReason::Idle
-            | StreamCloseReason::Panic
-            | StreamCloseReason::WorkerEof
-            | StreamCloseReason::TypeMismatch => "5xx",
-            StreamCloseReason::Protocol => "4xx",
-        }
-    }
-
-    /// Error-kind mapping: error→worker_error, deadline→deadline,
-    /// idle→idle, protocol→protocol, panic→panic (reachable only over WS),
-    /// worker_eof→worker_eof; cancel/done do not enter errors (None).
-    pub fn error_kind(self) -> Option<&'static str> {
-        match self {
-            StreamCloseReason::Error => Some("worker_error"),
-            StreamCloseReason::Deadline => Some("deadline"),
-            StreamCloseReason::Idle => Some("idle"),
-            StreamCloseReason::Protocol => Some("protocol"),
-            StreamCloseReason::Panic => Some("panic"),
-            StreamCloseReason::TypeMismatch => Some("type_mismatch"),
-            StreamCloseReason::WorkerEof => Some("worker_eof"),
-            _ => None,
-        }
-    }
-}
-
 /// Stream-close funnel: unconditional `record_request_end` (not gated); when
 /// gated (streaming_metrics) also records cancelled, errors, duration/bytes,
 /// and `record_stream_close`.
@@ -1724,7 +1683,10 @@ impl StreamCloseReason {
 /// field, not a metric label; the WS writer panic arm passes 0 because it is
 /// unknown at panic time, same as output_bytes). `family` is supplied by the
 /// caller: HTTP uses `reason.status_family()`, while gRPC Error frames
-/// override it with their grpc code mapping (existing semantics). Exactly-once
+/// override it with their grpc code mapping (existing semantics). `ttft_secs`
+/// and `output_tokens` are the stream's first-chunk latency and the exact
+/// output count from the terminal Done frame; when both are known (and at
+/// least two output tokens were produced), the funnel derives TPOT. Exactly-once
 /// is guaranteed by the single funnel at the end of the task.
 #[allow(clippy::too_many_arguments)] // metrics funnel API: parameters are labels/event fields; struct-izing would change every call site
 pub fn record_stream_terminal(
@@ -1738,6 +1700,8 @@ pub fn record_stream_terminal(
     streaming_metrics: bool,
     output_bytes: u64,
     chunks: u64,
+    ttft_secs: Option<f64>,
+    output_tokens: Option<u64>,
 ) {
     let duration_secs = open_time.elapsed().as_secs_f64();
     record_request_end(model, version, family, duration_secs);
@@ -1781,6 +1745,17 @@ pub fn record_stream_terminal(
             STREAM_OUTPUT_BYTES_TOTAL
                 .with_label_values(&[model, version, stream_kind])
                 .inc_by(output_bytes as f64);
+        }
+        // Per-output-token decode latency: total stream duration minus the
+        // first-token latency, amortized over the tokens decoded after the
+        // first. Both inputs come from the wire (worker Done usage and the
+        // adapter's first-chunk timestamp); when either is absent no value is
+        // fabricated. The subtraction is guarded because a client-cancelled
+        // stream can close before the recorded TTFT.
+        if let (Some(ttft_secs), Some(output_tokens)) = (ttft_secs, output_tokens) {
+            if let Some(tpot_secs) = derive_tpot(duration_secs, ttft_secs, output_tokens) {
+                record_stream_tpot(model, version, protocol, tpot_secs);
+            }
         }
         record_stream_close(model, version, protocol);
     }
@@ -1826,7 +1801,7 @@ pub fn record_worker_metrics(
             let mut guard = CUSTOM_GAUGES.lock().unwrap_or_else(|e| e.into_inner());
             let gauge = guard.entry("prefill_ms".to_string()).or_insert_with(|| {
                 let g = GaugeVec::new(
-                    prometheus::Opts::new("lite_server_prefill_ms", "Prefill latency in ms"),
+                    prometheus::Opts::new("liteserver_prefill_ms", "Prefill latency in ms"),
                     &["model", "version"],
                 )
                 .unwrap();
@@ -1841,7 +1816,7 @@ pub fn record_worker_metrics(
             let mut guard = CUSTOM_GAUGES.lock().unwrap_or_else(|e| e.into_inner());
             let gauge = guard.entry("decode_ms".to_string()).or_insert_with(|| {
                 let g = GaugeVec::new(
-                    prometheus::Opts::new("lite_server_decode_ms", "Decode latency in ms"),
+                    prometheus::Opts::new("liteserver_decode_ms", "Decode latency in ms"),
                     &["model", "version"],
                 )
                 .unwrap();
@@ -1859,7 +1834,7 @@ pub fn record_worker_metrics(
                 .or_insert_with(|| {
                     let c = CounterVec::new(
                         prometheus::Opts::new(
-                            "lite_server_tokens_generated_total",
+                            "liteserver_tokens_generated_total",
                             "Total tokens generated",
                         ),
                         &["model", "version"],
@@ -1871,6 +1846,20 @@ pub fn record_worker_metrics(
             counter
                 .with_label_values(&[model, version])
                 .inc_by(m.tokens_generated as f64);
+        }
+        // Exact usage reported by the model's tokenizer or backend. The proto
+        // fields are optional: absent means "not reported", so a missing or
+        // non-positive count is skipped rather than fabricated as zero.
+        let input_tokens = m.input_tokens.filter(|n| *n > 0).unwrap_or(0) as u64;
+        let output_tokens = m.output_tokens.filter(|n| *n > 0).unwrap_or(0) as u64;
+        if input_tokens > 0 || output_tokens > 0 {
+            record_token_usage(model, version, input_tokens, output_tokens);
+        }
+        if let Some(utilization) = m.kv_cache_utilization {
+            // Zero is a real reading (an empty cache) and must reset the
+            // gauge; the recorder clamps to [0,1] and rejects non-finite
+            // values.
+            record_kv_cache_utilization(model, version, utilization as f64);
         }
         // Device-scoped accelerator readings ride the same piggyback
         // channel but are NOT (model, version) tagged — the neutral families
@@ -1897,17 +1886,6 @@ fn is_valid_metric_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == ':')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-}
-
-/// Registered family name for a declaration — the name the `Opts::new` /
-/// `HistogramOpts::new` calls below would otherwise build inline. `None` for an
-/// unknown metric type, which the worker counts in no per-type ordinal either.
-fn custom_family_name(name: &str, metric_type: &str) -> Option<String> {
-    match metric_type {
-        "gauge" | "histogram" => Some(format!("lite_server_{}", name)),
-        "counter" => Some(format!("lite_server_{}_total", name)),
-        _ => None,
-    }
 }
 
 /// Pre-register custom metric objects during model setup.
@@ -2301,6 +2279,8 @@ pub fn record_shutdown_streams_evicted(model: &str, version: &str, count: u64) {
 mod tests {
     use super::*;
 
+    include!("prometheus_purge_tests.rs");
+
     /// BUG: `register_custom_metrics` feeds the model author's metric name
     /// straight into `prometheus::Opts::new` and `.unwrap()`s the result.
     /// `Desc::new` rejects any name outside `[a-zA-Z_:][a-zA-Z0-9_:]*`, so a
@@ -2468,6 +2448,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
         let m = Some(&metrics);
 
@@ -2501,17 +2482,17 @@ mod tests {
 
         let output = gather_metrics();
         assert!(
-            output.contains("lite_server_rcmr_gauge"),
+            output.contains("liteserver_rcmr_gauge"),
             "gauge missing: {}",
             output
         );
         assert!(
-            output.contains("lite_server_rcmr_counter_total"),
+            output.contains("liteserver_rcmr_counter_total"),
             "counter missing: {}",
             output
         );
         assert!(
-            output.contains("lite_server_rcmr_histogram"),
+            output.contains("liteserver_rcmr_histogram"),
             "histogram missing: {}",
             output
         );
@@ -2533,19 +2514,20 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
         record_worker_metrics("rwmc_model", "1", Some(&metrics));
 
         let output = gather_metrics();
         assert!(
-            output.contains("lite_server_rwmc_gauge"),
+            output.contains("liteserver_rwmc_gauge"),
             "custom gauge missing: {}",
             output
         );
     }
 
     /// Worker-reported
-    /// families (`lite_server_prefill_ms`/`decode_ms`/`tokens_generated_total`,
+    /// families (`liteserver_prefill_ms`/`decode_ms`/`tokens_generated_total`,
     /// created at :1055-1096) and pre-registered custom families
     /// (`register_custom_metrics` :1103-1160) are DELIBERATELY excluded from the
     /// `remove_version_metrics` purge list (:762-825, doc comment: "excluded:
@@ -2573,6 +2555,7 @@ mod tests {
                 counters: vec![],
                 histograms: vec![],
                 accelerator: vec![],
+                ..Default::default()
             }),
         );
         // Pre-registered custom family path (worker-local gauge ordinal 0).
@@ -2591,11 +2574,11 @@ mod tests {
         // After unload no series in the worker/custom families may still carry
         // the (model, version) label set.
         for family in REGISTRY.gather().iter() {
-            let name = family.get_name();
-            let is_worker_family = name.starts_with("lite_server_prefill_ms")
-                || name.starts_with("lite_server_decode_ms")
-                || name.starts_with("lite_server_tokens_generated_total")
-                || name.starts_with("lite_server_purge_ev_custom");
+            let name = family.name();
+            let is_worker_family = name.starts_with("liteserver_prefill_ms")
+                || name.starts_with("liteserver_decode_ms")
+                || name.starts_with("liteserver_tokens_generated_total")
+                || name.starts_with("liteserver_purge_ev_custom");
             if !is_worker_family {
                 continue;
             }
@@ -2603,10 +2586,10 @@ mod tests {
                 let labels = m.get_label();
                 let hit = labels
                     .iter()
-                    .any(|l| l.get_name() == "model" && l.get_value() == model)
+                    .any(|l| l.name() == "model" && l.value() == model)
                     && labels
                         .iter()
-                        .any(|l| l.get_name() == "version" && l.get_value() == version);
+                        .any(|l| l.name() == "version" && l.value() == version);
                 assert!(
                     !hit,
                     "PROM-1: {name} retains series {{model={model},version={version}}} \
@@ -2777,8 +2760,8 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_m6b_gauge"),
-            "M6b: custom family lite_server_m6b_gauge still exported after unload — \
+                .any(|f| f.name() == "liteserver_m6b_gauge"),
+            "M6b: custom family liteserver_m6b_gauge still exported after unload — \
              family objects are never deregistered"
         );
     }
@@ -2898,7 +2881,7 @@ mod tests {
             !REGISTRY
                 .gather()
                 .iter()
-                .any(|f| f.get_name() == "lite_server_sharedfam_gauge"),
+                .any(|f| f.name() == "liteserver_sharedfam_gauge"),
             "shared family still exported in /metrics after both versions unloaded"
         );
     }
@@ -3065,6 +3048,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
 
         // Must NOT panic — the poisoned lock is recovered via into_inner().
@@ -3093,6 +3077,7 @@ mod tests {
             counters: vec![],
             histograms: vec![],
             accelerator: vec![],
+            ..Default::default()
         };
 
         let model = "b1_single_m";
@@ -3165,64 +3150,6 @@ mod tests {
     }
 
     // ===== GIE/EPP metric semantic alignment =====
-
-    #[test]
-    fn should_expose_total_queued_requests_under_configured_namespace() {
-        register_gie_metrics("gie_p21a").unwrap();
-        let model = "gie_q_model";
-        let version = "1";
-        inc_queue_depth(model, version);
-        let output = gather_metrics();
-        assert!(
-            output
-                .contains("gie_p21a:total_queued_requests{model=\"gie_q_model\",version=\"1\"} 1"),
-            "GIE TotalQueuedRequests gauge missing or wrong value: {}",
-            output
-        );
-    }
-
-    #[test]
-    fn should_mirror_queue_depth_inc_and_dec_into_gie_gauge() {
-        register_gie_metrics("gie_p21b").unwrap();
-        let model = "gie_m_model";
-        let version = "1";
-        inc_queue_depth(model, version);
-        inc_queue_depth(model, version);
-        dec_queue_depth(model, version);
-        let guard = GIE_TOTAL_QUEUED_REQUESTS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let gauge = guard.get("gie_p21b").expect("gie_p21b gauge registered");
-        assert_eq!(gauge.with_label_values(&[model, version]).get(), 1.0);
-    }
-
-    #[test]
-    fn should_expose_kv_cache_utilization_as_nan() {
-        // lite-server has no KV-cache concept — report N/A (NaN).
-        register_gie_metrics("gie_p21c").unwrap();
-        let output = gather_metrics();
-        assert!(
-            output.contains("gie_p21c:kv_cache_utilization NaN"),
-            "KVCacheUtilization must be exposed as NaN (N/A): {}",
-            output
-        );
-    }
-
-    #[test]
-    fn should_reject_invalid_metric_namespace() {
-        assert!(
-            register_gie_metrics("").is_err(),
-            "empty namespace must be rejected"
-        );
-        assert!(
-            register_gie_metrics("9bad").is_err(),
-            "leading digit must be rejected"
-        );
-        assert!(
-            register_gie_metrics("bad-name").is_err(),
-            "dash must be rejected"
-        );
-    }
 
     #[test]
     fn should_accept_liteserver_and_vllm_namespaces() {
@@ -3310,6 +3237,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         let after = REQUESTS_TOTAL
             .with_label_values(&[model, version, "2xx"])
@@ -3347,6 +3276,8 @@ mod tests {
             true,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_CANCELLED_TOTAL
@@ -3397,6 +3328,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_CANCELLED_TOTAL
@@ -3440,6 +3373,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             REQUESTS_TOTAL
@@ -3469,6 +3404,8 @@ mod tests {
             false,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             REQUESTS_TOTAL
@@ -3494,14 +3431,14 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_request_duration_seconds")
+            .find(|mf| mf.name() == "liteserver_request_duration_seconds")
             .expect("REQUEST_DURATION must be registered");
         let mut found = false;
         for m in family.get_metric() {
             if !m
                 .get_label()
                 .iter()
-                .any(|l| l.get_name() == "model" && l.get_value() == model)
+                .any(|l| l.name() == "model" && l.value() == model)
             {
                 continue;
             }
@@ -3510,10 +3447,10 @@ mod tests {
             let le30 = hist
                 .get_bucket()
                 .iter()
-                .find(|b| (*b).get_upper_bound() == 30.0)
+                .find(|b| (*b).upper_bound() == 30.0)
                 .unwrap_or_else(|| panic!("le=30 bucket missing in {model} series"));
             assert!(
-                le30.get_cumulative_count() >= 1,
+                le30.cumulative_count() >= 1,
                 "15s observation must land in le=30 bucket"
             );
             // gather does not emit an explicit +Inf bucket — compare the total
@@ -3521,7 +3458,7 @@ mod tests {
             // overflow.
             assert_eq!(
                 hist.get_sample_count(),
-                le30.get_cumulative_count(),
+                le30.cumulative_count(),
                 "no overflow beyond le=30 for a 15s observation"
             );
         }
@@ -3534,19 +3471,19 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == metric_name)
+            .find(|mf| mf.name() == metric_name)
             .unwrap_or_else(|| panic!("{metric_name} must be registered"));
         for m in family.get_metric() {
             if m.get_label()
                 .iter()
-                .any(|l| l.get_name() == "model" && l.get_value() == model)
+                .any(|l| l.name() == "model" && l.value() == model)
             {
                 let hist = m.get_histogram();
                 return hist
                     .get_bucket()
                     .iter()
-                    .find(|b| (*b).get_upper_bound() == le)
-                    .map(|b| b.get_cumulative_count())
+                    .find(|b| (*b).upper_bound() == le)
+                    .map(|b| b.cumulative_count())
                     .unwrap_or(0);
             }
         }
@@ -3632,73 +3569,6 @@ mod tests {
 
     // ===== Version-unload label cleanup =====
 
-    /// Unloading a version must remove every per-(model,version) series —
-    /// long-running servers (tune/profile campaigns cycle many versions)
-    /// otherwise grow the label set without bound. Neighbor versions stay.
-    #[test]
-    fn remove_version_metrics_clears_all_per_version_series() {
-        let _ = register_metrics();
-        let model = "b2_clean_m";
-        let version = "9";
-        // Seed across label shapes: 2-label, 3-label, 4-label families.
-        record_request_end(model, version, "2xx", 0.01);
-        record_request_end(model, version, "5xx", 0.02);
-        inc_queue_depth(model, version);
-        set_active_workers(model, version, 2.0);
-        set_worker_health(model, version, 0, true);
-        set_worker_health(model, version, 1, false);
-        record_worker_inference(model, version, 0, 3);
-        record_stream_rejected(model, version, "4xx", 0.001, "concurrency_limit");
-        inc_health_check(model, version, "ok");
-        // The reload-restore counter is a per-version family and must be
-        // covered by the purge (seeded here so the leftover check below
-        // proves it).
-        record_model_reload_restore(model, version, ReloadRestoreStatus::Restored);
-        // MODEL_LOAD_TOTAL is the lifecycle event log — it must SURVIVE the
-        // cleanup (operators query it after unload).
-        record_model_load(model, version, true);
-        // Neighbor version must survive the cleanup.
-        record_request_end(model, "8", "2xx", 0.01);
-
-        remove_version_metrics(model, version);
-
-        assert_eq!(
-            MODEL_LOAD_TOTAL
-                .with_label_values(&[model, version, "load", "success"])
-                .get(),
-            1.0,
-            "load/unload event log must survive cleanup"
-        );
-        let families = REGISTRY.gather();
-        let leftover: Vec<String> = families
-            .iter()
-            .filter(|mf| mf.get_name() != "liteserver_model_load_total")
-            .flat_map(|mf| {
-                mf.get_metric()
-                    .iter()
-                    .filter(|m| {
-                        m.get_label()
-                            .iter()
-                            .any(|l| l.get_name() == "model" && l.get_value() == model)
-                            && m.get_label()
-                                .iter()
-                                .any(|l| l.get_name() == "version" && l.get_value() == version)
-                    })
-                    .map(|m| format!("{}:{:?}", mf.get_name(), m.get_label()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "series left after cleanup: {leftover:?}"
-        );
-        assert_eq!(
-            REQUESTS_TOTAL.with_label_values(&[model, "8", "2xx"]).get(),
-            1.0,
-            "neighbor version must be untouched"
-        );
-    }
-
     /// The reload-restore counter records both outcomes under the closed
     /// status label set and is aged out by remove_version_metrics
     /// like every other per-version family.
@@ -3727,14 +3597,14 @@ mod tests {
         let leftover = REGISTRY
             .gather()
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_model_reload_restore_total")
+            .find(|mf| mf.name() == "liteserver_model_reload_restore_total")
             .map(|mf| {
                 mf.get_metric()
                     .iter()
                     .filter(|m| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == "model" && l.get_value() == model)
+                            .any(|l| l.name() == "model" && l.value() == model)
                     })
                     .count()
             })
@@ -3748,13 +3618,13 @@ mod tests {
         REGISTRY
             .gather()
             .iter()
-            .find(|mf| mf.get_name() == metric_name)
+            .find(|mf| mf.name() == metric_name)
             .and_then(|mf| mf.get_metric().first())
             .map(|m| {
-                if m.has_gauge() {
-                    m.get_gauge().get_value()
+                if m.get_gauge().is_some() {
+                    m.get_gauge().value()
                 } else {
-                    m.get_counter().get_value()
+                    m.get_counter().value()
                 }
             })
     }
@@ -3766,16 +3636,16 @@ mod tests {
         let families = REGISTRY.gather();
         let family = families
             .iter()
-            .find(|mf| mf.get_name() == "liteserver_info")
+            .find(|mf| mf.name() == "liteserver_info")
             .expect("liteserver_info must be registered");
         let m = family.get_metric().first().expect("info series must exist");
         let version = m
             .get_label()
             .iter()
-            .find(|l| l.get_name() == "version")
-            .map(|l| l.get_value().to_string());
+            .find(|l| l.name() == "version")
+            .map(|l| l.value().to_string());
         assert_eq!(version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-        assert_eq!(m.get_gauge().get_value(), 1.0);
+        assert_eq!(m.get_gauge().value(), 1.0);
     }
 
     /// gather_metrics() must refresh and export process metrics (RSS > 0 for
@@ -3837,12 +3707,12 @@ mod tests {
     /// set contains every (name, value) pair in `expected`.
     fn gathered_has_series(family: &str, expected: &[(&str, &str)]) -> bool {
         REGISTRY.gather().iter().any(|mf| {
-            mf.get_name() == family
+            mf.name() == family
                 && mf.get_metric().iter().any(|m| {
                     expected.iter().all(|(name, value)| {
                         m.get_label()
                             .iter()
-                            .any(|l| l.get_name() == *name && l.get_value() == *value)
+                            .any(|l| l.name() == *name && l.value() == *value)
                     })
                 })
         })
@@ -4095,6 +3965,8 @@ mod tests {
             true,
             0,
             0,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_ERRORS_TOTAL
@@ -4130,6 +4002,8 @@ mod tests {
                 true,
                 0,
                 0,
+                None,
+                None,
             );
             assert_eq!(
                 STREAM_ERRORS_TOTAL
@@ -4163,6 +4037,8 @@ mod tests {
             true,
             42,
             3,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_DURATION_SECONDS
@@ -4209,6 +4085,8 @@ mod tests {
             false,
             7,
             1,
+            None,
+            None,
         );
         assert_eq!(
             STREAM_ERRORS_TOTAL
@@ -4336,6 +4214,8 @@ mod tests {
                 true,
                 7,
                 3,
+                None,
+                None,
             );
         });
 
@@ -4363,20 +4243,20 @@ mod tests {
     /// Resource/observability assumption: a lazily-defined collector that is
     /// never registered is silently absent from /metrics gather() output.
     /// The ensemble streaming gauge and histograms must be exported
-    /// (`ensemble_streaming_active` observes the semaphore in-use count).
+    /// (`liteserver_ensemble_streaming_active` observes the semaphore in-use count).
     #[test]
     fn ensemble_batch01_metrics_are_registered() {
         let _ = register_metrics(); // AlreadyReg on repeat runs is fine
         let registered: std::collections::HashSet<String> = REGISTRY
             .gather()
             .iter()
-            .map(|f| f.get_name().to_string())
+            .map(|f| f.name().to_string())
             .collect();
         for name in [
-            "ensemble_streaming_active",
-            "ensemble_autoload_wait_seconds",
-            "ensemble_bidi_aggregate_bytes",
-            "ensemble_bidi_aggregate_seconds",
+            "liteserver_ensemble_streaming_active",
+            "liteserver_ensemble_autoload_wait_seconds",
+            "liteserver_ensemble_bidi_aggregate_bytes",
+            "liteserver_ensemble_bidi_aggregate_seconds",
         ] {
             assert!(
                 registered.contains(name),

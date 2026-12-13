@@ -248,6 +248,38 @@ async fn test_alerts_report_underscored_model_name() {
         .set(0.0);
 }
 
+/// The p99 alert's `rule` key must match the `p99_ms` key the WebUI uses to
+/// attach threshold lines to the latency chart; a different key silently drops
+/// every p99 threshold line from the rendered timeline.
+#[tokio::test]
+async fn test_p99_alert_rule_matches_ui_threshold_key() {
+    use crate::metrics::prometheus;
+    let _ = prometheus::register_metrics();
+    let agg = TimelineAggregator::new();
+    // 600ms p99 exceeds the default warning threshold (500ms).
+    agg.record_latency("p99_alert_model", "1", 0.6);
+    agg.record_latency("p99_alert_model", "1", 0.6);
+    agg.sample("p99_alert_model", "1").await;
+
+    let engine = AlertEngine::new(AlertThresholds::default());
+    let alerts = engine.evaluate(&agg).await;
+    let alert = alerts
+        .iter()
+        .find(|a| a.rule == "p99_ms")
+        .expect("p99 alert must use the p99_ms rule key");
+    assert_eq!(alert.severity, "warning");
+    assert!(
+        (alert.value - 600.0).abs() < 1.0,
+        "expected p99 ~600ms, got {}",
+        alert.value
+    );
+    assert!(
+        !alerts.iter().any(|a| a.rule == "p99_latency"),
+        "the legacy rule key must not be emitted"
+    );
+    agg.remove("p99_alert_model", "1").await;
+}
+
 /// compare-versions must match the full underscored model name.
 #[tokio::test]
 async fn test_compare_versions_matches_underscored_model() {
@@ -372,7 +404,7 @@ async fn test_sample_records_extended_gauge_fields() {
 }
 
 /// tokens_per_s stays null until the model reports
-/// lite_server_tokens_generated_total via the worker callback channel.
+/// liteserver_tokens_generated_total via the worker callback channel.
 #[tokio::test]
 async fn test_sample_tokens_per_s_none_without_callback_report() {
     use crate::metrics::prometheus;
@@ -439,6 +471,62 @@ async fn test_sample_retry_and_ejection_rates() {
     assert_eq!(entries[0].ejections_per_s, 0.0);
     assert!(entries[1].retries_per_s > 0.0);
     assert!(entries[1].ejections_per_s > 0.0);
+}
+
+/// The failure counters (errors, stream errors, warmup/load/respawn
+/// failures) become per-second rates on the timeline, summed across their
+/// extra labels and baselined on the first sample.
+#[tokio::test]
+async fn test_sample_failure_rates() {
+    use crate::metrics::prometheus;
+    let _ = prometheus::register_metrics();
+    let agg = TimelineAggregator::new();
+    agg.configure(30, 0, 1000, 0.0);
+    let (m, v) = ("m3_failures", "1");
+    agg.sample(m, v).await; // baseline
+
+    prometheus::REQUESTS_TOTAL
+        .with_label_values(&[m, v, "4xx"])
+        .inc();
+    prometheus::REQUESTS_TOTAL
+        .with_label_values(&[m, v, "5xx"])
+        .inc();
+    prometheus::STREAM_ERRORS_TOTAL
+        .with_label_values(&[m, v, "sse", "worker_error"])
+        .inc();
+    prometheus::STREAM_ERRORS_TOTAL
+        .with_label_values(&[m, v, "ws", "idle"])
+        .inc();
+    prometheus::MODEL_WARMUP_TOTAL
+        .with_label_values(&[m, v, "failure"])
+        .inc();
+    prometheus::MODEL_WARMUP_TOTAL
+        .with_label_values(&[m, v, "timeout"])
+        .inc();
+    // Success must not count toward warmup failures.
+    prometheus::MODEL_WARMUP_TOTAL
+        .with_label_values(&[m, v, "success"])
+        .inc();
+    prometheus::MODEL_LOAD_TOTAL
+        .with_label_values(&[m, v, "load", "fail"])
+        .inc();
+    // A successful load/unload is not a failure.
+    prometheus::MODEL_LOAD_TOTAL
+        .with_label_values(&[m, v, "load", "success"])
+        .inc();
+    prometheus::WORKER_RESPAWN_FAILURES_TOTAL
+        .with_label_values(&[m, v, "crash"])
+        .inc();
+    agg.sample(m, v).await;
+
+    let entries = agg.get_timeline(m, v).await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].errors_per_s, 0.0);
+    assert!(entries[1].errors_per_s > 0.0);
+    assert!(entries[1].stream_errors_per_s > 0.0);
+    assert!(entries[1].warmup_failures_per_s > 0.0);
+    assert!(entries[1].load_failures_per_s > 0.0);
+    assert!(entries[1].respawn_failures_per_s > 0.0);
 }
 
 /// stream_bytes_per_s sums liteserver_stream_output_bytes_total across
@@ -585,6 +673,11 @@ fn m3_entries(n: usize) -> Vec<TimelineEntry> {
             cpu_percent: 0.0,
             retries_per_s: 0.0,
             ejections_per_s: 0.0,
+            errors_per_s: 0.0,
+            stream_errors_per_s: 0.0,
+            warmup_failures_per_s: 0.0,
+            load_failures_per_s: 0.0,
+            respawn_failures_per_s: 0.0,
         })
         .collect()
 }
@@ -732,12 +825,190 @@ fn ensemble_pipeline_metrics_are_registered() {
     let names: Vec<String> = REGISTRY
         .gather()
         .iter()
-        .map(|mf| mf.get_name().to_string())
+        .map(|mf| mf.name().to_string())
         .collect();
     for name in [
-        "ensemble_pipeline_channel_saturation_seconds",
-        "ensemble_pipeline_chain_depth",
+        "liteserver_ensemble_pipeline_channel_saturation_seconds",
+        "liteserver_ensemble_pipeline_chain_depth",
     ] {
         assert!(names.iter().any(|n| n == name), "{name} must be registered");
+    }
+}
+
+// ===== Expanded alert rules =====
+
+/// Build an aggregator whose single latest entry is `e`.
+async fn agg_with_entry(e: TimelineEntry) -> TimelineAggregator {
+    let agg = TimelineAggregator::new();
+    let mut data = agg.data.lock().await;
+    data.insert(k("alert_model", "1"), VecDeque::from(vec![e]));
+    drop(data);
+    agg
+}
+
+fn base_entry() -> TimelineEntry {
+    m3_entries(1).pop().expect("one entry")
+}
+
+async fn rule_alert(entry: TimelineEntry, rule: &str) -> Option<Alert> {
+    let agg = agg_with_entry(entry).await;
+    let engine = AlertEngine::new(AlertThresholds::default());
+    engine
+        .evaluate(&agg)
+        .await
+        .into_iter()
+        .find(|a| a.rule == rule)
+}
+
+/// Each counter-derived rule fires at its warning and critical thresholds.
+#[tokio::test]
+async fn new_rate_rules_fire_at_and_above_threshold() {
+    // error_ratio = errors / max(qps, epsilon): 10/100 = 0.10 (warning).
+    let mut e = base_entry();
+    e.qps = 100.0;
+    e.errors_per_s = 10.0;
+    let alert = rule_alert(e, "error_ratio").await.expect("warning");
+    assert_eq!(alert.severity, "warning");
+
+    let mut e = base_entry();
+    e.qps = 100.0;
+    e.errors_per_s = 50.0; // 0.50 -> critical
+    let alert = rule_alert(e, "error_ratio").await.expect("critical");
+    assert_eq!(alert.severity, "critical");
+
+    type EntryCase = (&'static str, fn(&mut TimelineEntry, f64));
+    let cases: [EntryCase; 6] = [
+        ("retries_per_s", |e, v| e.retries_per_s = v),
+        ("ejections_per_s", |e, v| e.ejections_per_s = v),
+        ("stream_errors_per_s", |e, v| e.stream_errors_per_s = v),
+        ("warmup_failures_per_s", |e, v| e.warmup_failures_per_s = v),
+        ("load_failures_per_s", |e, v| e.load_failures_per_s = v),
+        ("respawn_failures_per_s", |e, v| {
+            e.respawn_failures_per_s = v
+        }),
+    ];
+    let defaults = AlertThresholds::default();
+    let threshold = |rule: &str| -> (f64, f64) {
+        match rule {
+            "retries_per_s" => (
+                defaults.retries_per_s_warning,
+                defaults.retries_per_s_critical,
+            ),
+            "ejections_per_s" => (
+                defaults.ejections_per_s_warning,
+                defaults.ejections_per_s_critical,
+            ),
+            "stream_errors_per_s" => (
+                defaults.stream_errors_per_s_warning,
+                defaults.stream_errors_per_s_critical,
+            ),
+            "warmup_failures_per_s" => (
+                defaults.warmup_failures_per_s_warning,
+                defaults.warmup_failures_per_s_critical,
+            ),
+            "load_failures_per_s" => (
+                defaults.load_failures_per_s_warning,
+                defaults.load_failures_per_s_critical,
+            ),
+            _ => (
+                defaults.respawn_failures_per_s_warning,
+                defaults.respawn_failures_per_s_critical,
+            ),
+        }
+    };
+    for (rule, set) in cases {
+        let (warn, crit) = threshold(rule);
+        let mut e = base_entry();
+        set(&mut e, warn);
+        let alert = rule_alert(e, rule)
+            .await
+            .unwrap_or_else(|| panic!("{rule} warning"));
+        assert_eq!(alert.severity, "warning", "{rule}");
+
+        let mut e = base_entry();
+        set(&mut e, crit);
+        let alert = rule_alert(e, rule)
+            .await
+            .unwrap_or_else(|| panic!("{rule} critical"));
+        assert_eq!(alert.severity, "critical", "{rule}");
+        assert_eq!(alert.threshold, crit, "{rule} critical threshold");
+    }
+}
+
+/// A value below every threshold emits nothing for the new rules.
+#[tokio::test]
+async fn new_rules_stay_quiet_below_threshold() {
+    let mut e = base_entry();
+    e.qps = 100.0;
+    e.errors_per_s = 0.1; // 0.001 ratio
+    e.retries_per_s = 0.5;
+    e.ejections_per_s = 0.05;
+    e.stream_errors_per_s = 0.5;
+    e.warmup_failures_per_s = 0.005;
+    e.load_failures_per_s = 0.005;
+    e.respawn_failures_per_s = 0.005;
+    let agg = agg_with_entry(e).await;
+    let engine = AlertEngine::new(AlertThresholds::default());
+    let alerts = engine.evaluate(&agg).await;
+    for rule in [
+        "error_ratio",
+        "retries_per_s",
+        "ejections_per_s",
+        "stream_errors_per_s",
+        "warmup_failures_per_s",
+        "load_failures_per_s",
+        "respawn_failures_per_s",
+    ] {
+        assert!(
+            !alerts.iter().any(|a| a.rule == rule),
+            "{rule} must stay quiet below its threshold"
+        );
+    }
+}
+
+/// RSS / TTFT / TBT use 0 as their off switch: a huge value with the default
+/// zero thresholds emits nothing.
+#[tokio::test]
+async fn rss_ttft_tbt_zero_thresholds_disable_the_rules() {
+    let mut e = base_entry();
+    e.rss_mb = 999_999.0;
+    e.ttft_p99_ms = 999_999.0;
+    e.tbt_p99_ms = 999_999.0;
+    let agg = agg_with_entry(e).await;
+    let engine = AlertEngine::new(AlertThresholds::default());
+    let alerts = engine.evaluate(&agg).await;
+    for rule in ["worker_rss_mb", "ttft_p99_ms", "tbt_p99_ms"] {
+        assert!(
+            !alerts.iter().any(|a| a.rule == rule),
+            "{rule} must be disabled when its thresholds are 0"
+        );
+    }
+}
+
+/// RSS / TTFT / TBT fire once an operator configures a non-zero threshold.
+#[tokio::test]
+async fn rss_ttft_tbt_rules_fire_with_explicit_thresholds() {
+    let thresholds = AlertThresholds {
+        worker_rss_mb_warning: 1024.0,
+        worker_rss_mb_critical: 4096.0,
+        ttft_p99_ms_warning: 1000.0,
+        ttft_p99_ms_critical: 5000.0,
+        tbt_p99_ms_warning: 100.0,
+        tbt_p99_ms_critical: 500.0,
+        ..AlertThresholds::default()
+    };
+
+    let mut e = base_entry();
+    e.rss_mb = 5000.0;
+    e.ttft_p99_ms = 6000.0;
+    e.tbt_p99_ms = 600.0;
+    let agg = agg_with_entry(e).await;
+    let alerts = AlertEngine::new(thresholds).evaluate(&agg).await;
+    for rule in ["worker_rss_mb", "ttft_p99_ms", "tbt_p99_ms"] {
+        let alert = alerts
+            .iter()
+            .find(|a| a.rule == rule)
+            .unwrap_or_else(|| panic!("{rule} must fire at critical"));
+        assert_eq!(alert.severity, "critical", "{rule}");
     }
 }

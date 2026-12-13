@@ -15,6 +15,9 @@ use crate::error::AppError;
 use std::sync::Arc;
 use subtle::{Choice, ConstantTimeEq};
 
+mod route;
+pub use route::route_template;
+
 /// Endpoint class for access-control decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointClass {
@@ -409,11 +412,36 @@ fn resolve_secret(
     ))
 }
 
+/// Worker loopback allowlist: the only method/path pairs a worker-token request
+/// may reach. Everything else (admin mutations included) keeps the normal
+/// access-control decision even when the token is valid.
+///
+/// At most one trailing slash is tolerated. The model and version segments
+/// must be non-empty; path shapes beyond these exact forms (extra segments,
+/// `versions` without a version, other methods) are rejected.
+pub fn worker_token_allows(method: &str, path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    match method {
+        "GET" => matches!(path, "/v2/models" | "/metrics"),
+        "POST" => {
+            let Some(rest) = path.strip_prefix("/v2/models/") else {
+                return false;
+            };
+            match rest.split('/').collect::<Vec<_>>().as_slice() {
+                [model, "infer"] => !model.is_empty(),
+                [model, "versions", version, "infer"] => !model.is_empty() && !version.is_empty(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Constant-time byte comparison (timing side-channel on the secret). Length
 /// inequality short-circuits — the header NAME and presence are already
 /// observable on the wire; the value bytes are compared without data-dependent
 /// branching.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -569,9 +597,10 @@ pub fn access_log_target(path: &str) -> Option<(&str, Option<&str>)> {
         // public inference class. So is `config` (GET /v2/models/:m/config,
         // the active version's redacted config.yaml) — it exposes the model's
         // configuration and must stay behind the admin fail-closed default.
-        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats" | "config"] => {
-            None
-        }
+        // `logs` is the read-only worker-log tail: operator-facing output that
+        // must never fall into the public inference class.
+        ["ready" | "health" | "routing" | "activate" | "compare" | "reload" | "stats" | "config"
+        | "logs"] => None,
         // Anything else under /v2/models/{m}/ is a custom @route tail.
         _ => Some((model, None)),
     }
@@ -894,6 +923,8 @@ mod tests {
         assert!(ct_eq(b"", b""));
     }
 
+    include!("access_control_worker_token_tests.rs");
+
     // ===== HTTP path classification =====
 
     #[test]
@@ -998,6 +1029,25 @@ mod tests {
         );
         assert_eq!(access_log_target("/v2/models/m/config"), None);
         assert_eq!(access_log_target("/v2/models/m/versions/1/config"), None);
+    }
+
+    // The worker-log tail is an admin leaf. A bare `/logs` path must not fall
+    // through to the public custom-@route class, and the versioned form is
+    // already Admin via the `["versions", ..]` arm — both are pinned here.
+    #[test]
+    fn classify_logs_is_admin_not_inference() {
+        use crate::access_control::classify_http_path;
+        assert_eq!(
+            classify_http_path("/v2/models/m/logs"),
+            EndpointClass::Admin,
+            "bare /logs must not fall into the public inference class"
+        );
+        assert_eq!(
+            classify_http_path("/v2/models/m/versions/1/logs"),
+            EndpointClass::Admin
+        );
+        assert_eq!(access_log_target("/v2/models/m/logs"), None);
+        assert_eq!(access_log_target("/v2/models/m/versions/1/logs"), None);
     }
 
     // ===== admin_denies_non_loopback helper =====

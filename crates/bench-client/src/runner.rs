@@ -28,6 +28,12 @@ use crate::result::BenchResult;
 use crate::spec::{BenchSpec, RunSpec, SpecError};
 use crate::stats::LatencyAccumulator;
 
+/// Cap on retained error messages, matching the Python engine's
+/// `MAX_STORED_ERRORS`. A sustained failure (dead endpoint) would otherwise
+/// retain one string per failed request for the whole run; `failed` remains
+/// the authoritative count and `errors_truncated` counts the rest.
+const MAX_STORED_ERRORS: usize = 100;
+
 /// Classified failure for a single request, matching the Python engine's
 /// error buckets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +528,7 @@ fn build_result(engine: &str, run: &RunSpec, outcome: RunOutcome) -> BenchResult
     result.latency_co_corrected = state.accumulator.co_corrected(window);
     result.warnings = warnings;
     result.errors = state.errors;
+    result.errors_truncated = state.errors_truncated;
     result
 }
 
@@ -597,6 +604,7 @@ struct RunState {
     failed: u64,
     error_kinds: BTreeMap<String, u64>,
     errors: Vec<String>,
+    errors_truncated: u64,
     accumulator: LatencyAccumulator,
     first_send_ns: Option<u64>,
     last_completion_ns: Option<u64>,
@@ -630,7 +638,11 @@ impl RunState {
                     .entry(error.kind().to_string())
                     .or_default() += 1;
                 self.failed += 1;
-                self.errors.push(error.to_string());
+                if self.errors.len() < MAX_STORED_ERRORS {
+                    self.errors.push(error.to_string());
+                } else {
+                    self.errors_truncated += 1;
+                }
             }
         }
     }
@@ -866,6 +878,33 @@ mod tests {
         assert_eq!(result.error_kinds.get("status"), Some(&1));
         assert_eq!(result.error_kinds.get("unknown"), Some(&1));
         assert!(result.errors.contains(&String::from("HTTP status 500")));
+    }
+
+    #[tokio::test]
+    async fn stored_errors_are_capped_and_counted() {
+        // A dead endpoint fails every request; retaining one string per
+        // failure would grow without bound for the whole run.
+        let target = MockTarget::default();
+        let failures = 150_u64;
+        *target.errors.lock().unwrap_or_else(PoisonError::into_inner) = (0..failures)
+            .map(|index| RequestError::Unknown(format!("boom {index}")))
+            .collect();
+
+        let result = run_one_spec(
+            RunSpec {
+                concurrency: 1,
+                requests: Some(failures),
+                ..RunSpec::default()
+            },
+            &target,
+        )
+        .await;
+
+        assert_eq!(result.failed, failures);
+        assert_eq!(result.errors.len(), 100);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["errors"].as_array().map(Vec::len), Some(100));
+        assert_eq!(value["errors_truncated"], json!(50));
     }
 
     #[tokio::test]

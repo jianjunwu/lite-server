@@ -380,11 +380,13 @@ A data hook may mutate `ctx` in place or return a replacement value (`None` = pa
 | `ctx.stream_stats` | `{chunks, bytes}` of a uni-stream run; populated by the stream consumer, read at `on_stream_close` |
 | `ctx.elapsed_ms()` | Milliseconds since the request started (based on `meta.timestamp_ns`) |
 | `ctx.deadline_remaining_ms()` | Milliseconds until the request deadline, or `None` (no deadline); negative once expired — check it per chunk to stop streaming cooperatively |
+| `ctx.cancelled()` | Whether the core asked this unary/batch request to stop cooperatively (always `False` for streaming and standalone runs) |
 
 ### Early Return and Validation
 
 - **Early return** (e.g. cache hit): call `ctx.respond(body, status_code=..., headers=...)` or return a `Response` from any hook. Later stages and remaining hooks of earlier chains are skipped. The terminal `after_encode_response` chain is the exception: every registered hook runs there even after a `respond(...)` — no stages follow, so responding is header-attach, not short-circuit (this keeps later validation/audit hooks effective regardless of registration order).
 - Rust backends express the same short-circuit as `StageOutcome::Early(WorkerResponse)` from `decode_request`/`predict` (an ordinary value is `Ok(value.into())`), and as `CallbackFlow::Respond` from hooks. The terminal `after_encode_response` chain receives `&mut RequestContext` and runs before `ctx.response_headers` are merged, so late audit hooks see the unmerged response in both runtimes; explicit response headers win.
+- **Cancellation** is cooperative: when a unary or batch waiter is already gone (client disconnect, deadline, or dispatch timeout) the core tells the worker to stop, and the pipeline checks the flag at each stage boundary. A cancelled request ends at that boundary with `504` / `cancelled`, `on_error` does not run, and its batchmates continue. This **cannot interrupt a running synchronous call** — a long `predict()` finishes first; keep hot paths chunkable (streaming or async) if you need finer-grained stops.
 - **Validation / rejection**: raise `HTTPException` (`BadRequestError`, `UnauthorizedError`, ...) from any hook. The client receives the structured error with the exception's status code — data-hook exceptions are **not** swallowed.
 - Lifecycle hooks (`before_setup` / `after_setup` / `before_teardown` / `after_teardown`) and `on_error` are exception-isolated: failures are logged, never propagated (a failing `on_error` also never masks the original error).
 - **Error override**: an `on_error(ctx, exc)` hook may return a `Response` to replace the client-visible error; returning `None` leaves the original error. Rust callbacks have the same shape: `on_error(ctx, error) -> Result<Option<WorkerResponse>, BackendError>` (last `Some` wins; a returned `Err` is logged and never masks the original error).
@@ -645,6 +647,13 @@ Route handlers can query the hosting server over loopback HTTP:
 | `await ctx.server.inference.infer(model_name, input_data, version=None)` | Run inference on another model; returns the model's JSON output |
 | `ctx.server.metrics.query(name, **labels)` | Current value of a Prometheus metric (scrapes `/metrics`); `None` when absent |
 
+When `access_control` configures admin or inference keys, the core injects a
+per-worker loopback token so `ctx.server` keeps working without handing model
+code an admin credential. The token is accepted only from loopback peers and
+only for registry listing (`GET /v2/models`), metrics (`GET /metrics`), and
+cross-model inference (`POST /v2/models/{model}/infer`, including the
+versioned form); admin mutations still require the configured admin key.
+
 ```python
 @route.get("/models")
 def models(self, ctx):
@@ -660,6 +669,11 @@ async def embed_query(self, ctx):
   worker thread; async handlers should wrap them in `asyncio.to_thread`).
 - `inference.infer` is **async**. A sync handler can drive it with
   `asyncio.run(...)` (sync handlers run on a thread without a running loop).
+  Prefer an async handler for cross-model fan-out: when the core cancels a
+  route request, an in-flight `infer` call now aborts — the loopback
+  connection is torn down, so the sync `asyncio.run(...)` returns promptly
+  instead of waiting out the inference timeout, while the async form is
+  cancelled directly.
 - `metrics.query` is **synchronous** and suited to counters/gauges;
   histograms are exposed as separate `<name>_bucket` / `_sum` / `_count`
   samples.
@@ -730,9 +744,10 @@ class AsyncModel(LitAPI):
 
 ### How It Works
 
-- **Fully-sync models** run inline on the event loop — zero adaptation overhead, same behavior as the pre-0.7 standard loop.
-- **When anything is async** (any model method or callback hook), sync model stages run on a single-thread executor: sync code never executes concurrently (thread-safety assumptions preserved) and never blocks the event loop.
+- **Sync model stages always run inline on the worker event loop** — zero adaptation overhead, same behavior as the pre-0.7 standard loop. Async stages await normally. Only sync generator consumption (stream paths) runs on a dedicated thread, and custom `@route` handlers are offloaded with `asyncio.to_thread`.
 - Batching, streaming, bidirectional streaming, and continuous batching all work with sync or async methods.
+
+> **Warning — long synchronous methods.** A synchronous `LitAPI` method runs inline on the worker event loop. While it runs, other requests are serialized and health-probe responses are delayed. Prefer `async def` for I/O-bound stages, or offload expensive synchronous work (for example with `asyncio.to_thread`) so the loop can stay responsive. Parent-death detection runs on a dedicated OS thread, so blocking the loop does not delay it.
 
 ## Continuous Batching (LLM)
 
@@ -981,7 +996,9 @@ def register_metric(self, name: str, metric_type: str) -> int
 
 Pre-register a metric. Call in `setup()`. Returns a numeric ID.
 
-- `name`: Prometheus metric name (e.g. `"batch_size"`, `"cache_hit_rate"`)
+- `name`: metric name (e.g. `"batch_size"`, `"cache_hit_rate"`); the exported
+  family is `liteserver_<name>` (counters: `liteserver_<name>_total`, with no
+  double `_total`)
 - `metric_type`: `"gauge"`, `"counter"`, or `"histogram"`
 
 ```python
@@ -1023,16 +1040,16 @@ After sending requests, check `/metrics`:
 
 ```
 # Gauge
-lite_server_my_batch_size{model="mymodel"} 32
+liteserver_my_batch_size{model="mymodel"} 32
 
 # Counter
-lite_server_my_predictions_total{model="mymodel"} 1542
+liteserver_my_predictions_total{model="mymodel"} 1542
 
 # Histogram
-lite_server_my_inference_ms_count{model="mymodel"} 1542
-lite_server_my_inference_ms_sum{model="mymodel"} 462.6
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
+liteserver_my_inference_ms_count{model="mymodel"} 1542
+liteserver_my_inference_ms_sum{model="mymodel"} 462.6
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
 ...
 ```
 
@@ -1058,7 +1075,9 @@ def stream_predict(self, request):
 
 ### Notes
 
-- **Counter metrics must NOT end with `_total`** — Prometheus automatically appends `_total` to counter names. Naming a counter `my_predictions_total` produces `my_predictions_total_total` in `/metrics` output. Use `my_predictions` instead.
+- **Counter names may end with `_total`.** The exporter appends `_total`
+  idempotently, so `my_predictions` and `my_predictions_total` both export as
+  `liteserver_my_predictions_total` (never `_total_total`).
 - Metric names must not conflict with built-in Prometheus metrics (e.g. `liteserver_requests_total`)
 - IDs are per-LitAPI-instance — different models can register the same metric name (values are separated by the `model` label)
 - Default histogram buckets: `[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`
@@ -1195,7 +1214,25 @@ See [examples/11_logging](../examples/11_logging/) for a runnable demo.
 
 ### Error Handling
 
-- Raise exceptions in `predict()` to signal errors — the server retries on a different worker
+The server classifies failures by where they originated; the class decides
+whether the request is retried and whether the worker is marked unhealthy.
+
+- **Author-declared error** — raise `HTTPException` (or a subclass) when the
+  message is meant for the caller. The status, message, code, param, and
+  headers are forwarded verbatim, and the worker is not marked unhealthy. A
+  429/502/503/504 is retried on another worker; any other status fails fast.
+- **Unexpected exception** — any other exception is treated as a bug in model
+  code. The client receives a sanitized 500 / gRPC `INTERNAL` (`service
+  temporarily unavailable`) and the request is **not** retried or scored
+  against the worker; the type, message, location, and a bounded full
+  traceback go to the server log. Raise `HTTPException` instead if the client
+  should see the text.
+- **Cancellation / deadline** — a cooperative cancel or an elapsed deadline
+  answers 504 and is never retried.
+- **Infrastructure failure** — a worker crash, malformed response, or
+  unsupported payload is the only class that scores the worker and triggers
+  the usual retry.
+
 - Use `before_decode_request()` for input validation — raise to reject early
 - Avoid bare `except:` — let unexpected errors propagate for debugging
 

@@ -1,11 +1,26 @@
 """Unit tests for lite_server.context — RequestMeta, RequestContext, CBSequence, Headers."""
 
+import asyncio
 import dataclasses
 
 import pytest
 
-from lite_server.context import CBSequence, Headers, RequestContext, RequestMeta
+from lite_server.context import (
+    CBSequence,
+    Headers,
+    RequestContext,
+    RequestMeta,
+    bind_request,
+    current_request,
+    parse_traceparent,
+    request_context,
+    request_snapshot,
+    reset_request,
+)
 from lite_server.response import Response
+
+_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+_TRACEPARENT = f"00-{_TRACE_ID}-00f067aa0ba902b7-01"
 
 
 def _make_meta(**overrides):
@@ -212,3 +227,117 @@ class TestSlots:
         assert not hasattr(h, "__dict__")
         with pytest.raises(AttributeError):
             h.custom = 1
+
+
+# ============================================================================
+# Request correlation
+# ============================================================================
+
+
+class TestTraceparentParsing:
+    def test_valid_traceparent_yields_trace_id(self):
+        assert parse_traceparent(_TRACEPARENT) == _TRACE_ID
+
+    @pytest.mark.parametrize("value", [
+        None,
+        "",
+        "not-a-traceparent",
+        "00-abc-def-01",                                  # wrong lengths
+        f"00-{_TRACE_ID}-00f067aa0ba902b7",               # missing flags
+        f"00-{_TRACE_ID.upper()}-00f067aa0ba902b7-01",    # upper-case hex
+        f"00-{'0' * 32}-00f067aa0ba902b7-01",             # zero trace id
+        f"00-{_TRACE_ID}-{'0' * 16}-01",                  # zero parent id
+    ])
+    def test_invalid_traceparent_rejected(self, value):
+        assert parse_traceparent(value) is None
+
+    def test_snapshot_from_meta_without_traceparent(self):
+        snap = request_snapshot(_make_meta(request_id="req-9"))
+        assert snap.request_id == "req-9"
+        assert snap.trace_id == ""
+        assert snap.traceparent is None
+        assert snap.tracestate is None
+
+    def test_snapshot_carries_valid_propagation_values(self):
+        meta = _make_meta(
+            request_id="req-9",
+            headers=Headers({"traceparent": _TRACEPARENT, "tracestate": "a=1"}),
+        )
+        snap = request_snapshot(meta)
+        assert snap.trace_id == _TRACE_ID
+        assert snap.traceparent == _TRACEPARENT
+        assert snap.tracestate == "a=1"
+
+    def test_snapshot_drops_invalid_traceparent(self):
+        meta = _make_meta(headers=Headers({"traceparent": "bogus"}))
+        snap = request_snapshot(meta)
+        assert snap.trace_id == ""
+        assert snap.traceparent is None
+
+    def test_snapshot_none_meta_is_empty(self):
+        snap = request_snapshot(None)
+        assert snap.request_id == ""
+        assert snap.trace_id == ""
+
+
+class TestRequestBinding:
+    def setup_method(self):
+        # Guard against a leaked binding from an earlier test.
+        assert current_request() is None
+
+    def test_bind_and_reset(self):
+        token = bind_request(_make_meta(request_id="req-1", headers=Headers(
+            {"traceparent": _TRACEPARENT})))
+        snap = current_request()
+        assert snap is not None
+        assert snap.request_id == "req-1"
+        assert snap.trace_id == _TRACE_ID
+        reset_request(token)
+        assert current_request() is None
+
+    def test_context_manager_resets_on_exit(self):
+        with request_context(_make_meta(request_id="req-2")) as snap:
+            assert snap.request_id == "req-2"
+            assert current_request().request_id == "req-2"
+        assert current_request() is None
+
+    def test_context_manager_resets_on_exception(self):
+        with pytest.raises(RuntimeError):
+            with request_context(_make_meta(request_id="req-3")):
+                raise RuntimeError("boom")
+        assert current_request() is None
+
+    def test_empty_ids_are_bound_but_not_logged(self):
+        # An empty fallback meta still binds a snapshot; callers decide what
+        # to emit, so ids stay empty rather than None.
+        with request_context(None) as snap:
+            assert snap.request_id == ""
+            assert snap.trace_id == ""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_tasks_are_isolated(self):
+        async def worker(rid: str):
+            with request_context(_make_meta(request_id=rid)):
+                # Yield so both tasks interleave while bound.
+                await asyncio.sleep(0)
+                assert current_request().request_id == rid
+                await asyncio.sleep(0)
+                assert current_request().request_id == rid
+
+        await asyncio.gather(worker("req-a"), worker("req-b"))
+        assert current_request() is None
+
+    @pytest.mark.asyncio
+    async def test_child_task_inherits_binding_at_creation(self):
+        seen = {}
+
+        async def child():
+            await asyncio.sleep(0)
+            seen["rid"] = current_request().request_id
+
+        with request_context(_make_meta(request_id="req-parent")):
+            task = asyncio.create_task(child())
+        # The parent reset must not affect the already-spawned child.
+        assert current_request() is None
+        await task
+        assert seen["rid"] == "req-parent"

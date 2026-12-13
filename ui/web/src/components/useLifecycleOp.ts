@@ -1,6 +1,6 @@
 import { App } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, apiFetch } from '../api/client';
 import { modelOps, withAdminKeyRetry } from '../api/mutations';
@@ -11,22 +11,44 @@ import { statusKind } from './StatusBadge';
 
 export type LifecycleAction = 'load' | 'unload' | 'reload' | 'activate';
 
+/** How a lifecycle transition ends: the target state was reached, or the
+ * server put the version into a terminal error state. */
+export type SettleOutcome = 'success' | 'error';
+
 export const LIFECYCLE_POLL_MS = 3_000;
 export const LIFECYCLE_TIMEOUT_MS = 10 * 60_000;
 
-/** Terminal condition per action, judged against the registry's version list.
- * `null` response = the versions endpoint 404'd (nothing loaded). */
-export function isSettled(action: LifecycleAction, resp: VersionsResponse | null, version: string): boolean {
+/** Terminal outcome per action, judged against the registry's version list.
+ * `null` response = the versions endpoint 404'd (nothing loaded).
+ *
+ * A version in an error state never reaches the target state, so it ends the
+ * watch immediately instead of leaving the task to hit the timeout. Only an
+ * `error` status is terminal for unload; transient `loading`/`unloading`
+ * states still mean the transition is in flight. */
+export function settleOutcome(
+  action: LifecycleAction,
+  resp: VersionsResponse | null,
+  version: string,
+): SettleOutcome | null {
   const v = resp?.versions.find((x) => x.version === version);
   switch (action) {
     case 'load':
     case 'reload':
-      return v !== undefined && statusKind(v.status) === 'ready';
+      if (v === undefined) return null;
+      if (statusKind(v.status) === 'ready') return 'success';
+      return statusKind(v.status) === 'error' ? 'error' : null;
     case 'activate':
-      return resp?.active_version === version;
+      return resp?.active_version === version ? 'success' : null;
     case 'unload':
-      return v === undefined;
+      if (v === undefined) return 'success';
+      // A failed version stays in the registry, so the unload can never
+      // complete; report the failure rather than waiting for the timeout.
+      return statusKind(v.status) === 'error' ? 'error' : null;
   }
+}
+
+export function isSettled(action: LifecycleAction, resp: VersionsResponse | null, version: string): boolean {
+  return settleOutcome(action, resp, version) !== null;
 }
 
 const MUTATE: Record<LifecycleAction, (inst: string, model: string, version: string) => Promise<unknown>> = {
@@ -48,8 +70,11 @@ export function lifecycleKey(action: LifecycleAction, model: string, version: st
  * the registry reaches the target state, which used to leave the user staring
  * at a silent screen. This hook fires the mutation, then tracks the
  * transition as a task in the bell — polling the versions endpoint until the
- * state settles or a generous timeout trips. Like downloads, the watch keeps
- * running after the user navigates away.
+ * state settles or a generous timeout trips.
+ *
+ * The watch belongs to the calling view: unmounting stops the loop so a
+ * logged-out or navigated-away user gets no toast or query invalidation from
+ * a previous session.
  */
 export function useLifecycleOp() {
   const { t } = useTranslation();
@@ -58,6 +83,15 @@ export function useLifecycleOp() {
   const { addTask, updateTask } = useTasks();
   const queryClient = useQueryClient();
   const [pending, setPending] = useState<string | null>(null);
+  // Reset in the effect body so React StrictMode's simulated remount does not
+  // leave a freshly mounted watcher permanently cancelled.
+  const cancelled = useRef(false);
+  useEffect(() => {
+    cancelled.current = false;
+    return () => {
+      cancelled.current = true;
+    };
+  }, []);
 
   const runLifecycle = useCallback(
     async (action: LifecycleAction, model: string, version: string) => {
@@ -66,12 +100,14 @@ export function useLifecycleOp() {
       try {
         await withAdminKeyRetry(instanceId, () => MUTATE[action](instanceId, model, version));
       } catch (err) {
-        message.error(err instanceof Error ? err.message : String(err));
+        if (!cancelled.current) message.error(err instanceof Error ? err.message : String(err));
         return;
       } finally {
         setPending(null);
       }
+      if (cancelled.current) return;
       await queryClient.invalidateQueries({ queryKey: [instanceId] });
+      if (cancelled.current) return;
       const taskId = addTask({
         title: t(`ops.task.${action}`, { model, version }),
         kind: 'load',
@@ -83,6 +119,7 @@ export function useLifecycleOp() {
       const watch = async () => {
         for (;;) {
           await sleep(LIFECYCLE_POLL_MS);
+          if (cancelled.current) return;
           let resp: VersionsResponse | null = null;
           let fetchFailed = false;
           try {
@@ -95,12 +132,25 @@ export function useLifecycleOp() {
             // is transient and simply skips this round — the deadline decides.
             if (!(err instanceof ApiError && err.status === 404)) fetchFailed = true;
           }
-          if (!fetchFailed && isSettled(action, resp, version)) {
-            const done = t(`ops.taskDone.${action}`, { model, version });
-            updateTask(taskId, { status: 'success', progress: 100, detail: done });
-            message.success(done);
-            await queryClient.invalidateQueries({ queryKey: [instanceId] });
-            return;
+          // The view may have unmounted while the request was in flight.
+          if (cancelled.current) return;
+          if (!fetchFailed) {
+            const outcome = settleOutcome(action, resp, version);
+            if (outcome === 'success') {
+              const done = t(`ops.taskDone.${action}`, { model, version });
+              updateTask(taskId, { status: 'success', progress: 100, detail: done });
+              message.success(done);
+              await queryClient.invalidateQueries({ queryKey: [instanceId] });
+              return;
+            }
+            if (outcome === 'error') {
+              const v = resp?.versions.find((x) => x.version === version);
+              updateTask(taskId, {
+                status: 'error',
+                detail: t('ops.taskFailed', { model, version, status: v?.status ?? 'error' }),
+              });
+              return;
+            }
           }
           if (Date.now() >= deadline) {
             updateTask(taskId, {
@@ -120,9 +170,14 @@ export function useLifecycleOp() {
           });
         }
       };
-      watch().catch((err: unknown) =>
-        updateTask(taskId, { status: 'error', detail: err instanceof Error ? err.message : String(err) }),
-      );
+      watch().catch((err: unknown) => {
+        if (!cancelled.current) {
+          updateTask(taskId, {
+            status: 'error',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
     },
     [instanceId, addTask, updateTask, message, queryClient, t],
   );

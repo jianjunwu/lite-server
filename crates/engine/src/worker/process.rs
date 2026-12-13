@@ -1,11 +1,13 @@
 //! Worker process management: child spawn/monitor/respawn, endpoint
 //! construction, and stderr capture/classification for crash diagnostics.
 
+use super::handshake::{exited_before_ready_message, line_too_long_message, ReadyOutcome};
 use super::hooks::{execute_hook, policies_from_config};
 use super::launch::{
     ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
     RustWorkerParams,
 };
+use super::restart::{terminating_signal, CrashRecovery};
 use super::win_job::{close_job, terminate_tree, SupervisedChild};
 use super::{HookTasks, WorkerManager, WorkerProcess};
 use crate::registry::types::*;
@@ -87,6 +89,14 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
+
+// Respawn liveness/capability guards (kept in a child module so this file
+// stays under the size ratchet).
+mod respawn_guard;
+use respawn_guard::{is_retryable_respawn_error, respawn_retry_delay, respawn_slot_is_live};
+
+#[cfg(test)]
+mod respawn_tests;
 
 // ===== stderr capture (crash diagnostics) =====
 
@@ -193,6 +203,13 @@ pub(super) fn emit_stderr_line(
     model: &str,
     version: &str,
 ) {
+    super::log_buffer::push(
+        model,
+        version,
+        worker_id as u32,
+        super::log_buffer::level_label(level),
+        msg,
+    );
     match level {
         tracing::Level::ERROR => {
             tracing::error!(worker_id = worker_id, model = %model, version = %version, "{}", msg);
@@ -220,28 +237,6 @@ pub(super) fn emit_stderr_line(
 const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const RESPAWN_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
-
-/// Spawn/handshake failures are allowed to be transient. `Internal` covers
-/// the stale-signal drop and JSON handshake corruption — deterministic, so
-/// retrying only burns the budget.
-fn is_retryable_respawn_error(err: &AppError) -> bool {
-    matches!(
-        err,
-        AppError::InferenceTimeout(_)
-            | AppError::WorkerCrashed(_)
-            | AppError::Io(_)
-            | AppError::Backend(_)
-    )
-}
-
-/// Delay before retry `attempt` (1-based), or `None` when the error is
-/// permanent or `max_retries` is exhausted (0 disables retrying).
-fn respawn_retry_delay(err: &AppError, attempt: u32, max_retries: u32) -> Option<Duration> {
-    if attempt == 0 || attempt > max_retries || !is_retryable_respawn_error(err) {
-        return None;
-    }
-    Some(RESPAWN_RETRY_BASE_DELAY * 2u32.pow(attempt - 1))
-}
 
 /// Build the diagnosis attached to a startup timeout: the replacement's
 /// bounded stderr tail plus whatever partial ready line it had written (a
@@ -280,11 +275,12 @@ fn startup_timeout_message(stderr_tail: &str, ready_line: &str) -> String {
 pub(crate) enum WorkerExitKind {
     /// Zero exit status (graceful stop / intentional exit).
     Clean,
-    /// Non-zero exit, or the wait itself failed. An exit during drain also
-    /// maps here — its in-flight requests are dead either way.
+    /// Unexpected non-zero exit outside a drain, or the wait itself failed.
     Crash,
     /// Supervisor-initiated kill via the shutdown channel (health-check
-    /// kill escalation, or an unload's kill grace expiring).
+    /// kill escalation, or an unload's kill grace expiring). A non-zero
+    /// exit observed while draining also classifies here — teardown is
+    /// expected, so it must not count as a crash.
     Killed,
 }
 
@@ -304,6 +300,7 @@ const RESPAWN_CLEAN_GRACE: Duration = Duration::from_secs(30);
 /// ignored (graceful unload has its own teardown path). The dead flag
 /// outlives ejection timeouts; only a respawned replacement (`reset`)
 /// revives the slot.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn crash_exit_handler(
     fail_client: Option<Arc<crate::transport::zmq::WorkerZmqClient>>,
     outlier: Option<Arc<crate::inference_queue::OutlierState>>,
@@ -312,6 +309,7 @@ pub(crate) fn crash_exit_handler(
     version: String,
     worker_id: u32,
     worker_pid: Option<u32>,
+    recovery: CrashRecovery,
 ) -> impl FnOnce(WorkerExitKind) + Send + 'static {
     crash_exit_handler_with_grace(
         fail_client,
@@ -322,6 +320,7 @@ pub(crate) fn crash_exit_handler(
         worker_id,
         worker_pid,
         None,
+        recovery,
     )
 }
 
@@ -342,9 +341,11 @@ pub(crate) fn crash_exit_handler_with_grace(
     worker_id: u32,
     worker_pid: Option<u32>,
     clean_grace: Option<Duration>,
+    recovery: CrashRecovery,
 ) -> impl FnOnce(WorkerExitKind) + Send + 'static {
     let spawned_at = std::time::Instant::now();
     move |kind| {
+        let mut reclassified_clean = false;
         let kind = match kind {
             WorkerExitKind::Clean if clean_grace.is_some_and(|g| spawned_at.elapsed() < g) => {
                 error!(
@@ -353,6 +354,7 @@ pub(crate) fn crash_exit_handler_with_grace(
                      likely consumed a stale stop replayed on the reused PAIR \
                      socket — treating as crash (no auto-respawn)"
                 );
+                reclassified_clean = true;
                 WorkerExitKind::Crash
             }
             other => other,
@@ -391,6 +393,11 @@ pub(crate) fn crash_exit_handler_with_grace(
                 return;
             }
         }
+        // Count only genuine crashes; a supervisor kill or the clean unload
+        // path is an expected exit, not a failure.
+        if matches!(kind, WorkerExitKind::Crash) {
+            crate::metrics::prometheus::record_worker_crash(&model_name, &version);
+        }
         if let Some(c) = &fail_client {
             c.fail_all(reason);
         }
@@ -398,6 +405,38 @@ pub(crate) fn crash_exit_handler_with_grace(
             o.mark_dead(worker_id as usize);
         }
         registry.mark_worker_stopped(&model_name, &version, worker_id);
+
+        // Readiness must reflect the death immediately: `reconcile_status_now`
+        // derives Impaired/Degraded from the facts above rather than waiting
+        // for the periodic coordinator (which may be disabled entirely).
+        if let Some(refresh) = &recovery.refresh_status {
+            refresh();
+        }
+
+        // A stale-stop replay is bookkeeping-only: it must not feed the
+        // crash-restart loop, which would ping-pong stop messages forever.
+        if !reclassified_clean && matches!(kind, WorkerExitKind::Crash) {
+            if let Some(tx) = &recovery.respawn_tx {
+                // Only fails when the listener is gone (manager dropping):
+                // the channel is unbounded so a mass crash cannot overflow it.
+                if tx
+                    .send(RespawnSignal {
+                        model_name: model_name.clone(),
+                        version: version.clone(),
+                        worker_id,
+                        reason: "crash",
+                        graceful: false,
+                        delayed: false,
+                    })
+                    .is_err()
+                {
+                    tracing::debug!(
+                        model = %model_name, version = %version, worker_id,
+                        "Crash restart signal dropped: listener closed"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -407,8 +446,9 @@ pub(crate) fn crash_exit_handler_with_grace(
 /// `read_until(b'\n')` — a worker printing a huge object without a newline
 /// (tensor repr, minified JSON) made the host accumulate the entire line in
 /// RAM per worker. An overlong line is truncated to `cap` bytes plus a
-/// marker, and the remainder up to the newline is discarded so the next
-/// call starts at the next line. Returns Ok(0) on EOF.
+/// marker, and the remainder up to the newline is scanned and dropped
+/// through `fill_buf`/`consume`, so peak memory stays at the bounded prefix
+/// regardless of line length. Returns Ok(0) on EOF.
 pub(super) async fn read_stderr_line_bounded<R>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -426,17 +466,11 @@ where
         return Ok(0);
     }
     if !buf.ends_with(b"\n") {
-        // Overlong line: truncate, then discard through the newline.
+        // Overlong line: truncate, then drop the remainder without buffering
+        // it (a multi-MiB line must not be materialized just to find its end).
         buf.truncate(cap);
         buf.extend_from_slice(b"...[truncated]");
-        let mut scratch = Vec::new();
-        loop {
-            scratch.clear();
-            let m = reader.read_until(b'\n', &mut scratch).await?;
-            if m == 0 || scratch.ends_with(b"\n") {
-                break;
-            }
-        }
+        super::stderr::discard_through_newline(reader).await?;
     }
     Ok(n)
 }
@@ -478,10 +512,10 @@ pub(super) fn slot_occupied_by(
 // draining and other heterogeneous parts), assembled at one lifecycle site.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker_monitor(
-    // The child arrives bundled with its Windows process-tree guard: the
-    // monitor owns both so the Job Object is released only after the reap
-    // (a graceful stop's ZMQ teardown always completes first), and the kill
-    // arm below terminates the whole tree through it.
+    // The child arrives bundled with its process-tree guard (Unix process
+    // group / Windows Job Object): the monitor owns both so the guard is
+    // released only after the reap (a graceful stop's ZMQ teardown always
+    // completes first), and the kill arm below terminates the whole tree.
     SupervisedChild { mut child, job }: SupervisedChild,
     model_name: &str,
     version: &str,
@@ -516,31 +550,47 @@ pub(super) fn spawn_worker_monitor(
                             WorkerExitKind::Clean
                         } else {
                             let exit_code = status.code().unwrap_or(-1);
+                            let signal = terminating_signal(&status);
                             // During draining/shutdown, a worker exit (including via
                             // signal) is expected — the server is shutting workers down.
-                            // Log at WARN instead of ERROR and skip the error hook to
-                            // avoid spurious alerts. Outside of draining this is a real
-                            // worker crash and logged as ERROR.
+                            // Log at WARN instead of ERROR, skip the error hook, and
+                            // classify as Killed so crash metrics/respawn stay silent.
+                            // Outside of draining this is a real worker crash.
                             if draining.load(Ordering::Relaxed) {
                                 warn!(
                                     model = %model, version = %ver, worker_id,
-                                    exit_code,
+                                    exit_code, signal = ?signal,
                                     "Worker process exited during drain (not unexpected)"
                                 );
+                                WorkerExitKind::Killed
                             } else {
-                                error!(
-                                    model = %model, version = %ver, worker_id,
-                                    exit_code,
-                                    "Worker process exited unexpectedly"
-                                );
+                                match signal {
+                                    Some(sig) => error!(
+                                        model = %model, version = %ver, worker_id,
+                                        exit_code, signal = sig,
+                                        "Worker process exited unexpectedly"
+                                    ),
+                                    None => error!(
+                                        model = %model, version = %ver, worker_id,
+                                        exit_code,
+                                        "Worker process exited unexpectedly"
+                                    ),
+                                }
+                                // The numeric signal separates OOM kills
+                                // (SIGKILL) from native faults (SIGSEGV/SIGILL).
+                                if let Some(sig) = signal {
+                                    crate::metrics::prometheus::record_worker_crash_signal(
+                                        &model, &ver, sig,
+                                    );
+                                }
                                 if let Some(ref h) = hooks {
                                     let mut vars = hook_vars.clone();
                                     vars.push(("$EXIT_CODE".to_string(), exit_code.to_string()));
                                     vars.push(("$REASON".to_string(), "crash".to_string()));
                                     execute_hook("error", h, vars, &hook_tasks);
                                 }
+                                WorkerExitKind::Crash
                             }
-                            WorkerExitKind::Crash
                         }
                     }
                     Err(e) => {
@@ -560,16 +610,17 @@ pub(super) fn spawn_worker_monitor(
                     model = %model, version = %ver, worker_id,
                     "Shutting down worker process"
                 );
-                // Windows: kill the whole job (worker + descendants) first;
-                // no-op on Unix and when job assignment failed. The direct
+                // Kill the whole tree (Unix process group / Windows Job
+                // Object) first; no-op when the guard is absent. The direct
                 // child kill below stays as the universal fallback.
                 terminate_tree(job.as_ref());
                 let _ = child.kill().await;
                 WorkerExitKind::Killed
             }
         };
-        // Closing the job terminates any remaining descendants. Waiters must
-        // not observe the reap or the exit callback before the tree is gone.
+        // Closing the guard terminates any descendants the exited worker left
+        // behind (natural crash, OOM kill). Waiters must not observe the reap
+        // or the exit callback before the tree is gone.
         close_job(job);
         on_exit(kind);
 
@@ -583,6 +634,9 @@ pub(super) fn spawn_worker_monitor(
 impl WorkerManager {
     /// Start the respawn listener. Must be called once after construction.
     pub async fn start_respawn_listener(self: &Arc<Self>) {
+        // Remember the Arc for event-driven status refreshes assembled by
+        // monitor sites that only hold `&self` (initial load).
+        let _ = self.self_weak.set(Arc::downgrade(self));
         let mut rx_guard = self.respawn_rx.lock().await;
         if let Some(mut rx) = rx_guard.take() {
             let wm = Arc::downgrade(self);
@@ -607,6 +661,15 @@ impl WorkerManager {
                                 continue;
                             }
                             if let Some(wm) = wm.upgrade() {
+                                // A fresh crash signal is scheduled behind its
+                                // backoff, not respawned inline: the wait must
+                                // not block the serial listener for other
+                                // models. The delayed re-send comes back
+                                // through this same loop and respawns.
+                                if signal.reason == "crash" && !signal.delayed {
+                                    wm.schedule_crash_restart(&signal).await;
+                                    continue;
+                                }
                                 info!(
                                     model = %signal.model_name, version = %signal.version,
                                     worker_id = signal.worker_id, reason = signal.reason,
@@ -697,9 +760,11 @@ impl WorkerManager {
     /// Schedule a bounded retry after a failed replacement start.
     ///
     /// Runs on the serial respawn listener, so the wait must not block it:
-    /// the re-send happens from a detached task. The resend is skipped when
-    /// the slot regained a live process in the meantime (another recovery
-    /// path won the race), so a retry can never kill a healthy replacement.
+    /// the re-send happens from a detached task. The resend is skipped only
+    /// when the slot has a live process in the meantime — the registry names
+    /// its pid and the manager still tracks its record — so a retry can never
+    /// kill a healthy replacement, while a stale record left by a crash or a
+    /// pre-removal failure cannot suppress the retry.
     async fn schedule_respawn_retry(self: &Arc<Self>, signal: &RespawnSignal, err: &AppError) {
         let slot = (
             signal.model_name.clone(),
@@ -758,90 +823,32 @@ impl WorkerManager {
                 // Unloaded while the retry slept: no slot left to recover.
                 return;
             }
-            let key = model_version_key(&model_name, &version);
-            let slot_live = wm
-                .workers
-                .read()
-                .await
-                .get(&key)
-                .map(|procs| procs.iter().any(|p| p.worker_id == worker_id))
-                .unwrap_or(false);
-            if slot_live {
+            // Liveness is a process fact, never mere map presence: the crash
+            // monitor clears the registry pid but leaves the dead
+            // `WorkerProcess` record behind, so a retry that trusted the map
+            // would swallow itself and strand the slot.
+            if respawn_slot_is_live(&wm, &model_name, &version, worker_id).await {
                 wm.respawn_retries
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&(model_name, version, worker_id));
                 return;
             }
-            let _ = wm
-                .respawn_tx
-                .send(RespawnSignal {
-                    model_name,
-                    version,
-                    worker_id,
-                    reason,
-                    // The old process is already gone, so the retry is a plain
-                    // kill respawn, not a graceful recycle. Non-graceful also
-                    // re-checks the recycling claim, so a retry can never race
-                    // a fresh rolling recycle of the same slot.
-                    graceful: false,
-                })
-                .await;
+            let _ = wm.respawn_tx.send(RespawnSignal {
+                model_name,
+                version,
+                worker_id,
+                reason,
+                // The old process is already gone, so the retry is a plain
+                // kill respawn, not a graceful recycle. Non-graceful also
+                // re-checks the recycling claim, so a retry can never race
+                // a fresh rolling recycle of the same slot. `delayed`
+                // marks a re-send, so a crash-reason retry is not
+                // backoff-scheduled a second time.
+                graceful: false,
+                delayed: true,
+            });
         });
-    }
-
-    /// Clear the retry streak after a successful respawn of the slot.
-    fn clear_respawn_retry(&self, signal: &RespawnSignal) {
-        self.respawn_retries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(
-                signal.model_name.clone(),
-                signal.version.clone(),
-                signal.worker_id,
-            ));
-    }
-
-    /// Derive the version state to leave behind when THIS slot's spawn fails,
-    /// from the worker facts AT CALL TIME (see the spawn-site comment). Sync —
-    /// `try_read`, never await — because the failure callers are
-    /// `inspect_err` closures that cannot await. A contended outlier lock
-    /// degrades to "no outlier state", i.e. registry siblings count as usable:
-    /// the safe direction (`Impaired`, still serving) rather than a spurious
-    /// `Degraded` that takes a healthy model out of service.
-    fn derive_spawn_failure_status(
-        &self,
-        model_name: &str,
-        version: &str,
-        worker_id: u32,
-    ) -> VersionStatus {
-        let key = model_version_key(model_name, version);
-        let outlier = self
-            .outlier_states
-            .try_read()
-            .ok()
-            .and_then(|guard| guard.get(&key).cloned());
-        let siblings_usable = self
-            .registry
-            .get(model_name, Some(version))
-            .map(|mv| {
-                mv.workers
-                    .iter()
-                    .filter(|w| w.worker_id.as_u32() != worker_id)
-                    .filter(|w| {
-                        outlier
-                            .as_deref()
-                            .map(|o| o.is_usable(w.worker_id.as_u32() as usize))
-                            .unwrap_or(true)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if siblings_usable > 0 {
-            VersionStatus::Impaired
-        } else {
-            VersionStatus::Degraded
-        }
     }
 
     async fn respawn_worker_inner(
@@ -853,6 +860,15 @@ impl WorkerManager {
         graceful: bool,
     ) -> Result<(), AppError> {
         let key = model_version_key(model_name, version);
+
+        // A signal can wait behind the serial listener while the version is
+        // unloaded/reloaded. Tearing a non-serving generation's state down
+        // belongs to the unload path; the old process is already being reaped
+        // there. Treat this as a successful no-op instead of a respawn failure
+        // (which would schedule a retry against the dead generation).
+        if !respawn_guard::check_respawn_target(self, model_name, version, worker_id, reason)? {
+            return Ok(());
+        }
 
         // Get config from registry
         let model_version = self
@@ -1014,6 +1030,9 @@ impl WorkerManager {
         // silently ran with the server's CWD before they were unified).
         ensure_supported_backend(model_config.backend, model_name, version)
             .map_err(|error| AppError::Config(error.to_string()))?;
+        // The replacement gets its own credential; the old process's token was
+        // revoked when its WorkerProcess record was removed above.
+        let server_token = super::new_worker_token();
         let spec = match model_config.backend {
             crate::domain::BackendKind::Rust => {
                 // Same resolver as the initial spawn and repository discovery,
@@ -1031,6 +1050,7 @@ impl WorkerManager {
                     log_level: &self.log_level,
                     continuous_batching: model_config.continuous_batching,
                     server_http: self.server_http().as_deref(),
+                    server_token: &server_token,
                     startup_timeout: model_config.startup_timeout,
                 })
             }
@@ -1044,12 +1064,16 @@ impl WorkerManager {
                 log_level: &self.log_level,
                 continuous_batching: model_config.continuous_batching,
                 server_http: self.server_http().as_deref(),
+                server_token: &server_token,
                 startup_timeout: model_config.startup_timeout,
                 python_module_dir: Self::find_python_module_path(),
                 interpreter: self.python_interpreter(),
             }),
         }?;
 
+        // Startup duration is measured from process spawn to the ready
+        // handshake, so it reflects what an operator waits for.
+        let startup_started = std::time::Instant::now();
         let child = self
             .launcher
             .command(&spec)
@@ -1064,7 +1088,7 @@ impl WorkerManager {
 
         // Tree supervision attaches before the worker can spawn descendants;
         // every early return below (pipe/handshake/timeout failures) drops
-        // the bundle, and kill-on-job-close then terminates the whole tree
+        // the bundle, and releasing the guard then terminates the whole tree
         // instead of just the direct child.
         let mut child = SupervisedChild::supervise(child, model_name, version, worker_id);
 
@@ -1075,7 +1099,7 @@ impl WorkerManager {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
             })?;
-        let stderr = child
+        let mut stderr = child
             .take_stderr()
             .ok_or_else(|| AppError::Internal("worker stderr not piped".to_string()))
             .inspect_err(|_| {
@@ -1083,63 +1107,44 @@ impl WorkerManager {
                 self.set_version_status(model_name, version, status);
             })?;
 
-        // Wait for "ready" signal
+        // Wait for "ready" signal. The helper races the server shutdown
+        // token (so a respawn from the detached retry task cannot hold a
+        // child starting while the server exits) and kills/reaps the child
+        // on every failure path.
         let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        let n = match timeout(spec.startup_timeout, reader.read_line(&mut ready_line)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
+        let mut ready_line: Vec<u8> = Vec::new();
+        let context = format!("worker {worker_id} for {model_name} v{version}");
+        let outcome = respawn_guard::await_respawn_ready(
+            self,
+            &mut child,
+            &mut reader,
+            &mut ready_line,
+            &mut stderr,
+            model_name,
+            version,
+            worker_id,
+            spec.startup_timeout,
+            model_config.worker_kill_timeout,
+            &self.server_tunables,
+        )
+        .await?;
+        let startup = match outcome {
+            ReadyOutcome::Ready(startup) => startup,
+            other => {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
-                return Err(AppError::Io(e));
-            }
-            Err(_) => {
-                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                self.set_version_status(model_name, version, status);
-                // A replacement that hangs before ready leaves no trace in the
-                // server log: its stderr is not streamed until the handshake
-                // succeeds. Kill it first (so the pipe reaches EOF instead of
-                // waiting out the drain deadline), retain the bounded stderr
-                // tail, and attach it to the timeout so the operator can see
-                // where the start got stuck.
-                let _ = child.start_kill();
-                let _ = timeout(
-                    Duration::from_secs_f32(model_config.worker_kill_timeout),
-                    child.wait(),
-                )
-                .await;
                 let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-                return Err(AppError::InferenceTimeout(startup_timeout_message(
-                    &stderr_tail,
-                    &ready_line,
-                )));
+                let msg = match other {
+                    ReadyOutcome::ExitedBeforeReady => exited_before_ready_message(&stderr_tail),
+                    _ => line_too_long_message(&context, &stderr_tail),
+                };
+                return Err(AppError::WorkerCrashed(msg));
             }
         };
-        if n == 0 {
-            let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-            self.set_version_status(model_name, version, status);
-            let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-            let msg = if stderr_tail.trim().is_empty() {
-                "worker exited before ready".to_string()
-            } else {
-                format!("worker exited before ready: {stderr_tail}")
-            };
-            return Err(AppError::WorkerCrashed(msg));
-        }
+        // `into_inner` drops any stdout bytes the BufReader prefetched past the
+        // ready newline. The drain below only discards stdout, so dropping
+        // noise bytes is equivalent to reading them; the pipe is unaffected.
         let stdout = reader.into_inner();
-
-        let startup = WorkerHandshake::parse(ready_line.trim())
-            .map_err(|e| match e {
-                HandshakeParseError::UnsupportedVersion(_) => AppError::Config(format!(
-                    "worker {} for {} v{}: {}",
-                    worker_id, model_name, version, e
-                )),
-                HandshakeParseError::Json { .. } => AppError::Internal(e.to_string()),
-            })
-            .inspect_err(|_| {
-                let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                self.set_version_status(model_name, version, status);
-            })?;
         if startup.is_legacy() {
             warn!(
                 model = %model_name,
@@ -1167,8 +1172,11 @@ impl WorkerManager {
             )));
         }
 
-        self.registry
-            .set_capabilities(model_name, version, startup.capabilities);
+        crate::metrics::prometheus::record_worker_startup(
+            model_name,
+            version,
+            startup_started.elapsed().as_secs_f64(),
+        );
 
         // An unload landing mid-respawn already
         // tore this version down (registry entry gone, metrics purged,
@@ -1178,13 +1186,27 @@ impl WorkerManager {
         // a same-key reload). The load path has the aliveness guard;
         // respawn needs the same. Bail — the child self-heals: shutdown_tx
         // drops with this scope and the monitor SIGKILLs it.
-        if self.registry.get(model_name, Some(version)).is_none()
-            || self.shutdown_token.is_cancelled()
-        {
+        if !respawn_guard::respawn_target_alive(
+            &self.registry,
+            &self.shutdown_token,
+            model_name,
+            version,
+        ) {
             return Err(AppError::Internal(format!(
                 "respawn of {model_name} {version} aborted: torn down concurrently"
             )));
         }
+
+        // The version's capability set is the intersection across its pool.
+        // Intersect the replacement's declaration with the current set so a
+        // replacement running a newer/wider worker build cannot advertise a
+        // capability its siblings lack.
+        let capabilities = respawn_guard::intersect_respawn_capabilities(
+            self.registry.capabilities(model_name, version),
+            startup.capabilities,
+        );
+        self.registry
+            .set_capabilities(model_name, version, capabilities);
 
         // Register custom metrics from Python worker (gated by
         // features.custom_metrics; recording no-ops on unregistered ids).
@@ -1204,9 +1226,13 @@ impl WorkerManager {
         self.registry
             .set_policies(model_name, version, policies_from_config(&model_config));
 
-        // Register custom @route declarations (phase 2)
-        self.upsert_routes(model_name, version, startup.custom_routes)
-            .await;
+        // Register custom @route declarations (phase 2). The liveness check
+        // runs under the route-table write lock: an unload flips the status
+        // before it removes routes, so either this insert lands before the
+        // removal (and is removed with the generation) or the check sees the
+        // torn-down status and leaves the map untouched.
+        respawn_guard::register_respawn_routes(self, model_name, version, startup.custom_routes)
+            .await?;
 
         info!(
             "Worker {} for {} v{} respawned (pid={:?})",
@@ -1295,6 +1321,12 @@ impl WorkerManager {
                 .get(&key)
                 .and_then(|cs| cs.get(worker_id as usize).cloned())
         };
+        // The reused client serves the replacement now: refresh the cancel
+        // capability from this handshake (a replacement may run a different
+        // worker build).
+        if let Some(client) = &fail_client {
+            client.set_supports_cancel(supports_unary_cancel(startup.protocol_version));
+        }
         let outlier = {
             let outliers = self.outlier_states.read().await;
             outliers.get(&key).cloned()
@@ -1318,6 +1350,10 @@ impl WorkerManager {
                 // replacement consumed a stale stop replayed on the reused
                 // PAIR socket — treat it as a crash, never ignore it.
                 Some(RESPAWN_CLEAN_GRACE),
+                CrashRecovery {
+                    respawn_tx: Some(self.respawn_tx.clone()),
+                    refresh_status: self.refresh_status_closure(model_name, version),
+                },
             ),
             Some(hooks_arc),
             self.hook_tasks.clone(),
@@ -1348,6 +1384,7 @@ impl WorkerManager {
                 procs.push(WorkerProcess {
                     worker_id,
                     endpoint,
+                    server_token,
                     shutdown_tx: Some(shutdown_tx),
                     done_rx: Some(done_rx),
                     kill_timeout: Duration::from_secs_f32(model_config.worker_kill_timeout),
@@ -1506,11 +1543,14 @@ impl WorkerManager {
 
 #[cfg(test)]
 mod tests {
+    use super::respawn_guard::{intersect_respawn_capabilities, respawn_target_alive};
     use super::*;
     use crate::worker::launch::WorkerLaunchSpec;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::process::Command;
+
+    include!("process_extra_tests.rs");
 
     /// Command built through the launch spec, so the process-group and
     /// kill_on_drop guards below exercise the production `to_command`.
@@ -1527,10 +1567,11 @@ mod tests {
 
     // ===== Guard tests (stale-stop replay) =====
 
-    fn proc_with_done_rx(done_rx: Option<oneshot::Receiver<()>>) -> WorkerProcess {
+    pub(super) fn proc_with_done_rx(done_rx: Option<oneshot::Receiver<()>>) -> WorkerProcess {
         WorkerProcess {
             worker_id: 0,
             endpoint: String::new(),
+            server_token: String::new(),
             shutdown_tx: None,
             done_rx,
             kill_timeout: Duration::from_secs(1),
@@ -1558,121 +1599,11 @@ mod tests {
     }
 
     #[test]
-    fn should_report_reaped_when_done_channel_dropped() {
-        let (tx, rx) = oneshot::channel::<()>();
-        drop(tx);
-        let mut proc = proc_with_done_rx(Some(rx));
-        assert!(
-            worker_already_reaped(&mut proc),
-            "a resolved-by-drop channel also means the process is gone"
-        );
-        assert!(proc.done_rx.is_none(), "dead channel is taken out");
-    }
-
-    #[test]
     fn should_report_not_reaped_without_done_rx() {
         let mut proc = proc_with_done_rx(None);
         assert!(
             !worker_already_reaped(&mut proc),
             "no reap channel → keep the legacy stop behavior"
-        );
-    }
-
-    /// Spawn a child that exits 0 immediately and run its monitor with the
-    /// given handler; returns once the monitor reaped it.
-    async fn run_clean_exit_monitor(on_exit: impl FnOnce(WorkerExitKind) + Send + 'static) {
-        #[cfg(unix)]
-        let child = tokio::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        #[cfg(windows)]
-        let child = tokio::process::Command::new("cmd")
-            .args(["/c", "exit", "0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let done_rx = spawn_worker_monitor(
-            SupervisedChild::unsupervised(child),
-            "test_model",
-            "1",
-            0,
-            shutdown_rx,
-            on_exit,
-            None,
-            Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
-            Arc::new(AtomicBool::new(false)),
-        );
-        timeout(Duration::from_secs(5), done_rx)
-            .await
-            .expect("monitor did not observe the clean exit")
-            .expect("completion channel dropped");
-    }
-
-    #[tokio::test]
-    async fn should_treat_clean_exit_within_grace_as_crash() {
-        let outlier = Arc::new(crate::inference_queue::OutlierState::new(1));
-        let registry = Arc::new(crate::registry::ModelRegistry::new());
-        let handler = crash_exit_handler_with_grace(
-            None,
-            Some(outlier.clone()),
-            registry,
-            "test_model".to_string(),
-            "1".to_string(),
-            0,
-            None,
-            Some(Duration::from_secs(60)),
-        );
-        run_clean_exit_monitor(handler).await;
-        assert!(
-            outlier.is_dead(0),
-            "a Clean exit inside the grace window is a stale-stop replay — mark dead"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_ignore_clean_exit_beyond_grace_window() {
-        let outlier = Arc::new(crate::inference_queue::OutlierState::new(1));
-        let registry = Arc::new(crate::registry::ModelRegistry::new());
-        let handler = crash_exit_handler_with_grace(
-            None,
-            Some(outlier.clone()),
-            registry,
-            "test_model".to_string(),
-            "1".to_string(),
-            0,
-            None,
-            Some(Duration::ZERO), // window already elapsed at creation
-        );
-        run_clean_exit_monitor(handler).await;
-        assert!(
-            !outlier.is_dead(0),
-            "a Clean exit outside the grace window keeps the ignore semantics"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_ignore_clean_exit_without_grace() {
-        let outlier = Arc::new(crate::inference_queue::OutlierState::new(1));
-        let registry = Arc::new(crate::registry::ModelRegistry::new());
-        let handler = crash_exit_handler(
-            None,
-            Some(outlier.clone()),
-            registry,
-            "test_model".to_string(),
-            "1".to_string(),
-            0,
-            None,
-        );
-        run_clean_exit_monitor(handler).await;
-        assert!(
-            !outlier.is_dead(0),
-            "initial-spawn monitors keep ignoring Clean exits (unload semantics)"
         );
     }
 
@@ -1698,16 +1629,14 @@ mod tests {
         let metric = crate::metrics::prometheus::WORKER_RESPAWN_FAILURES_TOTAL
             .with_label_values(&["m-shutdown-drop", "1", "health_check"]);
         let before = metric.get();
-        let _ = wm
-            .respawn_tx
-            .send(crate::inference_queue::RespawnSignal {
-                model_name: "m-shutdown-drop".to_string(),
-                version: "1".to_string(),
-                worker_id: 0,
-                reason: "health_check",
-                graceful: false,
-            })
-            .await;
+        let _ = wm.respawn_tx.send(crate::inference_queue::RespawnSignal {
+            model_name: "m-shutdown-drop".to_string(),
+            version: "1".to_string(),
+            worker_id: 0,
+            reason: "health_check",
+            graceful: false,
+            delayed: false,
+        });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
             metric.get(),
@@ -1770,158 +1699,6 @@ mod tests {
     /// immediately (monitor → on_exit(Crash) → fail_all) — ZMQ PAIR has no
     /// peer-disconnect event, so without this they hang until their
     /// caller-side timeouts (up to the 300s backstop).
-    #[tokio::test]
-    async fn test_monitor_crash_fails_inflight_requests() {
-        use crate::transport::zmq::WorkerZmqClient;
-        use liteserver_proto::liteserver as pb;
-
-        // Fake worker peer: connects and stays silent so in-flight entries
-        // stay registered. rcvtimeo-bounded so the thread exits at teardown.
-        #[cfg(unix)]
-        let endpoint = {
-            let sock = std::env::temp_dir()
-                .join(format!("lite-monitor-failall-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&sock);
-            format!("ipc://{}", sock.display())
-        };
-        #[cfg(windows)]
-        let endpoint = format!("tcp://127.0.0.1:{}", 37000 + std::process::id() % 1000);
-        let ep = endpoint.clone();
-        let worker = std::thread::spawn(move || {
-            let ctx = zmq::Context::new();
-            let s = ctx.socket(zmq::PAIR).unwrap();
-            s.connect(&ep).unwrap();
-            let _ = s.set_rcvtimeo(5000);
-            loop {
-                match s.recv_bytes(0) {
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
-        });
-
-        let client = std::sync::Arc::new(WorkerZmqClient::new(endpoint));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // One in-flight unary with a 30s timeout — fail_all, not the
-        // timeout, must resolve it.
-        let req = pb::Request {
-            uid: "crash-inflight".to_string(),
-            meta: None,
-            payload: Some(pb::request::Payload::Single(pb::SingleRequest {
-                data: bytes::Bytes::from_static(b"{}"),
-            })),
-        };
-        let inflight = tokio::spawn({
-            let c = client.clone();
-            async move { c.send_with_timeout(req, Duration::from_secs(30)).await }
-        });
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        // Child that crashes (exit 1) right away.
-        #[cfg(unix)]
-        let child = tokio::process::Command::new("false")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        #[cfg(windows)]
-        let child = tokio::process::Command::new("cmd")
-            .args(["/c", "exit", "1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let observed_c = observed.clone();
-        // The production crash closure: fail_all + mark_dead + Stopped.
-        let outlier = std::sync::Arc::new(crate::inference_queue::OutlierState::new(1));
-        let registry = std::sync::Arc::new(crate::registry::ModelRegistry::new());
-        registry
-            .register(
-                "test_model",
-                "1",
-                crate::config::ModelConfig::default(),
-                crate::registry::types::ModelType::LitAPI,
-                std::path::PathBuf::new(),
-            )
-            .unwrap();
-        registry
-            .set_workers(
-                "test_model",
-                "1",
-                vec![crate::registry::types::WorkerInfo {
-                    worker_id: 0.into(),
-                    device: "cpu:0".to_string(),
-                    endpoint: String::new(),
-                    pid: Some(12345),
-                    status: crate::registry::types::WorkerStatus::Ready,
-                    capacity: None,
-                }],
-            )
-            .unwrap();
-        let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let done_rx = spawn_worker_monitor(
-            SupervisedChild::unsupervised(child),
-            "test_model",
-            "1",
-            0,
-            shutdown_rx,
-            {
-                let handler = crash_exit_handler(
-                    Some(client.clone()),
-                    Some(outlier.clone()),
-                    registry.clone(),
-                    "test_model".to_string(),
-                    "1".to_string(),
-                    0,
-                    None,
-                );
-                move |kind| {
-                    *observed_c.lock().unwrap() = Some(kind);
-                    handler(kind);
-                }
-            },
-            None,
-            Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
-            Arc::new(AtomicBool::new(false)),
-        );
-
-        timeout(Duration::from_secs(5), done_rx)
-            .await
-            .expect("monitor did not observe the crash")
-            .expect("completion channel dropped");
-
-        let resp = timeout(Duration::from_secs(3), inflight)
-            .await
-            .expect("in-flight request was not released after the crash")
-            .expect("inflight task panicked")
-            .expect("send failed");
-        match resp.payload {
-            Some(pb::response::Payload::Single(single)) => {
-                assert_eq!(single.status.unwrap().code, "Error");
-            }
-            other => panic!("expected Single error, got {:?}", other),
-        }
-        assert_eq!(*observed.lock().unwrap(), Some(WorkerExitKind::Crash));
-        // Crash bookkeeping: the slot is dead for routing and the registry
-        // entry no longer shows the dead process as Ready.
-        assert!(
-            outlier.is_dead(0),
-            "crash must mark the worker slot dead for routing"
-        );
-        let w = &registry
-            .get("test_model", Some("1"))
-            .expect("model still registered")
-            .workers[0];
-        assert_eq!(w.status, crate::registry::types::WorkerStatus::Stopped);
-        assert_eq!(w.pid, None, "the dead pid must be cleared");
-
-        drop(client);
-        let _ = worker.join();
-    }
-
     /// A zero-status exit reports Clean (in-flight cleanup is left to the
     /// unload path's client drop — no spurious fail_all on graceful stops).
     #[tokio::test]
@@ -2139,6 +1916,44 @@ mod tests {
             cb,
         );
         (wm, registry)
+    }
+
+    /// The respawn channel must never drop a recovery signal: a mass crash
+    /// (OOM, node eviction) can enqueue far more than any fixed capacity
+    /// before the serial listener drains one. Unbounded is safe because the
+    /// number of live signals is bounded by the worker slots.
+    #[tokio::test]
+    async fn respawn_signals_are_lossless_without_a_draining_consumer() {
+        let (wm, _registry) = test_worker_manager();
+        let mut rx = wm
+            .respawn_rx
+            .lock()
+            .await
+            .take()
+            .expect("a fresh manager owns the receiver");
+
+        let expected = 128usize;
+        for i in 0..expected {
+            wm.respawn_tx
+                .send(RespawnSignal {
+                    model_name: "mass_crash".to_string(),
+                    version: "1".to_string(),
+                    worker_id: i as u32,
+                    reason: "crash",
+                    graceful: false,
+                    delayed: false,
+                })
+                .unwrap_or_else(|e| panic!("signal {i} dropped: {e}"));
+        }
+
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(
+            received, expected,
+            "every crash signal must survive until the consumer drains the channel"
+        );
     }
 
     /// A spawn/handshake failure during load must count a load failure —
@@ -2514,8 +2329,8 @@ mod tests {
                 worker_id: 0,
                 reason: "health_check",
                 graceful: false,
+                delayed: false,
             })
-            .await
             .unwrap();
 
         let expected = 1.0 + 2.0; // initial failure + respawn_max_retries
@@ -2588,7 +2403,7 @@ mod tests {
     #[tokio::test]
     async fn read_stderr_line_bounded_caps_overlong_lines() {
         let cap = 64;
-        let huge = "x".repeat(1024 * 1024);
+        let huge = "x".repeat(4 * 1024 * 1024);
         let input = format!("{huge}\nshort line\nnext\n");
         let mut cursor = std::io::Cursor::new(input.into_bytes());
         let mut buf = Vec::new();
@@ -2596,7 +2411,7 @@ mod tests {
         let n = read_stderr_line_bounded(&mut cursor, &mut buf, cap)
             .await
             .unwrap();
-        assert!(n > 0);
+        assert_eq!(n, cap + 1, "the read stops one byte past the cap");
         assert!(
             buf.len() <= cap + b"...[truncated]".len(),
             "the buffered line must stay bounded, got {} bytes",
@@ -2729,6 +2544,7 @@ mod tests {
             "1".to_string(),
             0,
             Some(1111),
+            CrashRecovery::default(),
         );
         handler(WorkerExitKind::Killed);
 
@@ -2758,6 +2574,7 @@ mod tests {
             "1".to_string(),
             0,
             Some(2222),
+            CrashRecovery::default(),
         );
         handler2(WorkerExitKind::Crash);
         assert!(
@@ -3516,6 +3333,7 @@ class TestAPI(LitAPI):
             worker_id: 0,
             reason: "health_check",
             graceful: false,
+            delayed: false,
         })
         .await
         .unwrap();
@@ -3793,46 +3611,5 @@ ModuleNotFoundError: No module named 'torch'";
         let got = drain_worker_stderr_bounded(rx, Duration::from_millis(50), 64 * 1024).await;
         assert_eq!(got, "");
         let _ = _tx;
-    }
-
-    // ===== Stderr line classification =====
-
-    #[test]
-    fn test_classify_stderr_line_info_not_dropped() {
-        // BUG: [INFO] fell through to DEBUG, making Python info logs invisible
-        // at the default Rust tracing level ("info").
-        assert_eq!(
-            classify_stderr_line("[INFO] hello world"),
-            tracing::Level::INFO,
-            "BUG: [INFO] was classified as DEBUG, making info logs invisible"
-        );
-        assert_eq!(classify_stderr_line("[ERROR] boom"), tracing::Level::ERROR);
-        assert_eq!(classify_stderr_line("[WARN] hmm"), tracing::Level::WARN);
-        assert_eq!(classify_stderr_line("plain text"), tracing::Level::DEBUG);
-        assert_eq!(
-            classify_stderr_line("[DEBUG] debug stuff"),
-            tracing::Level::DEBUG
-        );
-        // Traceback lines (indented) should be DEBUG so they don't spam unless
-        // the user wants full verbosity.
-        assert_eq!(
-            classify_stderr_line("  File \"x.py\", line 1"),
-            tracing::Level::DEBUG
-        );
-        assert_eq!(
-            classify_stderr_line("Traceback (most recent call last):"),
-            tracing::Level::DEBUG
-        );
-    }
-
-    #[test]
-    fn test_strip_level_prefix_all_levels() {
-        assert_eq!(strip_level_prefix("[ERROR] boom"), "boom");
-        assert_eq!(strip_level_prefix("[WARN] hmm"), "hmm");
-        assert_eq!(strip_level_prefix("[INFO] ok"), "ok");
-        assert_eq!(strip_level_prefix("[DEBUG] dbg"), "dbg");
-        assert_eq!(strip_level_prefix("plain text"), "plain text");
-        // Indented [ERROR] is stripped because trim() is applied first
-        assert_eq!(strip_level_prefix("  [ERROR] indented"), "indented");
     }
 }

@@ -69,12 +69,22 @@ message Request {
     // the monitor observes the natural process exit instead. A hung worker
     // that never reads this message is SIGKILLed after the timeout.
     StopRequest stop = 22;
+    // Cancel an in-flight unary/batch item by Request.uid. The worker marks the
+    // uid and stops cooperatively at the next stage boundary; it never replies
+    // to this frame and never terminates the process. Additive in protocol v3.
+    CancelRequest cancel = 23;
     StreamRequest stream = 30;
   }
 }
 
 // Graceful-stop control message. See Request.stop for the contract.
 message StopRequest {}
+
+// Cooperative cancellation of one in-flight unary/batch item. Sent by the core
+// only to workers advertising protocol v3; the worker never replies.
+message CancelRequest {
+  optional string reason = 1;
+}
 
 message SingleRequest {
   bytes data = 1;
@@ -176,6 +186,11 @@ message SingleResponse {
   map<string, string> headers = 3;
   int32 status_code = 4;
   string media_type = 5;
+  // Where the failure originated. Values: "model" = author-declared error
+  // (HTTPException); "internal" = unexpected exception in model code;
+  // "cancel" = cooperative cancellation / deadline; "worker" = infrastructure
+  // or malformed-response failure. Absent = legacy behavior.
+  optional string error_origin = 6;
 }
 
 message BatchResponse {
@@ -192,6 +207,8 @@ message BatchItemResponse {
   int32 status_code = 4;
   string media_type = 5;
   map<string, string> headers = 6;
+  // See SingleResponse.error_origin. Absent = legacy behavior.
+  optional string error_origin = 7;
 }
 
 message CBCompletedResponse {
@@ -268,11 +285,21 @@ message AcceleratorReading {
 message Metrics {
   float prefill_ms = 1;
   float decode_ms = 2;
+  // Approximate streaming output-chunk count. Kept for backward compatibility;
+  // exact accounting travels in input_tokens/output_tokens when the model
+  // reports it.
   int32 tokens_generated = 3;
   repeated MetricValue gauges = 4;
   repeated MetricValue counters = 5;
   repeated MetricValue histograms = 6;
   repeated AcceleratorReading accelerator = 7;
+  // Exact token usage, when the model can count it (tokenizer or backend
+  // usage). Absent means "not reported" — the core must not fabricate values.
+  optional int32 input_tokens = 8;
+  optional int32 output_tokens = 9;
+  // Model-reported KV-cache utilization in [0,1]; absent means "not
+  // reported" (the GIE gauge stays NaN).
+  optional float kv_cache_utilization = 10;
 }
 
 // ===== gRPC Service =====

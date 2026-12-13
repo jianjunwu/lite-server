@@ -11,5 +11,8 @@ pub mod rate_limit;
 pub mod shutdown;
 pub mod state;
 pub mod tls;
+/// Shared UDS startup hygiene (ownership check + stale-socket cleanup).
+#[cfg(unix)]
+pub mod uds;
 
 pub use state::{codec_registry, AppState};

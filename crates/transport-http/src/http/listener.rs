@@ -27,14 +27,19 @@ impl HttpListener {
     /// every bind — fixed or port 0 — goes through one implementation.
     ///
     /// # Errors
-    /// Returns `AppError::Config` for an unparseable address or a unix
-    /// target on a platform without unix sockets, `AppError::Io` when the
-    /// bind or the socket permission setup fails.
+    /// Returns `AppError::Config` for an unparseable address, a unix target
+    /// on a platform without unix sockets, or a pre-existing socket path that
+    /// cannot be safely cleaned (live listener, foreign owner, symlink or
+    /// non-socket file); `AppError::Io` when the bind or the socket permission
+    /// setup fails.
     pub async fn bind(server: &ServerConfig) -> Result<Self, AppError> {
         if let Some(path) = unix_socket_path(&server.host) {
             #[cfg(unix)]
             {
-                let _ = std::fs::remove_file(path);
+                // Only clear our OWN stale socket from an unclean exit; a live
+                // endpoint, a foreign owner, a symlink or a non-socket file
+                // aborts startup instead of being deleted.
+                transport_common::uds::remove_stale_uds(path, "HTTP").await?;
                 let listener = tokio::net::UnixListener::bind(path).map_err(AppError::Io)?;
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -59,8 +64,7 @@ impl HttpListener {
                 ))
             }
         } else {
-            let addr: SocketAddr = format!("{}:{}", server.host, server.http_port)
-                .parse()
+            let addr = crate::net::bind_addr(&server.host, server.http_port)
                 .map_err(|e| AppError::Config(format!("invalid address: {}", e)))?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
@@ -169,6 +173,112 @@ mod tests {
         let port = held.local_addr().expect("local_addr").port();
         let result = HttpListener::bind(&tcp_config("127.0.0.1", port)).await;
         assert!(result.is_err(), "binding a held port must fail");
+    }
+
+    /// A short socket path under the temp dir: `sun_path` is limited to
+    /// ~104 bytes, so nested UUID directories can exceed it on macOS.
+    #[cfg(unix)]
+    fn unix_temp_sock(tag: &str) -> (std::path::PathBuf, String) {
+        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock =
+            std::env::temp_dir().join(format!("lh-{}-{}-{}.sock", tag, std::process::id(), short));
+        let host = format!("unix:{}", sock.display());
+        (sock, host)
+    }
+
+    /// A live listener at the configured path must never be removed: a second
+    /// instance would otherwise silently steal the active endpoint. Startup
+    /// must fail and leave the socket in place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_refuses_a_live_socket() {
+        let (sock_path, host) = unix_temp_sock("live");
+        let held = std::os::unix::net::UnixListener::bind(&sock_path).expect("hold live socket");
+
+        let config = tcp_config(&host, 0);
+        let result = HttpListener::bind(&config).await;
+        let err = match result {
+            Ok(_) => panic!("binding over a live socket must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AppError::Config(_)),
+            "a live socket must be a Config error, got {err:?}"
+        );
+        assert!(sock_path.exists(), "the live socket must not be removed");
+
+        drop(held);
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// Cleanup must not follow a symbolic link and delete its target: a
+    /// symlink at the socket path aborts startup instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_refuses_a_symlink() {
+        let (sock_path, host) = unix_temp_sock("symlink");
+        let target = sock_path.with_extension("target");
+        std::fs::write(&target, b"do not delete").expect("write target");
+        std::os::unix::fs::symlink(&target, &sock_path).expect("create symlink");
+
+        let config = tcp_config(&host, 0);
+        let result = HttpListener::bind(&config).await;
+        assert!(result.is_err(), "a symlink at the socket path must fail");
+        assert!(target.exists(), "the symlink target must never be deleted");
+        assert!(
+            std::fs::symlink_metadata(&sock_path).is_ok(),
+            "the symlink itself must be left in place"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// A non-socket file at the path belongs to someone else; refuse to delete
+    /// it rather than clobbering unrelated data.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_refuses_a_regular_file() {
+        let (sock_path, host) = unix_temp_sock("regular");
+        std::fs::write(&sock_path, b"unrelated").expect("write file");
+
+        let config = tcp_config(&host, 0);
+        let result = HttpListener::bind(&config).await;
+        assert!(
+            result.is_err(),
+            "a regular file at the socket path must fail"
+        );
+        assert_eq!(
+            std::fs::read(&sock_path).expect("file must remain"),
+            b"unrelated",
+            "a non-socket file must not be deleted"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// A stale socket left by an unclean exit of this user is still cleaned up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_cleans_own_stale_socket() {
+        let (sock_path, host) = unix_temp_sock("stale");
+        {
+            let _stale =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("create stale socket");
+        }
+        assert!(
+            sock_path.exists(),
+            "dropping the listener leaves the socket"
+        );
+
+        let config = tcp_config(&host, 0);
+        let listener = HttpListener::bind(&config)
+            .await
+            .expect("a stale self-owned socket must be replaceable");
+        assert!(listener.local_addr().is_none());
+
+        drop(listener);
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[cfg(unix)]

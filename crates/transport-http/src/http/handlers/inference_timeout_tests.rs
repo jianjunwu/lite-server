@@ -86,6 +86,7 @@ async fn unary_worker_timeout_renders_504_not_empty_success() {
         None,
         None,
         None,
+        false,
     )
     .await;
 

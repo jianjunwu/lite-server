@@ -23,6 +23,7 @@
     "loading": "加载中",
     "empty": "暂无数据",
     "retry": "重试",
+    "loadError": "无法加载数据",
     "language": "语言",
     "status": "状态",
     "workers": "Worker",
@@ -60,6 +61,7 @@
     "acrossInstances": "共 {{count}} 个实例",
     "unreachableCount": "{{count}} 个不可达",
     "fleetP99": "P99 延迟",
+    "partialUnavailable": "部分实例指标无法加载",
     "versions": "版本",
     "workers": "Worker"
   },
@@ -119,7 +121,11 @@
     "detailReady_other": "{{count}} 个版本中 {{ready}} 个就绪",
     "detailActive": "{{version}} 活跃",
     "detailWorkers_one": "{{count}} 个 worker",
-    "detailWorkers_other": "{{count}} 个 worker"
+    "detailWorkers_other": "{{count}} 个 worker",
+    "lastFailure": {
+      "title": "最近失败",
+      "none": "暂无失败记录"
+    }
   },
   "metrics": {
     "title": "指标",
@@ -193,6 +199,7 @@
     "notifyDenied": "浏览器拒绝了通知权限",
     "notifyUnsupported": "当前浏览器不支持通知",
     "stmtNone": "无告警触发",
+    "stmtError": "告警不可用",
     "stmtFiring": "{{count}} 条告警触发中"
   },
   "search": {
@@ -235,6 +242,7 @@
       "reload": "{{model}} {{version}} 已重新加载并就绪",
       "activate": "{{model}} {{version}} 已激活"
     },
+    "taskFailed": "「{{model}}」{{version}} 失败：{{status}}",
     "taskTimeout": "超过 {{minutes}} 分钟仍未生效，请检查服务端状态",
     "deleteModel": "删除模型",
     "deleteModelTitle": "删除模型 {{model}}",
@@ -491,7 +499,16 @@
   },
   "versions": {
     "ofTraffic": "{{weight}}% 流量",
-    "loadedSince": "已加载 {{age}}"
+    "loadedSince": "已加载 {{age}}",
+    "lastFailure": "最近失败",
+    "noLastFailure": "暂无失败记录",
+    "notFound": "仓库中不存在此版本"
+  },
+  "versionLogs": {
+    "title": "Worker 日志",
+    "allWorkers": "全部 Worker",
+    "worker": "Worker {{id}}",
+    "empty": "暂无 Worker 日志"
   },
   "modelConfig": {
     "title": "配置",
@@ -606,6 +623,14 @@
         "title": "模型",
         "empty": "暂无已加载模型",
         "counts": "{{versions}} 版本 · {{workers}} Worker"
+      },
+      "drift": {
+        "title": "仓库漂移",
+        "configuredMissing": "已配置但磁盘缺失",
+        "onDiskUnconfigured": "磁盘存在但未配置",
+        "ensembleReferenced": "被 ensemble 引用",
+        "empty": "配置与磁盘仓库一致。",
+        "unsupported": "该实例不支持此功能(不可达、缺少 admin key 或版本过旧)。"
       }
     },
     "config": {

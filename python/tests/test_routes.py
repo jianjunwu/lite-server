@@ -571,3 +571,70 @@ class TestRequestModuleRemoved:
         """Headers moves to lite_server.context, re-exported from lite_server."""
         from lite_server import Headers
         assert Headers is not None
+
+
+class TestRouteContextCancellation:
+    """Route calls must bind the same cooperative cancel probe as the
+    inference paths, so ``ctx.cancelled()`` is meaningful inside a handler."""
+
+    @pytest.mark.asyncio
+    async def test_route_ctx_observes_registry_cancellation(self):
+        import asyncio
+        import logging
+        import threading
+
+        from lite_server import Headers, RequestMeta
+        from lite_server.pipeline import Pipeline
+        from lite_server.proto import liteserver_pb2 as pb
+        from lite_server.worker.cancel import CANCEL_REGISTRY
+        from lite_server.worker.inference import (
+            _discover_routes,
+            _handle_route_call,
+        )
+
+        uid = "route-ctx-cancel"
+        entered = threading.Event()
+        release = threading.Event()
+
+        class M(LitAPI):
+            def setup(self, device):
+                pass
+
+            def predict(self, x):
+                return x
+
+            @route.get("/who")
+            def who(self, ctx):
+                entered.set()
+                release.wait(timeout=5)
+                return {"cancelled": ctx.cancelled()}
+
+        inst = M(max_batch_size=1, batch_timeout=0.0, stream=False)
+        _discover_routes(inst)
+        inst._route_pipeline = Pipeline.for_route([])
+
+        req = pb.Request(uid=uid)
+        req.meta.route = "/who"
+        req.meta.method = "GET"
+        req.route_call.data = b"{}"
+        meta = RequestMeta(
+            route="/who", headers=Headers(), client_ip="",
+            request_id="", timestamp_ns=0, method="GET",
+        )
+
+        CANCEL_REGISTRY.register(uid)
+        try:
+            task = asyncio.create_task(
+                _handle_route_call(
+                    inst, uid, req, meta, None,
+                    logging.getLogger("test_route_cancel"),
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 5)
+            CANCEL_REGISTRY.cancel(uid)
+            release.set()
+            resp = await asyncio.wait_for(task, 5)
+        finally:
+            CANCEL_REGISTRY.unregister(uid)
+
+        assert json.loads(resp.single.data) == {"cancelled": True}

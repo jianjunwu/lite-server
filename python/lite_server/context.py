@@ -13,10 +13,15 @@ contract.
 
 from __future__ import annotations
 
+import contextvars
+import re
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
+from lite_server.exceptions import RequestCancelled
 from lite_server.response import Response
 
 
@@ -141,6 +146,9 @@ class RequestContext:
     stream_stats: dict[str, int] | None = None  # {chunks, bytes} for a uni-stream run; set by _consume_stream, read at on_stream_close
     error_overridden: bool = False  # on_error returned a custom Response → stream fallback close reason "error" (not "done")
     background: Any = None  # Response.background selected by finalize; run after the response is sent
+    # Cooperative cancellation probe bound by the worker dispatch path. None
+    # means the request is not cancellable (health probes, standalone runs).
+    _cancel_check: Callable[[], bool] | None = field(default=None, repr=False)
 
     def respond(
         self,
@@ -193,6 +201,24 @@ class RequestContext:
         """
         return (time.time_ns() - self.meta.timestamp_ns) / 1_000_000.0
 
+    def cancelled(self) -> bool:
+        """Whether the core has asked this request to stop cooperatively.
+
+        Always False when no cancellation probe is bound. A synchronous model
+        call already running is never interrupted; the flag is observed at the
+        next pipeline stage boundary.
+        """
+        return self._cancel_check is not None and self._cancel_check()
+
+    def raise_if_cancelled(self) -> None:
+        """Raise :class:`RequestCancelled` when the request was cancelled.
+
+        Called at stage boundaries by the pipeline; on_error is not invoked
+        for cancellation.
+        """
+        if self.cancelled():
+            raise RequestCancelled()
+
 
 class CBSequence:
     """One active sequence in continuous batching.
@@ -225,3 +251,168 @@ class CBSequence:
     @property
     def state(self) -> dict[str, Any]:
         return self.ctx.state
+
+
+# ---------------------------------------------------------------------------
+# Request correlation
+# ---------------------------------------------------------------------------
+
+# W3C traceparent: version-trace_id-parent_id-flags, all lower-case hex.
+# The trace and parent ids must not be all zero (W3C invalid-context rule).
+_TRACEPARENT_RE = re.compile(
+    r"^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestSnapshot:
+    """Immutable request identity bound for logging and outbound propagation.
+
+    ``request_id`` is the wire request id. ``trace_id`` is the 32-hex trace
+    id parsed from the inbound W3C ``traceparent`` (empty when absent or
+    invalid). ``traceparent``/``tracestate`` carry the validated raw values so
+    loopback HTTP calls can forward the same trace context; they stay ``None``
+    when the inbound request carried none.
+    """
+
+    request_id: str = ""
+    trace_id: str = ""
+    traceparent: str | None = None
+    tracestate: str | None = None
+
+
+def parse_traceparent(value: str | None) -> str | None:
+    """Return the 32-hex trace id from a valid W3C ``traceparent``, else None.
+
+    Only the documented shape (``00-<32hex>-<16hex>-<flags>``) is accepted;
+    malformed values and all-zero trace/parent ids are rejected, matching the
+    Rust extractor's W3C validation.
+    """
+    if not value:
+        return None
+    match = _TRACEPARENT_RE.match(value.strip())
+    if match is None:
+        return None
+    trace_id, parent_id = match.group(1), match.group(2)
+    if trace_id == "0" * 32 or parent_id == "0" * 16:
+        return None
+    return trace_id
+
+
+def request_snapshot(meta: RequestMeta | None) -> RequestSnapshot:
+    """Build the immutable correlation snapshot for *meta*."""
+    if meta is None:
+        return RequestSnapshot()
+    raw_traceparent = meta.headers.get("traceparent")
+    trace_id = parse_traceparent(raw_traceparent)
+    traceparent = raw_traceparent.strip() if trace_id is not None else None
+    tracestate = meta.headers.get("tracestate") or None
+    return RequestSnapshot(
+        request_id=meta.request_id or "",
+        trace_id=trace_id or "",
+        traceparent=traceparent,
+        tracestate=tracestate,
+    )
+
+
+# Context-local, so concurrent asyncio tasks/streams each see their own
+# snapshot; ``request_context`` resets the token in ``finally`` so a finished
+# request cannot leak into the next one on the same task/thread.
+_current_request: contextvars.ContextVar[RequestSnapshot | None] = (
+    contextvars.ContextVar("lite_server_current_request", default=None)
+)
+
+
+def bind_request(meta: RequestMeta | None) -> contextvars.Token:
+    """Bind *meta*'s correlation snapshot in the current context.
+
+    Returns the reset token; callers that do not use
+    :func:`request_context` must pass it to :func:`reset_request` in a
+    ``finally`` block.
+    """
+    return _current_request.set(request_snapshot(meta))
+
+
+def reset_request(token: contextvars.Token) -> None:
+    """Restore the context to its state before :func:`bind_request`."""
+    _current_request.reset(token)
+
+
+def current_request() -> RequestSnapshot | None:
+    """The request snapshot bound in the current context, or None."""
+    return _current_request.get()
+
+
+@contextmanager
+def request_context(meta: RequestMeta | None) -> Iterator[RequestSnapshot]:
+    """Bind *meta* for the duration of the ``with`` block.
+
+    The token reset in ``finally`` makes the scope safe for concurrent
+    requests: each asyncio task has its own context, and a task spawned inside
+    the block inherits a copy at creation.
+    """
+    token = bind_request(meta)
+    try:
+        yield current_request()  # type: ignore[misc]
+    finally:
+        reset_request(token)
+
+
+# ---------------------------------------------------------------------------
+# Route cancellation
+# ---------------------------------------------------------------------------
+
+
+class RouteCancelSignal:
+    """One-way, thread-safe cancellation flag for a single route call.
+
+    The route task sets this when the core cancels the request. A synchronous
+    handler runs on an ``asyncio.to_thread`` worker, which copies the current
+    contextvars, so the handler thread sees the same signal and can abort
+    blocking loopback work that the outer task cancellation cannot reach.
+    """
+
+    __slots__ = ("_event",)
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+
+_route_cancel: contextvars.ContextVar[RouteCancelSignal | None] = (
+    contextvars.ContextVar("lite_server_route_cancel", default=None)
+)
+
+
+def bind_route_cancel(signal: RouteCancelSignal) -> contextvars.Token:
+    """Bind *signal* as the active route-cancel signal in this context."""
+    return _route_cancel.set(signal)
+
+
+def reset_route_cancel(token: contextvars.Token) -> None:
+    """Restore the context to its state before :func:`bind_route_cancel`."""
+    _route_cancel.reset(token)
+
+
+def current_route_cancel() -> RouteCancelSignal | None:
+    """The route-cancel signal bound in the current context, or None."""
+    return _route_cancel.get()
+
+
+@contextmanager
+def route_cancel_scope(signal: RouteCancelSignal) -> Iterator[RouteCancelSignal]:
+    """Bind *signal* for the duration of the ``with`` block.
+
+    The reset in ``finally`` only affects the task's own context; an executor
+    thread that copied the context keeps its own reference.
+    """
+    token = bind_route_cancel(signal)
+    try:
+        yield signal
+    finally:
+        reset_route_cancel(token)

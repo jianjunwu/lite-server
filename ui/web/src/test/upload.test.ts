@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Mock the legacy multipart path so the small-file fallback is observable.
-vi.mock('../api/mutations', () => ({
-  uploadModelFiles: vi.fn(() => ({
-    promise: Promise.resolve({ success: true, model: 'm', version: '1', files: [], loaded: true }),
-    abort: vi.fn(),
-  })),
-}));
+// Mock the legacy multipart path so the small-file fallback is observable;
+// keep the real key-prompt helpers available to the chunked path.
+vi.mock('../api/mutations', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../api/mutations')>();
+  return {
+    ...mod,
+    uploadModelFiles: vi.fn(() => ({
+      promise: Promise.resolve({ success: true, model: 'm', version: '1', files: [], loaded: true }),
+      abort: vi.fn(),
+    })),
+  };
+});
 
-import { uploadModelFiles } from '../api/mutations';
+import { setKeyRequester, uploadModelFiles } from '../api/mutations';
 import {
   isVersionExistsConflict,
   ownershipDenial,
@@ -16,12 +21,17 @@ import {
   uploadModelFilesResumable,
   __test__,
 } from '../api/upload';
-import { ApiError } from '../api/client';
+import { ApiError, isCancelledError } from '../api/client';
 
 interface RecordedReq {
   url: string;
   method: string;
   body?: Blob;
+  headers?: HeadersInit;
+}
+
+function adminKeyOf(req: RecordedReq | undefined): string | null {
+  return req?.headers ? new Headers(req.headers).get('x-admin-key') : null;
 }
 
 /** A stateful fake of the chunked-upload API, driven through global fetch. */
@@ -46,7 +56,12 @@ function makeServer(opts: {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
-    requests.push({ url, method, body: init?.body instanceof Blob ? init.body : undefined });
+    requests.push({
+      url,
+      method,
+      body: init?.body instanceof Blob ? init.body : undefined,
+      headers: init?.headers,
+    });
 
     const base = '/api/i/prod/v2/repository/models/m/versions/1/upload-sessions';
     if (url === base && method === 'POST') {
@@ -127,6 +142,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setKeyRequester(null);
 });
 
 describe('uploadModelChunked', () => {
@@ -309,6 +325,139 @@ describe('uploadModelChunked', () => {
     expect(server.requests.filter((r) => r.method === 'PUT')).toHaveLength(0);
     const complete = server.requests.find((r) => r.url.includes('complete'));
     expect(complete?.url).toContain('force=true');
+  });
+});
+
+describe('uploadModelChunked cancellation', () => {
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  /** A request that only settles when its AbortSignal fires, emulating the
+   * browser rejecting an in-flight fetch with AbortError. */
+  function pendingUntilAbort(init?: RequestInit): Promise<Response> {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () =>
+        reject(new DOMException('The user aborted a request.', 'AbortError')),
+      );
+    });
+  }
+
+  async function expectCancelled(handle: ReturnType<typeof uploadModelChunked>) {
+    const err = await handle.promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toBe('upload cancelled');
+    expect(isCancelledError(err)).toBe(true);
+  }
+
+  it('should_report_upload_cancelled_when_aborted_during_session_init', async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      pendingUntilAbort(init),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_report_upload_cancelled_when_aborted_during_a_chunk_put', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('upload-sessions')) {
+        return Promise.resolve(jsonResponse({ session_id: 'sess-1', chunk_size: 8 }, 201));
+      }
+      if (init?.method === 'PUT') return pendingUntilAbort(init);
+      throw new Error(`unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'PUT')).toBe(true),
+    );
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_report_upload_cancelled_when_aborted_during_complete', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('upload-sessions')) {
+        return Promise.resolve(jsonResponse({ session_id: 'sess-1', chunk_size: 8 }, 201));
+      }
+      if (init?.method === 'PUT') {
+        return Promise.resolve(jsonResponse({ received: 0 }));
+      }
+      if (init?.method === 'POST' && url.includes('/complete')) {
+        return pendingUntilAbort(init);
+      }
+      throw new Error(`unexpected: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/complete'))).toBe(true),
+    );
+    handle.abort();
+    await expectCancelled(handle);
+  });
+
+  it('should_keep_genuine_network_errors_distinct_from_cancellation', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      throw new TypeError('Failed to fetch');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const file = fileOf(['abcdefgh']);
+    const handle = uploadModelChunked('prod', 'm', '1', [file], { retryDelayMs: 0 });
+    const err = await handle.promise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(0);
+    // The init request failed for real; the user did not cancel anything.
+    expect((err as ApiError).message).toBe('Failed to fetch');
+    expect(isCancelledError(err)).toBe(false);
+  });
+});
+
+describe('upload admin key prompt', () => {
+  it('should_prompt_for_the_key_and_send_it_before_the_first_request', async () => {
+    const prompt = vi.fn(async () => 'typed-key');
+    setKeyRequester(prompt);
+    const server = makeServer({ chunkSize: 8 });
+    vi.stubGlobal('fetch', server.fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await handle.promise;
+
+    expect(prompt).toHaveBeenCalledWith('prod');
+    const init = server.requests.find(
+      (r) => r.method === 'POST' && r.url.endsWith('upload-sessions'),
+    );
+    expect(adminKeyOf(init)).toBe('typed-key');
+  });
+
+  it('should_abort_without_a_request_when_the_key_prompt_is_cancelled', async () => {
+    setKeyRequester(async () => null);
+    const server = makeServer({ chunkSize: 8 });
+    vi.stubGlobal('fetch', server.fetchMock);
+
+    const handle = uploadModelChunked('prod', 'm', '1', [fileOf(['abcdefgh'])], {
+      retryDelayMs: 0,
+    });
+    await expect(handle.promise).rejects.toThrow('upload cancelled');
+    expect(server.requests).toHaveLength(0);
   });
 });
 

@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, getAdminKey } from '../api/client';
-import { setKeyRequester, validateWeights, withAdminKeyRetry } from '../api/mutations';
+import {
+  setKeyRequester,
+  uploadModelFiles,
+  validateWeights,
+  withAdminKeyRetry,
+} from '../api/mutations';
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   setKeyRequester(null);
   sessionStorage.clear();
 });
@@ -20,6 +26,44 @@ describe('validateWeights', () => {
   });
   it('should_accept_single_version_at_100', () => {
     expect(validateWeights({ v1: 100 }).ok).toBe(true);
+  });
+});
+
+describe('uploadModelFiles admin key prompt', () => {
+  class FakeXhr {
+    upload = { addEventListener: vi.fn() };
+    headers: Record<string, string> = {};
+    open = vi.fn();
+    setRequestHeader = vi.fn((name: string, value: string) => {
+      this.headers[name] = value;
+    });
+    send = vi.fn();
+    abort = vi.fn();
+    getResponseHeader = () => null;
+    addEventListener = vi.fn();
+  }
+
+  it('should_prompt_for_the_key_before_starting_the_multipart_upload', async () => {
+    setKeyRequester(async () => 'typed-key');
+    const xhr = new FakeXhr();
+    vi.stubGlobal('XMLHttpRequest', vi.fn(() => xhr));
+
+    uploadModelFiles('prod', 'm', '1', [new File(['x'], 'w.bin')]);
+
+    await vi.waitFor(() => expect(xhr.send).toHaveBeenCalledTimes(1));
+    expect(xhr.headers['x-admin-key']).toBe('typed-key');
+    expect(getAdminKey('prod')).toBe('typed-key');
+  });
+
+  it('should_not_start_the_request_when_the_key_prompt_is_cancelled', async () => {
+    setKeyRequester(async () => null);
+    const xhr = new FakeXhr();
+    vi.stubGlobal('XMLHttpRequest', vi.fn(() => xhr));
+
+    const handle = uploadModelFiles('prod', 'm', '1', [new File(['x'], 'w.bin')]);
+
+    await expect(handle.promise).rejects.toThrow('upload cancelled');
+    expect(xhr.send).not.toHaveBeenCalled();
   });
 });
 

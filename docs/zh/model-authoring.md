@@ -42,7 +42,7 @@ model_repo/
 - `model_name`：字母、数字、下划线、连字符，最长 64 字符（如 `my_model`、`resnet-v2`）。点号 `.` 不允许。
 - `version`：字母、数字、点号、下划线、连字符，最长 64 字符。必须以字母或数字开头，不能以点号开头或结尾，不能含 `..`（如 `1`、`v2`、`latest`、`1.0.0`）
 
-对于 **ensemble 模型**，`model.py` 可以省略——只需在 `config.yaml` 中定义顶层 `ensemble` 字段即可，模型完全由配置描述。DAG 支持 unary 步骤、**末步流式**（输出步骤 `stream: true`）、**管道流式**（流式步骤逐 chunk 级联）、容错（`on_error: skip`、`retries`）、每步 `timeout_secs`/`params`/`when` 条件、嵌套 ensemble、命名 DAG 集合（`dags`，经 `x-lite-dag` 头选择）以及 **MIMO** 命名多输入/多输出（KServe 信封 wire、`inputs` 声明与 `step.outputs` 投影）。ensemble 也接受原始字节根请求（字节直送第一层，binary 值的引用方式有限制）——见[原始字节 / Tensor 请求](../protocol.md)的 *Ensemble 模型* 一节。
+对于 **ensemble 模型**，`model.py` 可以省略——只需在 `config.yaml` 中定义顶层 `ensemble` 字段即可，模型完全由配置描述。DAG 支持 unary 步骤、**末步流式**（输出步骤 `stream: true`）、**管道流式**（流式步骤逐 chunk 级联）、容错（`on_error: skip`、`retries`）、每步 `timeout_secs`/`params`/`when` 条件、嵌套 ensemble、命名 DAG 集合（`dags`，经 `x-lite-dag` 头选择）以及 **MIMO** 命名多输入/多输出（KServe 信封 wire、`inputs` 声明与 `step.outputs` 投影）。ensemble 也接受原始字节根请求（字节直送第一层，binary 值的引用方式有限制）——见[原始字节 / Tensor 请求](protocol.md)的 *Ensemble 模型* 一节。
 
 **命名集合也可由请求体字段选择**（D41）：在 `dags` 旁声明 `dag_selector: "$request.<path>"`，未带 `x-lite-dag` 头的请求按该 body 字段的字符串值选择集合——典型用途是单入口中转（如 `{"modelName": "fast", ...}` 路由到 `fast` 集合）。契约与 header 逐项对齐：字段缺失或为 `null` → `default` 集合；未知集合名 → 400；非字符串值 → 400；请求根为 JSON 数组（如 WS/bidi 多帧上传聚合结果）→ 400——数组上无法寻址命名字段；header 存在时恒优先于 body 字段。限制：仅 `dags` 形态可用（R20）；ref 必须是 `$request.` 前缀的点分路径（R21，允许多段与任意 JSON 键字符）；任何集合声明了 `inputs`（MIMO）时禁止（R22——信封没有匿名 `$request` 根）。嵌套 ensemble 的子集合选择同样走 body 字段（嵌套调用不携带 header）。注意：body 路由字段无法被上游网关像剥离 header 那样廉价管控——可达面恒等于已声明集合的白名单，但依赖 header-stripping 做访问收敛的部署需要知情。
 
@@ -127,7 +127,7 @@ def decode_request(self, request, ctx):
     return {"prompt": request["prompt"]}
 ```
 
-详见 [原始字节 / Tensor 请求](../protocol.md)。
+详见 [原始字节 / Tensor 请求](protocol.md)。
 
 #### `predict(self, x)`
 
@@ -620,6 +620,13 @@ class PetsAPI(LitAPI):
 | `await ctx.server.inference.infer(model_name, input_data, version=None)` | 对另一个模型执行推理，返回模型的 JSON 输出 |
 | `ctx.server.metrics.query(name, **labels)` | 查询某个 Prometheus 指标的当前值（抓取 `/metrics`）；不存在时为 `None` |
 
+配置 `access_control` 的 admin 或 inference 密钥后，核心会为每个 worker 注入
+一个 loopback 令牌，使 `ctx.server` 仍可工作，同时不会把 admin 凭据交给模型
+代码。该令牌仅在 peer 为 loopback 且路径属于以下范围时被接受：模型列表
+（`GET /v2/models`）、指标抓取（`GET /metrics`）以及跨模型推理
+（`POST /v2/models/{model}/infer`，含带版本的形式）；admin 变更操作仍需要
+配置的 admin key。
+
 ```python
 @route.get("/models")
 def models(self, ctx):
@@ -634,7 +641,10 @@ async def embed_query(self, ctx):
 - registry 方法是**同步**的（同步处理器运行在线程中，可直接调用；异步
   处理器请用 `asyncio.to_thread` 包装）。
 - `inference.infer` 是**异步**的。同步处理器可用 `asyncio.run(...)`
-  驱动（同步处理器所在线程没有运行中的事件循环）。
+  驱动（同步处理器所在线程没有运行中的事件循环）。跨模型扇出建议使用异步
+  处理器：核心取消路由请求时，进行中的 `infer` 调用现在会中止（loopback
+  连接被断开），同步 `asyncio.run(...)` 会立即返回而不是等到推理超时；
+  异步写法则可被直接取消。
 - `metrics.query` 是**同步**的，适合 counter/gauge 类指标；histogram
   以 `<name>_bucket` / `_sum` / `_count` 等独立样本暴露。
 - **禁止自推理。** 路由处理器本身占用着 worker，若 `infer` 调回同模型同
@@ -786,7 +796,7 @@ def predict(self, x):
 
 当客户端发送 Triton 风格的序列标记（KServe unary
 `parameters.sequence_start` / `sequence_end`，见
-[docs/protocol.md](../protocol.md#sequence-lifecycle)）时，worker 在请求
+[docs/protocol.md](protocol.md#序列生命周期)）时，worker 在请求
 上下文上收到它们：
 
 | `ctx.meta` 字段 | 含义 |
@@ -959,7 +969,9 @@ def register_metric(self, name: str, metric_type: str) -> int
 
 预注册指标。在 `setup()` 中调用。返回数字 ID。
 
-- `name`：Prometheus 指标名（如 `"batch_size"`、`"cache_hit_rate"`）
+- `name`：指标名（如 `"batch_size"`、`"cache_hit_rate"`）；导出指标族为
+  `liteserver_<name>`（counter 为 `liteserver_<name>_total`，不会重复追加
+  `_total`）
 - `metric_type`：`"gauge"`、`"counter"` 或 `"histogram"`
 
 ```python
@@ -1001,16 +1013,16 @@ class MyModel(LitAPI):
 
 ```
 # Gauge
-lite_server_my_batch_size{model="mymodel"} 32
+liteserver_my_batch_size{model="mymodel"} 32
 
 # Counter
-lite_server_my_predictions_total{model="mymodel"} 1542
+liteserver_my_predictions_total{model="mymodel"} 1542
 
 # Histogram
-lite_server_my_inference_ms_count{model="mymodel"} 1542
-lite_server_my_inference_ms_sum{model="mymodel"} 462.6
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
-lite_server_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
+liteserver_my_inference_ms_count{model="mymodel"} 1542
+liteserver_my_inference_ms_sum{model="mymodel"} 462.6
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.1"} 1200
+liteserver_my_inference_ms_bucket{model="mymodel",le="0.5"} 1400
 ...
 ```
 
@@ -1037,7 +1049,9 @@ def stream_predict(self, request):
 ### 注意事项
 
 - 指标名不得与内置 Prometheus 指标冲突（如 `liteserver_requests_total`）
-- **Counter 指标不要以 `_total` 结尾** —— Prometheus 会自动追加 `_total` 后缀。如注册名为 `my_predictions_total` 的 counter，实际暴露为 `my_predictions_total_total`
+- **Counter 名称可以以 `_total` 结尾。** 导出器会幂等地追加 `_total`，因此
+  `my_predictions` 与 `my_predictions_total` 都导出为
+  `liteserver_my_predictions_total`（绝不会出现 `_total_total`）
 - ID 按 LitAPI 实例隔离 — 不同模型可注册相同指标名（值通过 `model` 标签区分）
 - 默认 Histogram 桶：`[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]`
 

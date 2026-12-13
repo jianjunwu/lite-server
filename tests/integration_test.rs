@@ -2359,194 +2359,6 @@ async fn test_infer_cors_success_and_rate_limit_error() {
 }
 
 //
-// Hot reload (separate server with temp dir)
-//
-
-#[tokio::test]
-#[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
-async fn test_hot_reload() {
-    let original = r#"from lite_server import LitAPI
-
-
-class TestAPI(LitAPI):
-    def setup(self, device):
-        pass
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * 2}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let dir = TestDir::with_label("hotreload");
-    let repo_dst = dir.join("repo");
-    write_core_models(&repo_dst);
-
-    // Enable hot reload in config
-    let config_yaml = repo_dst.join("test_model/1/config.yaml");
-    tokio::fs::write(&config_yaml, "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nhot_reload: true\nhot_reload_interval: 1.0\n").await.unwrap();
-
-    let model_py = repo_dst.join("test_model/1/model.py");
-    tokio::fs::write(&model_py, original).await.unwrap();
-    let server = ServerConfig::new(&repo_dst).threads(2).start_in(dir).await;
-    let base = server.http_url();
-    let client = reqwest::Client::new();
-
-    // Load and verify initial behavior (x * 2)
-    load_model(&base, "test_model", "1").await;
-    let resp = client
-        .post(format!("{}/v2/models/test_model/infer", base))
-        .json(&json!({"input": 5}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["output"], 10);
-
-    // Modify the model (x * 2 → x * 3)
-    let modified = original.replace("x * 2", "x * 3");
-    // Keep mtime and size unchanged: a restarted worker must not reuse stale
-    // bytecode for a rapid same-length source edit.
-    common::server_harness::write_preserving_mtime(&model_py, &modified);
-
-    // Poll until hot reload picks up the change (no fixed sleep)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut reloaded = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .post(format!("{}/v2/models/test_model/infer", base))
-            .json(&json!({"input": 5}))
-            .send()
-            .await
-            .unwrap();
-        if resp.status() == 200 {
-            let body: Value = resp.json().await.unwrap();
-            if body["output"] == 15 {
-                reloaded = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(
-        reloaded,
-        "hot reload did not pick up model change within 30s"
-    );
-}
-
-//
-// on_file_changed hook refreshes in-process (no worker restart)
-//
-
-/// The model reads its multiplier from mult.txt at setup AND in its
-/// on_file_changed hook. Changing mult.txt must change inference output
-/// while the response's boot id stays constant — proof the worker process
-/// was NOT restarted (a restart would re-import the module → new boot id,
-/// and would also produce the new output, so output alone can't
-/// distinguish the paths).
-#[tokio::test]
-#[ignore] // flaky on CI: filesystem watcher timeout on macOS runners
-async fn test_hot_reload_on_file_changed_hook_avoids_restart() {
-    let model_py = r#"import os
-import uuid
-
-from lite_server import LitAPI
-
-BOOT_ID = str(uuid.uuid4())
-
-
-class TestAPI(LitAPI):
-    def setup(self, device):
-        self.mult = self._read_mult()
-
-    def _read_mult(self):
-        here = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(here, "mult.txt")) as f:
-            return int(f.read().strip())
-
-    def on_file_changed(self, changed_files):
-        if any(f.endswith("mult.txt") for f in changed_files):
-            self.mult = self._read_mult()
-            return "handled"
-        return None
-
-    def decode_request(self, request):
-        return request.get("input", 0)
-
-    def predict(self, x):
-        return {"output": x * self.mult, "boot": BOOT_ID}
-
-    def encode_response(self, output):
-        return output
-"#;
-
-    let dir = TestDir::with_label("fchanged");
-    let repo = dir.join("repo");
-    let version_dir = repo.join("test_model").join("1");
-    std::fs::create_dir_all(&version_dir).unwrap();
-    std::fs::write(version_dir.join("model.py"), model_py).unwrap();
-    std::fs::write(version_dir.join("mult.txt"), "2\n").unwrap();
-    std::fs::write(
-        version_dir.join("config.yaml"),
-        "max_batch_size: 1\nbatch_timeout: 0.0\nstream: false\naccelerator: cpu\ndevices: 1\nworkers_per_device: 1\nhot_reload: true\nhot_reload_patterns: [\"*.txt\"]\n",
-    ).unwrap();
-    let server = ServerConfig::new(&repo).threads(2).start_in(dir).await;
-    let base = server.http_url();
-    let client = reqwest::Client::new();
-
-    load_model(&base, "test_model", "1").await;
-    let resp = client
-        .post(format!("{}/v2/models/test_model/infer", base))
-        .json(&json!({"input": 5}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["output"], 10);
-    let boot_before = body["boot"].as_str().unwrap().to_string();
-
-    // Change only the data file — the hook must pick it up in-process.
-    tokio::fs::write(version_dir.join("mult.txt"), "3\n")
-        .await
-        .unwrap();
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut refreshed = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = client
-            .post(format!("{}/v2/models/test_model/infer", base))
-            .json(&json!({"input": 5}))
-            .send()
-            .await
-            .unwrap();
-        if resp.status() == 200 {
-            let body: Value = resp.json().await.unwrap();
-            if body["output"] == 15 {
-                assert_eq!(
-                    body["boot"].as_str().unwrap(),
-                    boot_before,
-                    "output changed but boot id changed too — worker was restarted \
-                     instead of refreshed in-process via on_file_changed"
-                );
-                refreshed = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(
-        refreshed,
-        "on_file_changed hook did not pick up mult.txt change within 30s"
-    );
-}
-
-//
 // gRPC unary infer routes through the InferenceQueue
 //
 
@@ -5951,7 +5763,7 @@ async fn test_unary_large_json_payload_8mb() {
     );
 }
 
-/// Metrics endpoint must expose `lite_server_http_request_body_bytes`
+/// Metrics endpoint must expose `liteserver_http_request_body_bytes`
 /// with `content_type="json"` and `content_type="raw"` labels.
 #[tokio::test]
 async fn test_unary_metrics_body_bytes() {
@@ -5987,8 +5799,8 @@ async fn test_unary_metrics_body_bytes() {
 
     // Histogram must be present.
     assert!(
-        metrics_text.contains("lite_server_http_request_body_bytes"),
-        "metrics must expose lite_server_http_request_body_bytes histogram\n{}",
+        metrics_text.contains("liteserver_http_request_body_bytes"),
+        "metrics must expose liteserver_http_request_body_bytes histogram\n{}",
         metrics_text.lines().take(5).collect::<Vec<_>>().join("\n")
     );
     // Both content_type labels must appear.
@@ -6897,13 +6709,12 @@ ensemble:
     );
 }
 
-/// Reads the `lite_server_http_request_body_bytes_count{content_type=...}` counter from /metrics;
+/// Reads the `liteserver_http_request_body_bytes_count{content_type=...}` counter from /metrics;
 /// returns 0 when the series is missing.
 fn body_bytes_count(body: &str, content_type: &str) -> u64 {
     let needle = format!("content_type=\"{content_type}\"");
     for line in body.lines() {
-        if line.starts_with("lite_server_http_request_body_bytes_count{") && line.contains(&needle)
-        {
+        if line.starts_with("liteserver_http_request_body_bytes_count{") && line.contains(&needle) {
             return line
                 .rsplit_once(' ')
                 .map(|(_, v)| v.trim().parse().unwrap_or(0))

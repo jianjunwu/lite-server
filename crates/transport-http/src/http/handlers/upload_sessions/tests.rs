@@ -9,6 +9,8 @@ use axum::Router;
 use std::sync::atomic::AtomicBool;
 use tower::ServiceExt;
 
+include!("lock_tests.rs");
+
 fn test_app_state_with_config(repo_path: std::path::PathBuf, config: Config) -> Arc<AppState> {
     let registry = Arc::new(ModelRegistry::new());
     let inference_queue = Arc::new(InferenceQueue::new());
@@ -39,24 +41,24 @@ fn test_app_state(repo_path: std::path::PathBuf) -> Arc<AppState> {
 fn test_router(state: Arc<AppState>) -> Router {
     Router::new()
             .route(
-                "/v2/repository/models/:model_name/versions/:version/upload-sessions",
+                "/v2/repository/models/{model_name}/versions/{version}/upload-sessions",
                 axum::routing::post(create_upload_session),
             )
             .route(
-                "/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id",
+                "/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}",
                 axum::routing::get(get_upload_session).delete(delete_upload_session),
             )
             .route(
-                "/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id/complete",
+                "/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}/complete",
                 axum::routing::post(complete_upload_session),
             )
             .route(
-                "/v2/repository/models/:model_name/versions/:version/upload-sessions/:session_id/files/:file_index/chunks/:chunk_index",
+                "/v2/repository/models/{model_name}/versions/{version}/upload-sessions/{session_id}/files/{file_index}/chunks/{chunk_index}",
                 axum::routing::put(put_session_chunk),
             )
             // Delete-version endpoint, for delete↔complete serialization tests.
             .route(
-                "/v2/models/:model_name/versions/:version",
+                "/v2/models/{model_name}/versions/{version}",
                 axum::routing::delete(crate::http::handlers::admin::delete_version_handler),
             )
             .with_state(state)

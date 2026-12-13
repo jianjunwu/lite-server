@@ -340,6 +340,35 @@ fn alerts_config_defaults_match_legacy_hardcoded() {
     assert_eq!(cfg.alerts.queue_depth_critical, 500);
     assert_eq!(cfg.alerts.p99_ms_warning, 500.0);
     assert_eq!(cfg.alerts.p99_ms_critical, 2000.0);
+    // New rules ship with non-zero thresholds except the optional memory /
+    // stream-latency rules, whose 0 default means "disabled".
+    assert_eq!(cfg.alerts.error_ratio_warning, 0.05);
+    assert_eq!(cfg.alerts.error_ratio_critical, 0.2);
+    assert!(cfg.alerts.retries_per_s_warning > 0.0);
+    assert!(cfg.alerts.ejections_per_s_warning > 0.0);
+    assert!(cfg.alerts.stream_errors_per_s_warning > 0.0);
+    assert!(cfg.alerts.warmup_failures_per_s_warning > 0.0);
+    assert!(cfg.alerts.load_failures_per_s_warning > 0.0);
+    assert!(cfg.alerts.respawn_failures_per_s_warning > 0.0);
+    assert_eq!(cfg.alerts.worker_rss_mb_warning, 0.0);
+    assert_eq!(cfg.alerts.worker_rss_mb_critical, 0.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_warning, 0.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_critical, 0.0);
+    assert_eq!(cfg.alerts.tbt_p99_ms_warning, 0.0);
+    assert_eq!(cfg.alerts.tbt_p99_ms_critical, 0.0);
+}
+
+#[test]
+fn alerts_config_parses_expanded_thresholds() {
+    let cfg: Config = serde_yaml::from_str(
+        "alerts:\n  error_ratio_critical: 0.5\n  worker_rss_mb_warning: 2048\n  ttft_p99_ms_critical: 9000\n",
+    )
+    .expect("expanded alerts section must parse");
+    assert_eq!(cfg.alerts.error_ratio_critical, 0.5);
+    assert_eq!(cfg.alerts.worker_rss_mb_warning, 2048.0);
+    assert_eq!(cfg.alerts.ttft_p99_ms_critical, 9000.0);
+    // Unspecified thresholds keep their defaults.
+    assert_eq!(cfg.alerts.error_ratio_warning, 0.05);
 }
 
 /// `max_request_body_bytes: 0` rejects EVERY request body (HTTP 413
@@ -689,6 +718,40 @@ fn test_server_compression_config() {
     assert!(cfg.server.compression);
 }
 
+/// `Duration::from_secs_f32` panics for finite values that overflow a
+/// `std::time::Duration` (anything above `u64::MAX` seconds, e.g. 1e20).
+/// These fields are converted at runtime construction and during shutdown, so
+/// a huge YAML value must fail config validation instead of panicking there.
+#[test]
+fn should_reject_durations_that_overflow_std_duration() {
+    for field in ["timeout", "graceful_timeout", "keepalive_timeout"] {
+        let cfg: Config = serde_yaml::from_str(&format!("server:\n  {field}: 1e20\n")).unwrap();
+        let err = cfg
+            .validate()
+            .expect_err(&format!("server.{field} = 1e20 must be rejected"));
+        assert!(
+            err.to_string().contains(field),
+            "the error must name the offending field: {err}"
+        );
+    }
+
+    let model = ModelConfig {
+        batch_timeout: 1e20,
+        ..Default::default()
+    };
+    let err = model
+        .validate()
+        .expect_err("a model duration of 1e20 must be rejected");
+    assert!(err.to_string().contains("batch_timeout"), "{err}");
+
+    // Large but representable values still pass.
+    let ok: Config = serde_yaml::from_str("server:\n  timeout: 86400.0\n").unwrap();
+    assert!(
+        ok.validate().is_ok(),
+        "a one-day timeout is representable and must stay valid"
+    );
+}
+
 #[test]
 fn test_request_decompression_config() {
     // Off by default; opt-in via server.request_decompression.
@@ -869,6 +932,7 @@ fn overridden_paths_cover_every_override_kind() {
         threads: Some(4),
         timeout: Some(10.0),
         log_level: Some("debug".to_string()),
+        log_format: Some("json".to_string()),
         log_info_output: Some("/tmp/i.log".to_string()),
         log_error_output: Some("/tmp/e.log".to_string()),
         log_rotation: Some("daily".to_string()),
@@ -894,6 +958,7 @@ fn overridden_paths_cover_every_override_kind() {
         "server.threads",
         "server.timeout",
         "logging.level",
+        "logging.format",
         "logging.info_output",
         "logging.error_output",
         "logging.rotation",
@@ -910,7 +975,7 @@ fn overridden_paths_cover_every_override_kind() {
     ] {
         assert!(paths.contains(expected), "missing cli path {expected}");
     }
-    assert_eq!(paths.len(), 19);
+    assert_eq!(paths.len(), 20);
 }
 
 #[test]

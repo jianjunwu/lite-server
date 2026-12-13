@@ -13,10 +13,17 @@ from dataclasses import replace
 from typing import Any
 
 from lite_server import _json
-from lite_server.api import LitAPI
+from lite_server.api import LitAPI, metric_scope
 from lite_server.chat import ChatRequest, CompletionRequest, EmbeddingRequest
-from lite_server.context import Headers, RequestContext, RequestMeta
-from lite_server.exceptions import HTTPException
+from lite_server.context import (
+    Headers,
+    RequestContext,
+    RequestMeta,
+    RouteCancelSignal,
+    request_context,
+    route_cancel_scope,
+)
+from lite_server.exceptions import HTTPException, RequestCancelled
 from lite_server.pipeline import (
     Pipeline,
     _is_json_content_type,
@@ -35,9 +42,12 @@ from lite_server.proto import (
     Status,
 )
 from lite_server.response import _run_background_task
+from lite_server.worker.cancel import CANCEL_REGISTRY
 from lite_server.worker.common import (
     _build_single_response,
+    _error_origin,
     _format_exc_brief,
+    _format_exc_full,
     _get_pipeline,
     _is_health_probe,
     _make_error_response,
@@ -45,6 +55,7 @@ from lite_server.worker.common import (
     _merge_err_headers,
     _meta_from_proto,
     _parse_json_payload,
+    _report_response_usage,
 )
 from lite_server.worker.streaming import _send_route_stream
 
@@ -106,41 +117,64 @@ async def _dispatch_route_call(
     else:
         body = _parse_json_payload(rc.data)
     ctx = RequestContext(meta=meta, request=body)
+    # Route requests are cancellable like the inference paths: the probe lets
+    # a handler observe the core's cancel, and the signal below carries that
+    # cancellation into a sync handler's worker thread.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     ctx.state["path_params"] = (
         dict(request.meta.path_params) if request.HasField("meta") else {}
     )
     ctx.server = getattr(lit_api, "_server_proxy", None)
-    await route_pipe.run_route(ctx, handler)
-    if isinstance(ctx.early, StreamingResponse):
-        # Register BEFORE the start frame: a cancel arriving while the
-        # handler yields must find the consuming task, not be dropped.
-        if active_streams is not None:
-            task = asyncio.current_task()
-            if task is not None:
-                active_streams[uid] = task
-        try:
-            await _send_route_stream(socket, uid, ctx.early, ctx, route_pipe, log,
-                                     active_streams=active_streams)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # The response head is already on the wire; a transport failure
-            # during streaming cannot be recovered by sending a unary error
-            # reply (that would corrupt the stream). Log and terminate.
-            log.warning("route stream %s transport failed: %s",
-                        uid, _format_exc_brief(e))
-        finally:
-            if active_streams is not None:
-                active_streams.pop(uid, None)
-        return None, None
-    return _build_route_response(uid, ctx), ctx.background
+    cancel_signal = RouteCancelSignal()
+    try:
+        # The scope must cover stream consumption as well as the handler call:
+        # sync StreamingResponse generators are pulled on a context-copying
+        # thread, so they only see the signal if it is still bound here.
+        with route_cancel_scope(cancel_signal):
+            await route_pipe.run_route(ctx, handler)
+            if isinstance(ctx.early, StreamingResponse):
+                # Register BEFORE the start frame: a cancel arriving while the
+                # handler yields must find the consuming task, not be dropped.
+                if active_streams is not None:
+                    task = asyncio.current_task()
+                    if task is not None:
+                        active_streams[uid] = task
+                try:
+                    await _send_route_stream(
+                        socket, uid, ctx.early, ctx, route_pipe, log,
+                        active_streams=active_streams, lit_api=lit_api,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    # The response head is already on the wire; a transport
+                    # failure during streaming cannot be recovered by sending
+                    # a unary error reply (that would corrupt the stream). Log
+                    # and terminate.
+                    log.warning("route stream %s transport failed: %s",
+                                uid, _format_exc_brief(e))
+                finally:
+                    if active_streams is not None:
+                        active_streams.pop(uid, None)
+                return None, None
+    except asyncio.CancelledError:
+        # The handler and generator threads cannot be cancelled directly;
+        # signal them so a blocking loopback inference can abort its socket.
+        cancel_signal.cancel()
+        raise
+    return _build_route_response(uid, ctx, lit_api), ctx.background
 
 
-def _build_route_response(uid: str, ctx: RequestContext) -> Response:
+def _build_route_response(uid: str, ctx: RequestContext,
+                          lit_api: LitAPI | None = None) -> Response:
     """Encode a route handler's result (ctx.early / ctx.response) as a
     ``SingleResponse``. Mirrors how inference packs SingleResponse, but the
     route handler's ``Response`` (status_code / media_type / headers) is
     honored directly rather than extracted from header conventions.
+
+    ``lit_api`` lets the success path carry the request-scoped metrics the
+    handler reported (``report_metric``). It is optional for callers that
+    only encode a context (e.g. unit tests) and have no worker buffer.
     """
     from lite_server.response import Response as LiteResponse
 
@@ -175,7 +209,8 @@ def _build_route_response(uid: str, ctx: RequestContext) -> Response:
     )
     for k, v in headers.items():
         single.headers[str(k)] = str(v)
-    return Response(uid=uid, single=single)
+    metrics = collect_metrics(lit_api) if lit_api is not None else None
+    return Response(uid=uid, single=single, metrics=metrics)
 
 
 async def _handle_chat(
@@ -189,13 +224,19 @@ async def _handle_chat(
     """
     request = ChatRequest.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
+    # The uid was registered by the dispatcher; bind the cooperative cancel
+    # probe so the model sees the same ctx.cancelled() contract as the native
+    # unary path.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     response = await lit_api.chat(request, ctx)
+    _report_response_usage(lit_api, response)
     return Response(
         uid=uid,
         single=SingleResponse(
             data=_json.dumps(response.to_wire()),
             status=_make_status(True),
         ),
+        metrics=collect_metrics(lit_api),
     )
 
 
@@ -214,13 +255,17 @@ async def _handle_openai_typed(
     """
     request = request_type.from_wire(_parse_json_payload(data))
     ctx = RequestContext(meta=meta)
+    # Same cooperative cancel binding as chat / native unary.
+    ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
     response = await getattr(lit_api, method)(request, ctx)
+    _report_response_usage(lit_api, response)
     return Response(
         uid=uid,
         single=SingleResponse(
             data=_json.dumps(response.to_wire()),
             status=_make_status(True),
         ),
+        metrics=collect_metrics(lit_api),
     )
 
 
@@ -241,11 +286,30 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
     ``route_call`` so a StreamCancel — client disconnect / server reclaim —
     reaches the handler, including the window before the reply shape is
     known. The entry is removed before the response is sent.
+
+    The caller runs this as one task per request, so binding the request's
+    correlation snapshot here covers the whole unary/batch/route path without
+    leaking into concurrent requests. A fresh metric scope is installed for
+    the same lifetime: one logical request (a batch stays one aggregate)
+    owns its ``report_metric`` / ``report_token_usage`` reports, so
+    concurrent requests cannot drain each other's usage.
     """
     uid = request.uid
     meta = _meta_from_proto(request.meta) if request.HasField("meta") else RequestMeta(
         route="", headers=Headers(), client_ip="", request_id="", timestamp_ns=0,
     )
+    with request_context(meta):
+        with metric_scope():
+            await _handle_request_in_context(
+                lit_api, request, socket, log, uid, meta, active_streams,
+            )
+
+
+async def _handle_request_in_context(lit_api: LitAPI, request: Request, socket,
+                                     log: logging.Logger, uid: str,
+                                     meta: RequestMeta,
+                                     active_streams: dict | None = None):
+    """Process one request with its correlation context already bound."""
     # The server has already returned to the client at this point; running the
     # model would only burn compute whose result nobody can receive.
     if _deadline_elapsed(meta):
@@ -256,11 +320,21 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
                 status_code=504,
                 error_type="server_error",
                 code="deadline_exceeded",
+                origin="cancel",
             ).SerializeToString()
         )
         return
     pipe = _get_pipeline(lit_api)
     background = None
+
+    # Health probes are answered directly below; they must not enter the
+    # cancellation registry (no model work to stop). Every other path is
+    # registered before dispatch so a cancel frame arriving mid-flight finds
+    # the uid, and unregistered in the finally.
+    is_health_probe = request.HasField("single") and _is_health_probe(meta)
+    registered_uid = not is_health_probe
+    if registered_uid:
+        CANCEL_REGISTRY.register(uid)
 
     try:
         if request.HasField("route_call"):
@@ -319,6 +393,7 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
                 # Pass a ctx so finalize can hand back the Response.background
                 # selected for this request.
                 ctx = RequestContext(meta=meta, request={}, mode="unary")
+                ctx._cancel_check = lambda: CANCEL_REGISTRY.is_cancelled(uid)
                 resp_bytes, status, metrics, resp_headers = await pipe.run_single(
                     request.single.data, meta, ctx=ctx
                 )
@@ -332,7 +407,9 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
             response = _handle_file_changed(lit_api, uid, request.file_changed, log)
 
         else:
-            response = _make_error_response(uid, "Unsupported payload type")
+            response = _make_error_response(
+                uid, "Unsupported payload type", origin="worker"
+            )
 
     except HTTPException as e:
         log.warning("async request %s rejected: %s", uid, e.detail)
@@ -350,16 +427,26 @@ async def _handle_request_async(lit_api: LitAPI, request: Request, socket,
         response = _make_error_response(
             uid, e.detail, status_code=e.status_code, error_type=e.error_type,
             code=e.code, param=e.param, headers=hdrs or None,
+            origin=_error_origin(e),
         )
     except Exception as e:
-        # One short ERROR line: message + where it raised (deepest frame).
-        # A multi-line traceback would be split into many events by the Rust
-        # stderr forwarder (it splits on newlines), so we log only the locator.
-        log.error("async request %s failed: %s", uid, _format_exc_brief(e))
+        # One ERROR line: message + where it raised (deepest frame) plus the
+        # newline-escaped full traceback. The escape keeps the whole failure in
+        # one event for the Rust stderr forwarder, which splits on newlines.
+        log.error(
+            "async request %s failed: %s traceback=%s",
+            uid, _format_exc_brief(e), _format_exc_full(e),
+        )
         background = None
         collect_metrics(lit_api)
         hdrs = dict(getattr(e, "_response_headers", None) or {})
-        response = _make_error_response(uid, f"{type(e).__name__}: {e}", headers=hdrs or None)
+        response = _make_error_response(
+            uid, f"{type(e).__name__}: {e}", headers=hdrs or None,
+            origin="internal",
+        )
+    finally:
+        if registered_uid:
+            CANCEL_REGISTRY.unregister(uid)
 
     # The response is on the wire only once this returns; a failed or
     # cancelled send propagates and skips the background task.
@@ -432,6 +519,7 @@ def _make_batch_item_error(item_uid: str, err: Exception,
         status=_make_status(False, str(status_code)),
         status_code=status_code,
     )
+    bir.error_origin = _error_origin(err)
     if headers:
         bir.headers.update(headers)
     return bir
@@ -440,6 +528,24 @@ def _make_batch_item_error(item_uid: str, err: Exception,
 async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
                         meta: RequestMeta, lit_api: LitAPI,
                         log: logging.Logger) -> Response:
+    """Register the batch item uids, then run the per-item pipeline.
+
+    Every item uid enters the cancellation registry for the duration of the
+    batch so a cancel frame can mark individual items; siblings keep running.
+    """
+    item_uids = [item.uid for item in batch.items]
+    for item_uid in item_uids:
+        CANCEL_REGISTRY.register(item_uid)
+    try:
+        return await _handle_batch_inner(pipe, uid, batch, meta, lit_api, log)
+    finally:
+        for item_uid in item_uids:
+            CANCEL_REGISTRY.unregister(item_uid)
+
+
+async def _handle_batch_inner(pipe: Pipeline, uid: str, batch: BatchRequest,
+                              meta: RequestMeta, lit_api: LitAPI,
+                              log: logging.Logger) -> Response:
     """Batch request: per-item preprocess → batched predict → per-item postprocess.
 
     Each item carries its own status_code, media_type, and headers via
@@ -472,14 +578,26 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             request={},
             mode="batch",
         )
+        ctx._cancel_check = lambda item_uid=item.uid: CANCEL_REGISTRY.is_cancelled(item_uid)
+        # A cancellation that landed before preprocess fails only this item;
+        # its siblings keep their worker slot.
+        if CANCEL_REGISTRY.is_cancelled(item.uid):
+            error_map[item.uid] = RequestCancelled()
+            continue
         try:
             if _is_json_content_type(content_type):
                 ctx.request = _parse_json_payload(item.data)
             else:
                 ctx.request = item.data  # raw bytes
             await pipe.preprocess(ctx)
+        except RequestCancelled as e:
+            error_map[item.uid] = e
+            continue
         except Exception as e:
-            log.warning("batch item %s preprocess failed: %s", item.uid, _format_exc_brief(e))
+            log.error(
+                "batch item %s preprocess failed: %s traceback=%s",
+                item.uid, _format_exc_brief(e), _format_exc_full(e),
+            )
             await pipe.run_on_error(ctx, e)
             err_headers_map[item.uid] = _merge_err_headers(ctx, e)
             error_map[item.uid] = e
@@ -502,8 +620,16 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             )
             for u, out in zip(decoded_uids, outputs):
                 ctx_map[u].output = out
+            # A cancel that landed mid-predict overrides that item with the
+            # cancellation error; the other items still return their results.
+            for u in decoded_uids:
+                if CANCEL_REGISTRY.is_cancelled(u):
+                    error_map[u] = RequestCancelled()
         except Exception as e:
-            log.error("batch predict failed: %s", _format_exc_brief(e))
+            log.error(
+                "batch predict failed: %s traceback=%s",
+                _format_exc_brief(e), _format_exc_full(e),
+            )
             for u in decoded_uids:
                 await pipe.run_on_error(ctx_map[u], e)
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], e)
@@ -514,8 +640,14 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
             return_exceptions=True,
         )
         for u, result in zip(list(ctx_map.keys()), results):
-            if isinstance(result, Exception):
-                log.error("predict failed for %s: %s", u, _format_exc_brief(result))
+            if isinstance(result, RequestCancelled):
+                # Cancellation is control flow; on_error must not run.
+                error_map[u] = result
+            elif isinstance(result, Exception):
+                log.error(
+                    "predict failed for %s: %s traceback=%s",
+                    u, _format_exc_brief(result), _format_exc_full(result),
+                )
                 await pipe.run_on_error(ctx_map[u], result)
                 err_headers_map[u] = _merge_err_headers(ctx_map[u], result)
                 error_map[u] = result
@@ -527,8 +659,14 @@ async def _handle_batch(pipe: Pipeline, uid: str, batch: BatchRequest,
         try:
             if ctx.early is None:
                 await pipe.postprocess(ctx)
+        except RequestCancelled as e:
+            error_map[item_uid] = e
+            continue
         except Exception as e:
-            log.warning("batch item %s postprocess failed: %s", item_uid, _format_exc_brief(e))
+            log.error(
+                "batch item %s postprocess failed: %s traceback=%s",
+                item_uid, _format_exc_brief(e), _format_exc_full(e),
+            )
             await pipe.run_on_error(ctx, e)
             err_headers_map[item_uid] = _merge_err_headers(ctx, e)
             error_map[item_uid] = e

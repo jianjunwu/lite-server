@@ -356,8 +356,8 @@ lite-server-core (main process)
 
 - Each worker is an independent Python subprocess
 - Workers communicate with the core via ZMQ PAIR sockets (UDS on Unix, TCP on Windows)
-- A worker that exits unexpectedly is marked dead and taken out of routing; in-flight requests fail fast and the process is not automatically respawned
-- `health_check_kill_threshold > 0` (default `0` = disabled) is the kill-and-respawn self-healing path: repeated probe failures kill the worker and start a replacement on the same bound ZMQ socket
+- A worker that exits unexpectedly is marked dead, taken out of routing, and (with `crash_restart_enabled`, default `true`) respawned after a per-slot exponential backoff with jitter. The streak resets after a crash-free `crash_restart_reset_secs`, and a process-wide sliding-minute budget defers bursts to the slow interval; in-flight requests fail fast meanwhile
+- `health_check_kill_threshold > 0` (default `0` = disabled) is the kill-and-respawn self-healing path: repeated probe failures kill the worker and start a replacement on the same bound ZMQ socket. Past the consecutive-kill cap, escalation slows to `health_check_kill_slow_interval_secs` (0 = permanent give-up)
 - `max_requests` triggers per-worker rolling restarts (siblings keep serving) to prevent memory leaks
 - Outlier detection ejects unhealthy workers (Envoy-style consecutive error counting); ejected workers return after the ejection backoff
 - Heartbeat probing detects stuck workers and drives the opt-in kill escalation above
@@ -413,6 +413,8 @@ can reintroduce it additively.
 ## IPC Protocol
 
 Workers communicate with the Rust core using ZeroMQ PAIR sockets with protobuf serialization. On Unix, the transport uses `ipc://` (Unix domain sockets); on Windows, it falls back to `tcp://127.0.0.1:<port>`.
+
+The handshake line advertises the worker protocol version. Protocol v3 adds an additive unary `Cancel` control frame (`Request.cancel`, field 23): when a unary or batch waiter is gone (client disconnect, deadline, or dispatch timeout), the core sends the frame with the in-flight item uid(s) and a reason. It is fire-and-forget — the worker never replies and never exits; it marks the uid and stops at the next stage boundary, and the core discards whatever reply arrives. Cancel frames are gated on the handshake: only workers advertising `protocol_version >= 3` receive them, so v2 workers keep working unchanged.
 
 Custom `@route` handlers run inside the model worker and share this channel: an unmatched `/v2/models/<model>/<tail>` HTTP path falls through to a fallback handler, is enqueued to the model's InferenceQueue, and is dispatched to the worker like an inference request. From a route handler, `ctx.server` reaches back into the Rust core over loopback HTTP (`server_proxy.py`) for registry queries or cross-model inference.
 
