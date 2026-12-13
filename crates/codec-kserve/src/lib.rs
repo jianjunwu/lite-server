@@ -372,6 +372,10 @@ pub struct BinaryOutputRequest {
     pub model_version: Option<String>,
     /// None = convert every output (top-level flag); Some = convert by name.
     pub binary_outputs: Option<Vec<String>>,
+    /// Outputs that opted out with `binary_data: false`. Only meaningful under
+    /// the top-level flag, where Triton lets a per-output choice override the
+    /// blanket conversion.
+    pub force_json_outputs: Vec<String>,
 }
 
 /// Parse the `binary_data_output` feature from a KServe JSON head.
@@ -424,12 +428,13 @@ pub fn is_kserve_envelope(value: &Value) -> bool {
 /// The caller has already established the envelope shape. Sharing this
 /// value-level entry point lets the unary adapter read scheduling parameters
 /// and binary-output flags from one JSON parse instead of decoding the head
-/// twice on every request.
+/// twice on every request. Under the top-level flag, a per-output
+/// `binary_data: false` opts that output out of the conversion.
 ///
 /// # Errors
 ///
 /// Returns [`CodecError::Invalid`] when an output declares a non-boolean
-/// `parameters.binary_data` or selects binary output without a usable `name`.
+/// `parameters.binary_data` or requests binary output without a usable `name`.
 pub fn parse_binary_output_request_value(
     v: &Value,
     model_name: &str,
@@ -441,6 +446,7 @@ pub fn parse_binary_output_request_value(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut per_output = Vec::new();
+    let mut force_json = Vec::new();
     if let Some(outputs) = v.get("outputs").and_then(Value::as_array) {
         for (index, output) in outputs.iter().enumerate() {
             let Some(selection) = output.get("parameters").and_then(|p| p.get("binary_data"))
@@ -454,19 +460,23 @@ pub fn parse_binary_output_request_value(
                     "outputs[{index}].parameters.binary_data must be a boolean"
                 ))
             })?;
-            if !binary {
-                continue;
-            }
             let name = output
                 .get("name")
                 .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
+                .filter(|name| !name.is_empty());
+            if binary {
+                let name = name.ok_or_else(|| {
                     CodecError::invalid(format!(
                         "outputs[{index}] requests binary_data but has no usable name"
                     ))
                 })?;
-            per_output.push(name.to_string());
+                per_output.push(name.to_string());
+            } else if let Some(name) = name {
+                // Triton's per-output choice overrides the top-level flag. An
+                // unnamed opt-out cannot match any response output, so it is
+                // ignored rather than rejected.
+                force_json.push(name.to_string());
+            }
         }
     }
     if !top_flag && per_output.is_empty() {
@@ -478,6 +488,7 @@ pub fn parse_binary_output_request_value(
         model_name: model_name.to_string(),
         model_version,
         binary_outputs: if top_flag { None } else { Some(per_output) },
+        force_json_outputs: if top_flag { force_json } else { Vec::new() },
     }))
 }
 
@@ -511,7 +522,10 @@ pub fn encode_binary_output(
     for out in outputs {
         let name = out.get("name").and_then(Value::as_str).unwrap_or("");
         let hit = match &req.binary_outputs {
-            None => true,
+            None => !req
+                .force_json_outputs
+                .iter()
+                .any(|candidate| candidate == name),
             Some(names) => names.iter().any(|candidate| candidate == name),
         };
         if !hit {
@@ -612,7 +626,7 @@ pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
         "UINT32" => uint_le::<4>(v),
         "INT64" => int_le::<8>(v),
         "UINT64" => uint_le::<8>(v),
-        "FP16" => Ok(f64_to_f16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
+        "FP16" => Ok(f64_to_f16_bits(float_of64(v)?).to_le_bytes().to_vec()),
         "FP32" => Ok(float_of(v)?.to_le_bytes().to_vec()),
         "FP64" => Ok(float_of64(v)?.to_le_bytes().to_vec()),
         "BF16" => Ok(f64_to_bf16_bits(float_of64(v)?).to_le_bytes().to_vec()),

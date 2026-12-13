@@ -141,6 +141,7 @@ fn binary_output_encodes_head_and_tail() {
         model_name: "m".to_string(),
         model_version: Some("1".to_string()),
         binary_outputs: None,
+        force_json_outputs: Vec::new(),
     };
     let value = json!({
         "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
@@ -183,6 +184,7 @@ fn binary_output_by_name_leaves_other_outputs_json() {
         model_name: "m".to_string(),
         model_version: None,
         binary_outputs: Some(vec!["a".to_string()]),
+        force_json_outputs: Vec::new(),
     };
     let value = json!({
         "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
@@ -307,6 +309,22 @@ fn bf16_rounds_once_from_the_f64_representation() {
     assert_eq!(f64_to_bf16_bits(just_below), 0x3F80);
 }
 
+#[test]
+fn fp16_rounds_once_from_the_f64_representation() {
+    // 1 + 2^-11 is the exact tie between 1.0 and 1 + 2^-10; ties-to-even
+    // selects 1.0.
+    let tie = 1.0 + 2f64.powi(-11);
+    assert_eq!(f64_to_f16_bits(tie), 0x3C00);
+    // Just above the tie rounds up. Rounding through f32 first snaps the value
+    // onto the tie and then down to 1.0.
+    let just_above = 1.0004882812500002_f64;
+    assert_eq!(f64_to_f16_bits(just_above), 0x3C01);
+    assert_eq!(
+        encode_value("FP16", &json!(just_above)).unwrap(),
+        0x3C01u16.to_le_bytes().to_vec()
+    );
+}
+
 /// Slow, arithmetic reference: scale the value by the bf16 step and round
 /// the quotient with ties-to-even. Independent of the bit-twiddling above.
 fn reference_bf16(value: f64) -> u16 {
@@ -421,6 +439,7 @@ fn per_output_binary_selection_keeps_the_documented_shapes() {
         .unwrap()
         .expect("top-level flag enables the feature");
     assert!(request.binary_outputs.is_none());
+    assert!(request.force_json_outputs.is_empty());
     assert_eq!(request.id.as_deref(), Some("r1"));
 
     let named = json!({
@@ -438,6 +457,39 @@ fn per_output_binary_selection_keeps_the_documented_shapes() {
         request.binary_outputs.as_deref(),
         Some(&["a".to_string()][..])
     );
+    assert!(
+        request.force_json_outputs.is_empty(),
+        "without the top-level flag, opt-outs add nothing to the allowlist"
+    );
+
+    // Under the top-level flag, per-output choices override the blanket
+    // conversion: named opt-outs are recorded, explicit opt-ins are redundant.
+    let overridden = json!({
+        "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
+        "outputs": [
+            {"name": "a"},
+            {"name": "b", "parameters": {"binary_data": false}},
+            {"name": "c", "parameters": {"binary_data": true}}
+        ],
+        "parameters": {"binary_data_output": true}
+    });
+    let request = parse_binary_output_request_value(&overridden, "m", None)
+        .unwrap()
+        .expect("the top-level flag enables the feature");
+    assert!(request.binary_outputs.is_none());
+    assert_eq!(request.force_json_outputs, vec!["b".to_string()]);
+
+    // An opt-out without a usable name cannot match an output, so it neither
+    // forces JSON nor errors.
+    let unnamed_opt_out = json!({
+        "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
+        "outputs": [{"parameters": {"binary_data": false}}],
+        "parameters": {"binary_data_output": true}
+    });
+    let request = parse_binary_output_request_value(&unnamed_opt_out, "m", None)
+        .unwrap()
+        .expect("the top-level flag alone enables the feature");
+    assert!(request.force_json_outputs.is_empty());
 
     let none = json!({
         "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
@@ -449,12 +501,59 @@ fn per_output_binary_selection_keeps_the_documented_shapes() {
 }
 
 #[test]
+fn top_level_binary_output_honors_a_per_output_json_override() {
+    let request = json!({
+        "id": "r1",
+        "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
+        "outputs": [
+            {"name": "as_binary"},
+            {"name": "keep_json", "parameters": {"binary_data": false}}
+        ],
+        "parameters": {"binary_data_output": true}
+    });
+    let req = parse_binary_output_request_value(&request, "m", None)
+        .unwrap()
+        .expect("top-level flag enables the feature");
+
+    let value = json!({
+        "outputs": [
+            {"name": "as_binary", "shape": [1], "datatype": "UINT8", "data": [7]},
+            {"name": "keep_json", "shape": [1], "datatype": "FP32", "data": [0.5]}
+        ]
+    });
+    let response = encode_binary_output(&value, &req, 200, ProtocolHeaders::default()).unwrap();
+    let head_len: usize = response
+        .headers
+        .get(INFERENCE_HEADER_CONTENT_LENGTH)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ProtocolBody::Bytes { bytes, .. } = response.body else {
+        panic!("expected bytes body");
+    };
+    let head: Value = serde_json::from_slice(&bytes[..head_len]).unwrap();
+
+    assert!(head["outputs"][0].get("data").is_none());
+    assert_eq!(
+        head["outputs"][0]["parameters"]["binary_data_size"],
+        json!(1)
+    );
+    assert_eq!(head["outputs"][1]["data"], json!([0.5]));
+    assert!(head["outputs"][1]
+        .get("parameters")
+        .and_then(|p| p.get("binary_data_size"))
+        .is_none());
+    assert_eq!(&bytes[head_len..], &[7]);
+}
+
+#[test]
 fn binary_output_preserves_worker_top_level_fields() {
     let req = BinaryOutputRequest {
         id: Some("r1".to_string()),
         model_name: "m".to_string(),
         model_version: Some("1".to_string()),
         binary_outputs: None,
+        force_json_outputs: Vec::new(),
     };
     let value = json!({
         "model_name": "worker-model",
