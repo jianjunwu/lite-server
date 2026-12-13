@@ -104,10 +104,11 @@ pub(super) async fn startup_tmp_cleanup(
             if name.starts_with(".tmp-upload-") || name.starts_with(".tmp-unpack-") {
                 continue; // handled by sweep_staging_dirs above
             }
-            // The registry snapshot is written tmp-then-rename (cache.rs);
-            // a crash between the two leaves the tmp file forever. It is
-            // write-transient — any age is residue.
-            if name == crate::registry::cache::SNAPSHOT_TMP_FILENAME {
+            // The registry snapshot is written tmp-then-rename (cache.rs),
+            // one unique tmp name per save; a crash between write and rename
+            // leaves that file forever. It is write-transient — any age is
+            // residue. The legacy fixed name is swept too.
+            if crate::registry::cache::is_snapshot_tmp_name(&name) {
                 if is_file(&path).await && tokio::fs::remove_file(&path).await.is_ok() {
                     removed += 1;
                     info!(path = %path.display(), "startup cleanup: removed registry snapshot tmp residue");
@@ -473,16 +474,23 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
 
-    /// The registry snapshot is written tmp-then-rename (cache.rs); a
-    /// crash between the two leaves the tmp file forever. The name is
-    /// write-transient — the sweep removes it regardless of age.
+    /// The registry snapshot is written tmp-then-rename (cache.rs) with a
+    /// per-save unique tmp name; a crash between the two leaves the tmp file
+    /// forever. The name is write-transient — the sweep removes it regardless
+    /// of age, and still recognizes the legacy fixed name from older releases.
     #[tokio::test]
     async fn removes_registry_snapshot_tmp_residue_regardless_of_age() {
         let repo = unique_tmp("regtmp");
         tokio::fs::create_dir_all(&repo).await.unwrap();
-        let tmp_file = repo.join(crate::registry::cache::SNAPSHOT_TMP_FILENAME);
-        // A FRESH file: age must not matter for the write-transient name.
-        tokio::fs::write(&tmp_file, "{}").await.unwrap();
+        let legacy_file = repo.join(crate::registry::cache::SNAPSHOT_TMP_FILENAME);
+        let unique_file = repo.join(format!(
+            "{}{}",
+            crate::registry::cache::SNAPSHOT_TMP_PREFIX,
+            uuid::Uuid::new_v4()
+        ));
+        // FRESH files: age must not matter for the write-transient names.
+        tokio::fs::write(&legacy_file, "{}").await.unwrap();
+        tokio::fs::write(&unique_file, "{}").await.unwrap();
 
         let (removed, _) = startup_tmp_cleanup(
             &repo,
@@ -491,8 +499,12 @@ mod tests {
             DEFAULT_MAX_AGE,
         )
         .await;
-        assert_eq!(removed, 1, "fresh registry tmp residue must be removed");
-        assert!(!tmp_file.exists());
+        assert_eq!(
+            removed, 2,
+            "fresh registry tmp residue (legacy + unique) must be removed"
+        );
+        assert!(!legacy_file.exists());
+        assert!(!unique_file.exists());
 
         let _ = tokio::fs::remove_dir_all(&repo).await;
     }
