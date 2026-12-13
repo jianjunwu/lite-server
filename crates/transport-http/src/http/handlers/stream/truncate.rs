@@ -217,7 +217,10 @@ mod tests {
     fn ws_deadline_maps_to_deadline_error_frame() {
         let error = Truncation::Deadline.ws_error();
         assert!(matches!(error, AppError::InferenceTimeout(_)));
-        assert_eq!(Truncation::Deadline.close_reason(), StreamCloseReason::Deadline);
+        assert_eq!(
+            Truncation::Deadline.close_reason(),
+            StreamCloseReason::Deadline
+        );
 
         let text = ws_text(ws_coded_error_frame(error.error_code(), &error.to_string()));
         assert!(
@@ -297,7 +300,10 @@ mod tests {
             !text.contains("unread-chunk"),
             "the event that missed its send must not appear: {text}"
         );
-        assert!(closed, "the terminal error frame must be followed by a Close");
+        assert!(
+            closed,
+            "the terminal error frame must be followed by a Close"
+        );
     }
 
     #[test]

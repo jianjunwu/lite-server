@@ -5882,5 +5882,4 @@ mod tests {
         wait_for(|| counter.get() >= before + 1.0, "ws early 5xx").await;
         let _ = ws.close(None).await;
     }
-
 }

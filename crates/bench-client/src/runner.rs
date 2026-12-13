@@ -886,10 +886,9 @@ mod tests {
         // failure would grow without bound for the whole run.
         let target = MockTarget::default();
         let failures = 150_u64;
-        *target.errors.lock().unwrap_or_else(PoisonError::into_inner) =
-            (0..failures)
-                .map(|index| RequestError::Unknown(format!("boom {index}")))
-                .collect();
+        *target.errors.lock().unwrap_or_else(PoisonError::into_inner) = (0..failures)
+            .map(|index| RequestError::Unknown(format!("boom {index}")))
+            .collect();
 
         let result = run_one_spec(
             RunSpec {

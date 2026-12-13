@@ -848,7 +848,11 @@ mod tests {
             Err(status) => status,
             Ok(_) => panic!("send-side idle must end with Err(Status): {items:?}"),
         };
-        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "items: {items:?}");
+        assert_eq!(
+            status.code(),
+            tonic::Code::DeadlineExceeded,
+            "items: {items:?}"
+        );
         assert!(
             status.message().contains("stream closed: idle timeout"),
             "items: {items:?}"

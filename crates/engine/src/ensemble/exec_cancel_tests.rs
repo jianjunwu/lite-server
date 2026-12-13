@@ -23,8 +23,7 @@ async fn aborting_chain_root_aborts_blocked_consumers() {
     }
 
     let dropped = Arc::new(AtomicBool::new(false));
-    let mut consumers: tokio::task::JoinSet<Result<(), AppError>> =
-        tokio::task::JoinSet::new();
+    let mut consumers: tokio::task::JoinSet<Result<(), AppError>> = tokio::task::JoinSet::new();
     let flag = dropped.clone();
     consumers.spawn(async move {
         let _guard = DropFlag(flag);

@@ -117,7 +117,10 @@ async fn make_service(
     (svc, worker)
 }
 
-async fn open_stream(svc: &GrpcService, model: &str) -> ReceiverStream<Result<pb::StreamChunk, Status>> {
+async fn open_stream(
+    svc: &GrpcService,
+    model: &str,
+) -> ReceiverStream<Result<pb::StreamChunk, Status>> {
     let mut version = String::new();
     let mut request_id = String::new();
     svc.stream_infer_impl(
@@ -152,7 +155,8 @@ async fn drain(
 async fn send_side_idle_ends_stream_with_deadline_status() {
     let model = "grpc_send_idle";
     let endpoint = metric_test_endpoint(model);
-    let (svc, _worker) = make_service(model, endpoint, Some(Duration::from_millis(100)), None).await;
+    let (svc, _worker) =
+        make_service(model, endpoint, Some(Duration::from_millis(100)), None).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let stream = open_stream(&svc, model).await;
@@ -212,7 +216,12 @@ impl ProtocolCodec for EndChunkCodec {
         ClientProtocol::Native
     }
 
-    fn detect(&self, _path: &str, _headers: &ProtocolHeaders, _body: &[u8]) -> Option<ClientProtocol> {
+    fn detect(
+        &self,
+        _path: &str,
+        _headers: &ProtocolHeaders,
+        _body: &[u8],
+    ) -> Option<ClientProtocol> {
         None
     }
 
@@ -220,11 +229,7 @@ impl ProtocolCodec for EndChunkCodec {
         Vec::new()
     }
 
-    fn decode(
-        &self,
-        _body: Bytes,
-        _meta: EnvelopeMeta,
-    ) -> Result<InferEnvelope, CanonicalError> {
+    fn decode(&self, _body: Bytes, _meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
         unreachable!("stream tests never decode")
     }
 
