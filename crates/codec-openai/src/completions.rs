@@ -46,10 +46,13 @@ pub fn parse_completion_request(body: &[u8]) -> Result<CompletionRequest, Canoni
         }
     }
     if let Some(tokens) = object.get("max_tokens") {
-        if tokens
-            .as_u64()
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .is_none()
+        // Null is the explicit "no limit" form and means the same as absent;
+        // chat and completions must agree on it.
+        if !tokens.is_null()
+            && tokens
+                .as_u64()
+                .and_then(|tokens| u32::try_from(tokens).ok())
+                .is_none()
         {
             return Err(invalid_param(
                 Some("max_tokens"),

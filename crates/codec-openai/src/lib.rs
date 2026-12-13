@@ -596,6 +596,43 @@ mod tests {
     }
 
     #[test]
+    fn null_optional_fields_behave_like_absent_across_endpoints() {
+        // Completions: null max_tokens is the no-limit default, not a 400.
+        let request =
+            parse_completion_request(br#"{"model":"m","prompt":"hi","max_tokens":null}"#).unwrap();
+        assert_eq!(request.max_tokens, None);
+
+        // Embeddings: null encoding_format means the float default. The field
+        // is flattened into `extra`; it stays verbatim but no longer rejects.
+        let request =
+            parse_embedding_request(br#"{"model":"m","input":"a","encoding_format":null}"#)
+                .unwrap();
+        assert_eq!(request.extra.get("encoding_format"), Some(&Value::Null));
+
+        // Chat already treats null token limits as absent.
+        let request = parse_chat_request(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":null,"max_completion_tokens":null}"#,
+        )
+        .unwrap();
+        assert_eq!(request.max_tokens, None);
+
+        // The omitted forms still yield the same defaults.
+        let request = parse_completion_request(br#"{"model":"m","prompt":"hi"}"#).unwrap();
+        assert_eq!(request.max_tokens, None);
+        let request = parse_embedding_request(br#"{"model":"m","input":"a"}"#).unwrap();
+        assert!(request.extra.get("encoding_format").is_none());
+
+        // Non-null invalid values stay rejected on every endpoint.
+        assert!(
+            parse_completion_request(br#"{"model":"m","prompt":"hi","max_tokens":-1}"#).is_err()
+        );
+        assert!(
+            parse_embedding_request(br#"{"model":"m","input":"a","encoding_format":"hex"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn parser_never_panics_on_truncated_or_mutated_input() {
         let bodies: &[&[u8]] = &[
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"tools":[{"type":"function","function":{"name":"f"}}]}"#,
