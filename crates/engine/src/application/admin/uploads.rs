@@ -13,8 +13,8 @@ use tracing::warn;
 const OP_LOCK_PRUNE_THRESHOLD: usize = 256;
 
 /// Per-(model, version) mutex serializing directory-level mutations:
-/// the upload commit path's exists-check + commit + artifact housekeeping on
-/// one side, version deletion's unload + removal on the other. The map values
+/// the upload path's exists-check + commit + artifact housekeeping + auto-load
+/// on one side, version deletion's unload + removal on the other. The map values
 /// are `Weak`, so a version that stops being mutated does not pin its mutex:
 /// released entries are swept once the map crosses `OP_LOCK_PRUNE_THRESHOLD`.
 /// Upgrade and install happen under the entry's shard lock, so a caller never
@@ -87,6 +87,39 @@ pub async fn version_op_lock(model: &str, version: &str) -> Arc<tokio::sync::Mut
     version_op_lock_in(version_op_locks(), model, version)
 }
 
+/// Test-only interleaving points for the upload/delete race tests. Compiled
+/// only for unit tests (`cfg(test)`), so no production path can block here.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::OnceLock;
+    use tokio::sync::Notify;
+
+    pub(crate) struct AutoLoadGate {
+        model: String,
+        /// Signalled once auto-load has been reached and the caller holds the
+        /// version lock.
+        pub(crate) entered: Notify,
+        /// Awaited before auto-load proceeds; the test releases it explicitly.
+        pub(crate) release: Notify,
+    }
+
+    static AUTO_LOAD_GATE: OnceLock<AutoLoadGate> = OnceLock::new();
+
+    /// Install (or return) the gate for `model`. Other models are unaffected.
+    pub(crate) fn install_auto_load_gate(model: &str) -> &'static AutoLoadGate {
+        AUTO_LOAD_GATE.get_or_init(|| AutoLoadGate {
+            model: model.to_string(),
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    /// The installed gate when it targets `model`, else `None`.
+    pub(crate) fn auto_load_gate(model: &str) -> Option<&'static AutoLoadGate> {
+        AUTO_LOAD_GATE.get().filter(|gate| gate.model == model)
+    }
+}
+
 /// Auto-load an uploaded version (shared by both upload endpoints and the
 /// gRPC UploadModel RPC). Returns the load error detail (None when not
 /// requested or on success).
@@ -99,6 +132,13 @@ impl AdminUseCase {
     ) -> Option<String> {
         if !auto_load {
             return None;
+        }
+        // Test-only interleaving point: lets the race regression test hold the
+        // auto-load here while a concurrent delete attempts the same version.
+        #[cfg(test)]
+        if let Some(gate) = test_hooks::auto_load_gate(model_name) {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         let load_dir = self.repo_path.join(model_name).join(version);
         let config_path = load_dir.join("config.yaml");
@@ -386,18 +426,18 @@ impl AdminUseCase {
         }
 
         // Overwrite guard + commit under the op locks. Lock order: the model
-        // READ guard first (held to the end of the function, across the
-        // auto-load below), then the version mutex — delete_model_core holds
-        // the model WRITE guard across unload + directory removal, so a
-        // whole-model delete cannot interleave between "version committed"
-        // and "model loaded" and resurrect the model on disk + registry.
+        // READ guard first, then the version mutex (never the reverse).
+        // delete_model_core holds the model WRITE guard across unload +
+        // directory removal, and delete_version_impl holds the same version
+        // mutex across unload + removal; both are excluded until the
+        // auto-load below has registered the version.
         // Without force, committing onto an existing version directory is
         // refused — the committed content is someone's truth, never silently
         // clobbered.
         let model_lock = model_op_lock(model_name);
         let _model_guard = model_lock.read().await;
         let version_lock = version_op_lock(model_name, &effective_version).await;
-        let version_guard = version_lock.lock().await;
+        let _version_guard = version_lock.lock().await;
 
         if !force
             && self
@@ -454,14 +494,14 @@ impl AdminUseCase {
                 .await;
         }
 
-        // Artifact retention and the drift patch above stay INSIDE the version
-        // lock: delete_version_impl removes exactly those artifacts under the
-        // same lock, so a delete can never slip between commit and housekeeping
-        // and leave an orphan .lma that would resurrect the version on restart.
-        // Auto-load runs outside the version lock but still under the model
-        // read guard — delete_model_core cannot interleave here either.
-        drop(version_guard);
-
+        // Artifact retention, the drift patch, AND auto-load all stay INSIDE
+        // the version lock: delete_version_impl removes exactly those
+        // artifacts and the version directory under the same lock, so it
+        // cannot slip between commit and housekeeping (leaving an orphan .lma
+        // that resurrects the version on restart) or observe the version as
+        // unloaded before the auto-load has registered it (loading from a
+        // deleted directory, or reporting a delete that raced the load).
+        // Holding the lock across the load serializes the two operations.
         let load_error = self
             .auto_load_uploaded(model_name, &effective_version, load)
             .await;
@@ -788,7 +828,15 @@ impl Drop for StagingGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access_control::AccessControl;
+    use crate::callback::{CallbackRunner, Protocol};
+    use crate::config::{CliOverrides, Config};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     struct TempDir(PathBuf);
 
@@ -955,6 +1003,125 @@ mod tests {
         assert!(
             len <= OP_LOCK_PRUNE_THRESHOLD * 2,
             "released version op locks accumulated: {len} entries"
+        );
+    }
+
+    fn use_case(repo: PathBuf) -> AdminUseCase {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue,
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        AdminUseCase::new(
+            registry,
+            worker_manager,
+            Config::default(),
+            repo,
+            CliOverrides::default(),
+            Arc::new(AtomicBool::new(false)),
+            callback_runner,
+        )
+    }
+
+    /// A delete of the same version must not run while the upload's auto-load
+    /// is still in flight. Before the fix, `finalize_upload` released the
+    /// per-version lock before auto-loading, so the delete saw the version as
+    /// unloaded, removed its directory, and reported success while the
+    /// auto-load went on to load from a deleted directory.
+    ///
+    /// The upload is parked inside `auto_load_uploaded` (via the test gate)
+    /// with the version lock in whatever scope the implementation gives it;
+    /// the delete is then started and must remain blocked for the duration of
+    /// the gate. An invalid `config.yaml` makes the load fail without spawning
+    /// a worker, so the lock is still held across a real failure path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_version_cannot_interleave_with_upload_auto_load() {
+        let repo = TempDir::new("auto-load-race");
+        let staging = TempDir::new("auto-load-race-staging");
+        let model = format!("race-model-{}", uuid::Uuid::new_v4());
+        let version = "1";
+
+        // Raw (non-.lma) version upload: commit_staging moves `staging/1/`
+        // into `repo/<model>/1/`.
+        let staged_dir = staging.path().join(version);
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let model_file = staged_dir.join("model.py");
+        std::fs::write(&model_file, b"x = 1").unwrap();
+        std::fs::write(
+            staged_dir.join("config.yaml"),
+            b"model_paths: [unterminated\n",
+        )
+        .unwrap();
+
+        let gate = super::test_hooks::install_auto_load_gate(&model);
+        let uc = use_case(repo.path().to_path_buf());
+        let staged = vec![StagedUploadFile {
+            name: "model.py".to_string(),
+            path: model_file,
+            is_lma: false,
+        }];
+
+        let upload = tokio::spawn({
+            let uc = uc.clone();
+            let staging = staging.path().to_path_buf();
+            let model = model.clone();
+            async move {
+                uc.finalize_upload(&model, &staging, &staged, Some(version), true, false)
+                    .await
+            }
+        });
+
+        // The version is committed and auto-load has been reached while the
+        // per-version lock is (once fixed) still held.
+        gate.entered.notified().await;
+
+        let delete = tokio::spawn({
+            let uc = uc.clone();
+            let model = model.clone();
+            async move {
+                uc.delete_version(
+                    &AccessControl::default(),
+                    None,
+                    Protocol::Http,
+                    &model,
+                    version,
+                    true,
+                )
+                .await
+            }
+        });
+
+        // The delete must stay blocked on the version lock for the whole time
+        // the auto-load is parked.
+        let completed_while_loading = tokio::time::timeout(Duration::from_millis(500), async {
+            while !delete.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            !completed_while_loading,
+            "delete_version ran to completion while the upload auto-load was in flight; \
+             the per-version lock must be held across auto_load_uploaded"
+        );
+
+        gate.release.notify_one();
+
+        let outcome = upload.await.unwrap().unwrap();
+        assert!(
+            outcome.load_error.is_some(),
+            "the invalid config.yaml must surface a load error"
+        );
+        delete.await.unwrap().unwrap();
+        assert!(
+            !repo.path().join(&model).join(version).exists(),
+            "delete_version must remove the version after the auto-load finishes"
         );
     }
 }

@@ -95,10 +95,13 @@ impl AdminUseCase {
 
         // Serialize against concurrent uploads of the same version:
         // finalize_upload holds this lock across its exists-check + commit +
-        // artifact housekeeping. The guard must cover the WHOLE impl — unload,
-        // directory removal, artifact/swap-backup cleanup — not just the
-        // remove_dir_all: an upload committing mid-delete would otherwise
-        // leave a live worker running on a swapped-out directory.
+        // artifact housekeeping + auto-load. The guard must cover the WHOLE
+        // impl — unload, directory removal, artifact/swap-backup cleanup — not
+        // just the remove_dir_all: an upload committing mid-delete would
+        // otherwise leave a live worker running on a swapped-out directory,
+        // and a delete running mid-auto-load would remove the directory before
+        // the version was registered (or unload a version the load had just
+        // brought up).
         let version_lock = version_op_lock(model_name, version).await;
         let _version_guard = version_lock.lock().await;
 
