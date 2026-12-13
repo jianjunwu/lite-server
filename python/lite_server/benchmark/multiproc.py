@@ -22,7 +22,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from lite_server.benchmark.benchmark import MIN_SAMPLES_BASE, BenchmarkResult
+from lite_server.benchmark.benchmark import (
+    MAX_STORED_ERRORS,
+    MIN_SAMPLES_BASE,
+    BenchmarkResult,
+)
 
 # Collection poll tick for run_benchmark_children: bounds both the
 # hard-crash detection latency and the deadline overshoot.
@@ -335,7 +339,12 @@ def merge_child_results(
         merged.failed += r.failed
         merged.latencies.extend(r.latencies)
         merged.send_times_ns.extend(r.send_times_ns)
-        merged.errors.extend(r.errors)
+        # The merged result honors the same error cap as a single process;
+        # anything beyond it is counted in errors_truncated.
+        room = max(MAX_STORED_ERRORS - len(merged.errors), 0)
+        kept = r.errors[:room]
+        merged.errors.extend(kept)
+        merged.errors_truncated += r.errors_truncated + len(r.errors) - len(kept)
         merged.drained_in_grace += r.drained_in_grace
         merged.dropped_inflight += r.dropped_inflight
         for kind, count in r.error_kinds.items():
