@@ -821,7 +821,7 @@ impl WorkerZmqClient {
     ///
     /// A momentarily full command queue does not drop the fail-fast signal:
     /// delivery is deferred on a detached task (bounded by
-    /// [`FAIL_ALL_DELIVERY_TIMEOUT`]). A closed queue, or one still full at
+    /// `FAIL_ALL_DELIVERY_TIMEOUT`). A closed queue, or one still full at
     /// that bound, falls back to the caller's timeout path with a warning.
     pub fn fail_all(&self, reason: &str) {
         let cmd = ZmqCommand::FailAll {

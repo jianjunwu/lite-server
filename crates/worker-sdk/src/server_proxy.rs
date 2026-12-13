@@ -154,9 +154,9 @@ impl ServerProxy {
 
     /// Override the worker credential resolved for loopback calls.
     ///
-    /// Production uses [`WorkerTokenSource::Environment`] (the core's
-    /// per-worker variable, read per call); this builder lets tests pin a
-    /// value, or force `None` so the ambient environment cannot leak in.
+    /// Production reads [`WORKER_TOKEN_ENV`] (the core's per-worker variable)
+    /// on every call; this builder lets tests pin a value, or force `None` so
+    /// the ambient environment cannot leak in.
     #[must_use]
     pub fn with_worker_token(mut self, token: Option<String>) -> Self {
         self.worker_token = WorkerTokenSource::Fixed(token.filter(|t| !t.is_empty()));

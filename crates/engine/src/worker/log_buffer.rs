@@ -1,13 +1,12 @@
 //! Bounded, read-only worker log view.
 //!
 //! Both Python and Rust-native workers write diagnostics to stderr; the engine
-//! captures that stream in `worker::process` and re-emits every line through
-//! [`super::process`]. This module keeps a small in-memory tail of those lines
-//! so an operator can read recent worker output without shell access to the
-//! host.
+//! captures that stream in `worker::process` and re-emits every line there.
+//! This module keeps a small in-memory tail of those lines so an operator can
+//! read recent worker output without shell access to the host.
 //!
 //! Memory is bounded twice over: each `(model, version, worker_id)` keeps at
-//! most [`RING_CAPACITY`] lines, and the process keeps at most [`MAX_KEYS`]
+//! most `RING_CAPACITY` lines, and the process keeps at most `MAX_KEYS`
 //! distinct rings. Once the key cap is reached new workers are ignored (with a
 //! single warning) rather than growing memory without limit.
 
