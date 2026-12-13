@@ -25,6 +25,11 @@ pub fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
 /// literals, so a bare configured `::1` became `::1:8080` and aborted startup.
 /// Parse the host as an IP first (stripping optional brackets) so both `::1`
 /// and `[::1]` work; a non-IP host is a configuration error, not a DNS lookup.
+///
+/// # Errors
+///
+/// Returns a configuration message naming the host when it is not an IP
+/// address; hostnames are deliberately not resolved here.
 pub fn bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
     let host = host.trim();
     let host = host
