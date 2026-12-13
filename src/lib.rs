@@ -377,11 +377,11 @@ mod serve_slot {
     impl Drop for ServeSlotGuard {
         fn drop(&mut self) {
             // Recover from a poisoned mutex (mirrors ShutdownState) so a panic
-            // does not wedge the slot permanently.
-            if let Ok(mut slot) = slot().lock() {
-                if slot.as_ref().is_some_and(|claim| claim.token == self.token) {
-                    *slot = None;
-                }
+            // while the slot was held does not wedge every later serve()
+            // behind a claim that can never be cleared.
+            let mut slot = slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|claim| claim.token == self.token) {
+                *slot = None;
             }
         }
     }
@@ -415,6 +415,40 @@ mod serve_slot_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *slot = None;
+        drop(slot);
+        // A test deliberately poisons the mutex; clear the flag so it cannot
+        // leak into the next test in this group.
+        super::serve_slot::slot().clear_poison();
+    }
+
+    #[test]
+    #[serial_test::serial(serve_slot)]
+    fn drop_recovers_a_poisoned_slot_and_clears_the_claim() {
+        reset();
+        let (tx, _rx) = oneshot::channel();
+        let guard = ServeSlotGuard::claim(tx).expect("claim");
+
+        // Poison the process-global slot mutex: the helper thread panics
+        // while holding the lock, exactly the failure Drop must survive.
+        let poisoned = std::thread::spawn(|| {
+            let _held = super::serve_slot::slot().lock().expect("lock");
+            panic!("poison the serve slot");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the helper thread must panic");
+        assert!(
+            super::serve_slot::slot().is_poisoned(),
+            "precondition: the slot mutex is poisoned"
+        );
+
+        // Dropping the guard must recover the poisoned lock and clear the
+        // matching claim, or every later serve() reports "already running".
+        drop(guard);
+        let (after, _rx_after) = oneshot::channel();
+        assert!(
+            ServeSlotGuard::claim(after).is_some(),
+            "a guard dropped after poisoning must release the slot"
+        );
     }
 
     #[test]
