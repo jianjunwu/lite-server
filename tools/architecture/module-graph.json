@@ -843,6 +843,10 @@
     ],
     [
       "server",
+      "net"
+    ],
+    [
+      "server",
       "preflight"
     ],
     [
@@ -1044,6 +1048,10 @@
     [
       "transport_grpc::grpc",
       "transport_grpc::metrics"
+    ],
+    [
+      "transport_grpc::grpc",
+      "transport_grpc::net"
     ],
     [
       "transport_grpc::grpc",
