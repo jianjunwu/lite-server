@@ -7,12 +7,18 @@ are `v0.9.0-rc0`, `v0.9.0-rc1`, and `v0.9.0-rc2`.
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-13
+
 ### Added
 
 - Chinese mirrors for [docs/observability.md](docs/observability.md) and
   [docs/protocol.md](docs/protocol.md).
 - `tools/check_workspace.py` now fails when the `miraserver` version in
   `uv.lock` drifts from `Cargo.toml` / `pyproject.toml`.
+- Rust worker SDK: `BackendError::server_error` declares an author-owned 500
+  (`server_error` wire type) whose detail reaches the caller, matching
+  Python's `InternalServerError` (plain `internal` stays a sanitized
+  unexpected-failure origin).
 
 ### Changed
 
