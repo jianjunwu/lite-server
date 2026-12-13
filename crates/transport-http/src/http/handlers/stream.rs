@@ -731,7 +731,7 @@ async fn sse_infer_entry_impl(
     // request that sets the binary_data_output flag gets a 400 (both conditions
     // checked so the native format cannot collide); binary streaming stays on
     // the WS/h2 bidi protocols.
-    if crate::http::kserve::request_binary_output_flag(&body) {
+    if crate::http::kserve::request_binary_output_flag(&body)? {
         return Err(AppError::Validation(
             "SSE streaming cannot return binary_data_output; binary streaming uses WS/h2 bidi"
                 .to_string(),

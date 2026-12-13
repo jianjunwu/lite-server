@@ -79,28 +79,48 @@ impl client_protocol::ProtocolCodec for KserveCodec {
     }
 
     fn decode(&self, body: Bytes, meta: EnvelopeMeta) -> Result<InferEnvelope, CanonicalError> {
-        let header_len = meta
-            .headers
-            .get(INFERENCE_HEADER_CONTENT_LENGTH)
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let (head, tail) = if header_len > 0 && header_len <= body.len() {
-            let head = body.slice(..header_len);
-            let tail = body.slice(header_len..);
-            let total = validate_triton_binary_head(&head)
-                .map_err(|message| invalid_request("invalid_triton_binary_head", message))?;
-            if total as usize != tail.len() {
-                return Err(invalid_request(
-                    "invalid_triton_binary_head",
-                    format!(
-                        "binary_data_size sum {total} does not match binary tail length {}",
-                        tail.len()
-                    ),
-                ));
+        // Three states, not two: no IHCL (or IHCL=0) is a plain JSON fallback,
+        // while a present-but-unparseable or oversized IHCL is a malformed
+        // Triton container and must be a 400 rather than a silent fallback.
+        let header_len = match meta.headers.get(INFERENCE_HEADER_CONTENT_LENGTH) {
+            None => None,
+            Some(raw) => {
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    invalid_request(
+                        "invalid_inference_header_content_length",
+                        format!("invalid inference-header-content-length: {raw}"),
+                    )
+                })?;
+                (parsed > 0).then_some(parsed)
             }
-            (head, Some(tail))
-        } else {
-            (body, None)
+        };
+        let (head, tail) = match header_len {
+            None => (body, None),
+            Some(header_len) if header_len <= body.len() => {
+                let head = body.slice(..header_len);
+                let tail = body.slice(header_len..);
+                let total = validate_triton_binary_head(&head)
+                    .map_err(|message| invalid_request("invalid_triton_binary_head", message))?;
+                if !tail_len_matches(total, tail.len()) {
+                    return Err(invalid_request(
+                        "invalid_triton_binary_head",
+                        format!(
+                            "binary_data_size sum {total} does not match binary tail length {}",
+                            tail.len()
+                        ),
+                    ));
+                }
+                (head, Some(tail))
+            }
+            Some(header_len) => {
+                return Err(invalid_request(
+                    "invalid_inference_header_content_length",
+                    format!(
+                        "inference-header-content-length {header_len} exceeds body length {}",
+                        body.len()
+                    ),
+                ))
+            }
         };
         Ok(InferEnvelope::new(
             meta,
@@ -331,6 +351,15 @@ pub fn validate_triton_binary_head(json_head: &[u8]) -> Result<u64, String> {
     Ok(total)
 }
 
+/// Compare the declared binary tail byte count with the actual slice length.
+///
+/// The declared sum is a `u64`; narrowing it with `as usize` truncates on
+/// 32-bit targets and lets `2^32 + len` masquerade as `len`. Converting the
+/// slice length upward instead fails closed on every target.
+pub fn tail_len_matches(total: u64, len: usize) -> bool {
+    u64::try_from(len).is_ok_and(|len| len == total)
+}
+
 // ===== binary_data_output response feature =====
 
 /// A `binary_data_output` request.
@@ -347,22 +376,30 @@ pub struct BinaryOutputRequest {
 
 /// Parse the `binary_data_output` feature from a KServe JSON head.
 ///
-/// Returns `None` for a raw body, a non-envelope shape, or when no flag is
-/// set — the double envelope check keeps LiteServer's own schema out.
+/// Returns `Ok(None)` for a raw body, a non-envelope shape, or when no flag is
+/// set — the double envelope check keeps LiteServer's own schema out. Returns
+/// `CodecError::Invalid` for a malformed per-output `binary_data` selection.
+///
+/// # Errors
+///
+/// Returns [`CodecError::Invalid`] when an output declares a non-boolean
+/// `parameters.binary_data` or selects binary output without a usable `name`.
 pub fn parse_binary_output_request_head(
     json_head: Option<&[u8]>,
     model_name: &str,
     model_version: Option<String>,
-) -> Option<BinaryOutputRequest> {
-    let json_head = json_head?;
+) -> Result<Option<BinaryOutputRequest>, CodecError> {
+    let Some(json_head) = json_head else {
+        return Ok(None);
+    };
     if !KSERVE_CODEC.detect_body(json_head) {
-        return None;
+        return Ok(None);
     }
     let Ok(v) = serde_json::from_slice::<Value>(json_head) else {
-        return None;
+        return Ok(None);
     };
     if !is_kserve_envelope(&v) {
-        return None;
+        return Ok(None);
     }
     parse_binary_output_request_value(&v, model_name, model_version)
 }
@@ -388,40 +425,60 @@ pub fn is_kserve_envelope(value: &Value) -> bool {
 /// value-level entry point lets the unary adapter read scheduling parameters
 /// and binary-output flags from one JSON parse instead of decoding the head
 /// twice on every request.
+///
+/// # Errors
+///
+/// Returns [`CodecError::Invalid`] when an output declares a non-boolean
+/// `parameters.binary_data` or selects binary output without a usable `name`.
 pub fn parse_binary_output_request_value(
     v: &Value,
     model_name: &str,
     model_version: Option<String>,
-) -> Option<BinaryOutputRequest> {
+) -> Result<Option<BinaryOutputRequest>, CodecError> {
     let top_flag = v
         .get("parameters")
         .and_then(|p| p.get("binary_data_output"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let per_output: Vec<String> = v
-        .get("outputs")
-        .and_then(Value::as_array)
-        .map(|outputs| {
-            outputs
-                .iter()
-                .filter_map(|output| {
-                    let name = output.get("name")?.as_str()?;
-                    let binary = output.get("parameters")?.get("binary_data")?.as_bool()?;
-                    binary.then(|| name.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut per_output = Vec::new();
+    if let Some(outputs) = v.get("outputs").and_then(Value::as_array) {
+        for (index, output) in outputs.iter().enumerate() {
+            let Some(selection) = output.get("parameters").and_then(|p| p.get("binary_data"))
+            else {
+                continue;
+            };
+            // A truthy-looking non-boolean must not be read as false: the
+            // client would receive JSON while believing it asked for binary.
+            let binary = selection.as_bool().ok_or_else(|| {
+                CodecError::invalid(format!(
+                    "outputs[{index}].parameters.binary_data must be a boolean"
+                ))
+            })?;
+            if !binary {
+                continue;
+            }
+            let name = output
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    CodecError::invalid(format!(
+                        "outputs[{index}] requests binary_data but has no usable name"
+                    ))
+                })?;
+            per_output.push(name.to_string());
+        }
+    }
     if !top_flag && per_output.is_empty() {
-        return None;
+        return Ok(None);
     }
     let id = v.get("id").and_then(Value::as_str).map(String::from);
-    Some(BinaryOutputRequest {
+    Ok(Some(BinaryOutputRequest {
         id,
         model_name: model_name.to_string(),
         model_version,
         binary_outputs: if top_flag { None } else { Some(per_output) },
-    })
+    }))
 }
 
 /// Encode a KServe JSON envelope into the binary-tensor response shape.
@@ -497,13 +554,18 @@ pub fn encode_binary_output(
         new_outputs.push(new_out);
     }
 
-    let mut head = serde_json::Map::new();
-    head.insert("model_name".into(), json!(req.model_name));
+    // Preserve every worker-authored top-level field (`parameters`, custom
+    // keys, worker-side metadata); only `outputs` is rewritten. Request
+    // identity fields are filled in when the worker omitted them.
+    let mut head = value.as_object().cloned().unwrap_or_default();
+    head.entry("model_name")
+        .or_insert_with(|| json!(req.model_name));
     if let Some(version) = &req.model_version {
-        head.insert("model_version".into(), json!(version));
+        head.entry("model_version")
+            .or_insert_with(|| json!(version));
     }
     if let Some(id) = &req.id {
-        head.insert("id".into(), json!(id));
+        head.entry("id").or_insert_with(|| json!(id));
     }
     head.insert("outputs".into(), json!(new_outputs));
     let head_bytes = serde_json::to_vec(&Value::Object(head)).map_err(CodecError::Serialization)?;
@@ -553,7 +615,7 @@ pub fn encode_value(datatype: &str, v: &Value) -> Result<Vec<u8>, CodecError> {
         "FP16" => Ok(f64_to_f16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
         "FP32" => Ok(float_of(v)?.to_le_bytes().to_vec()),
         "FP64" => Ok(float_of64(v)?.to_le_bytes().to_vec()),
-        "BF16" => Ok(f64_to_bf16_bits(float_of(v)?.into()).to_le_bytes().to_vec()),
+        "BF16" => Ok(f64_to_bf16_bits(float_of64(v)?).to_le_bytes().to_vec()),
         "BYTES" => {
             let s = v.as_str().ok_or_else(|| {
                 CodecError::invalid(
@@ -695,16 +757,63 @@ pub fn f64_to_f16_bits(v: f64) -> u16 {
     sign | (((new_exp as u16) << 10) | hm as u16)
 }
 
-/// f64 → BF16 bits (round-to-nearest-even, via f32 rounding).
+/// f64 → BF16 bits (round-to-nearest-even, single rounding from the f64 bit
+/// pattern; mirroring the FP16 path).
+///
+/// Routing through `f32` first would round twice: a value just above a BF16
+/// tie can round *onto* the tie in `f32`, after which BF16 rounds it the
+/// wrong way. Full-precision mantissa rounding avoids that.
 pub fn f64_to_bf16_bits(v: f64) -> u16 {
-    let bits = (v as f32).to_bits();
-    let round = (bits >> 16) & 1;
-    let sticky = bits & 0xFFFF;
-    let mut out = bits >> 16;
-    if round == 1 && (sticky != 0 || out & 1 == 1) {
-        out += 1;
+    let bits = v.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0xF_FFFF_FFFF_FFFF;
+    if exp == 0x7FF {
+        // inf / nan → bf16 inf / quiet nan (the quiet bit is mantissa bit 6).
+        let mant_q = if mant != 0 { 0x40 } else { 0 };
+        return sign | 0x7F80 | mant_q;
     }
-    out as u16
+    if exp == 0 {
+        // f64 denormals are far below the smallest bf16 subnormal → ±0.
+        return sign;
+    }
+    let new_exp = exp - 1023 + 127;
+    if new_exp >= 0xFF {
+        return sign | 0x7F80; // overflow → inf
+    }
+    if new_exp <= 0 {
+        // bf16 subnormal: RNE at 2^-133 granularity. The implicit 1 bit shifts
+        // to a nonzero position only while the shift stays below the 53-bit
+        // significand width.
+        let shift = 46 - new_exp;
+        if shift >= 54 {
+            return sign;
+        }
+        let m = (mant | 0x10_0000_0000_0000) as u128; // implicit 1
+        let shift = shift as u32;
+        let round = (m >> (shift - 1)) & 1;
+        let sticky = if shift >= 2 {
+            m & ((1u128 << (shift - 1)) - 1)
+        } else {
+            0
+        };
+        let mut hm = (m >> shift) as u32;
+        if round == 1 && (sticky != 0 || hm & 1 == 1) {
+            hm += 1;
+        }
+        return sign | hm as u16;
+    }
+    // normal: truncate the mantissa to 7 bits + RNE
+    let hm = (mant >> 45) as u32;
+    let round = (mant >> 44) & 1;
+    let sticky = mant & ((1 << 44) - 1);
+    if round == 1 && (sticky != 0 || hm & 1 == 1) {
+        if hm + 1 == 0x80 {
+            return sign | (((new_exp + 1) as u16) << 7);
+        }
+        return sign | (((new_exp as u16) << 7) | (hm + 1) as u16);
+    }
+    sign | (((new_exp as u16) << 7) | hm as u16)
 }
 
 /// Neutral KServe SSE framing: full JSON per chunk, no `[DONE]` (Triton
@@ -741,213 +850,4 @@ impl StreamCodec for KserveStreamCodec {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use client_protocol::ProtocolCodec;
-
-    #[test]
-    fn envelope_probe_requires_complete_inputs() {
-        assert!(
-            KSERVE_CODEC.detect_body(br#"{"inputs":[{"name":"x","shape":[1],"datatype":"FP32"}]}"#)
-        );
-        assert!(!KSERVE_CODEC.detect_body(br#"{"inputs":[]}"#));
-        assert!(!KSERVE_CODEC.detect_body(br#"{"inputs":[{"name":"x","shape":[1]}]}"#));
-        assert!(!KSERVE_CODEC.detect_body(br#"{"input":21}"#));
-        assert!(!KSERVE_CODEC.detect_body(b"not-json"));
-    }
-
-    #[test]
-    fn value_envelope_probe_matches_the_byte_probe() {
-        for head in [
-            &br#"{"inputs":[{"name":"x","shape":[1],"datatype":"FP32"}]}"#[..],
-            &br#"{"inputs":[]}"#[..],
-            &br#"{"inputs":[{"name":"x","shape":[1]}]}"#[..],
-            &br#"{"inputs":[{"name":null,"shape":[1],"datatype":"FP32"}]}"#[..],
-            &br#"{"inputs":[{"name":"x","shape":null,"datatype":"FP32"}]}"#[..],
-            &br#"{"input":21}"#[..],
-        ] {
-            let value: Value = serde_json::from_slice(head).unwrap();
-            assert_eq!(
-                is_kserve_envelope(&value),
-                KSERVE_CODEC.detect_body(head),
-                "value probe must match byte probe for {head:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn triton_head_validation_matches_the_extractor_contract() {
-        let ok = br#"{"inputs":[
-            {"name":"a","parameters":{"binary_data_size":2}},
-            {"name":"b","data":[1]},
-            {"name":"c","parameters":{"binary_data_size":3}}
-        ]}"#;
-        assert_eq!(triton_binary_tail_sum(ok).unwrap(), 5);
-
-        let no_data = br#"{"inputs":[{"name":"a"}]}"#;
-        assert_eq!(
-            triton_binary_tail_sum(no_data).unwrap_err(),
-            "input must declare data or binary_data_size"
-        );
-
-        let unnamed = br#"{"inputs":[{"parameters":{"binary_data_size":2}}]}"#;
-        assert_eq!(
-            triton_binary_tail_sum(unnamed).unwrap_err(),
-            "input with binary_data_size must declare name"
-        );
-
-        let duplicate = br#"{"inputs":[
-            {"name":"a","parameters":{"binary_data_size":1}},
-            {"name":"a","parameters":{"binary_data_size":1}}
-        ]}"#;
-        assert!(triton_binary_tail_sum(duplicate)
-            .unwrap_err()
-            .contains("duplicate"));
-    }
-
-    #[test]
-    fn triton_head_dedupes_every_named_input_and_rejects_ambiguous_entries() {
-        // Data-only inputs bypassed the binary-size check and slipped through
-        // duplicates; the name set now spans every input.
-        let duplicate_data_only = br#"{"inputs":[
-            {"name":"a","data":[1]},
-            {"name":"a","data":[2]}
-        ]}"#;
-        assert!(triton_binary_tail_sum(duplicate_data_only)
-            .unwrap_err()
-            .contains("duplicate"));
-
-        // A sized input and a data-only input may not share a name either.
-        let duplicate_mixed = br#"{"inputs":[
-            {"name":"a","parameters":{"binary_data_size":1}},
-            {"name":"a","data":[1]}
-        ]}"#;
-        assert!(triton_binary_tail_sum(duplicate_mixed)
-            .unwrap_err()
-            .contains("duplicate"));
-
-        // `data` and `binary_data_size` on one input are mutually exclusive.
-        let both = br#"{"inputs":[
-            {"name":"a","data":[1],"parameters":{"binary_data_size":1}}
-        ]}"#;
-        assert!(triton_binary_tail_sum(both).unwrap_err().contains("both"));
-    }
-
-    #[test]
-    fn decode_splits_the_binary_tail_without_copying() {
-        let head = br#"{"inputs":[{"name":"a","parameters":{"binary_data_size":2}}]}"#;
-        let mut headers = ProtocolHeaders::default();
-        headers.insert(INFERENCE_HEADER_CONTENT_LENGTH, head.len().to_string());
-        let mut body = head.to_vec();
-        body.extend_from_slice(b"hi");
-        let body = Bytes::from(body);
-
-        let envelope = KSERVE_CODEC
-            .decode(
-                body.clone(),
-                EnvelopeMeta {
-                    headers,
-                    ..EnvelopeMeta::default()
-                },
-            )
-            .unwrap();
-        let EnvelopePayload::Kserve(kserve) = envelope.payload else {
-            panic!("expected kserve payload");
-        };
-        assert_eq!(kserve.head, Bytes::from_static(head));
-        assert_eq!(kserve.tail.as_deref(), Some(b"hi".as_slice()));
-    }
-
-    #[test]
-    fn checked_u32_len_accepts_the_maximum_and_rejects_overflow() {
-        assert_eq!(checked_u32_len(u32::MAX as usize).unwrap(), u32::MAX);
-        let err = checked_u32_len(u32::MAX as usize + 1).unwrap_err();
-        match err {
-            CodecError::Invalid(message) => {
-                assert!(message.contains("u32"), "unexpected message: {message}");
-            }
-            other => panic!("expected an invalid error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn bytes_encoding_keeps_the_little_endian_length_prefix() {
-        assert_eq!(
-            encode_value("BYTES", &json!("hi")).unwrap(),
-            vec![2, 0, 0, 0, b'h', b'i']
-        );
-    }
-
-    #[test]
-    fn binary_output_encodes_head_and_tail() {
-        let req = BinaryOutputRequest {
-            id: Some("r1".to_string()),
-            model_name: "m".to_string(),
-            model_version: Some("1".to_string()),
-            binary_outputs: None,
-        };
-        let value = json!({
-            "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
-            "outputs": [
-                {"name": "y", "shape": [2], "datatype": "INT32", "data": [1, 2]}
-            ]
-        });
-        let response = encode_binary_output(&value, &req, 200, ProtocolHeaders::default()).unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(
-            response.media_type.as_deref(),
-            Some("application/octet-stream")
-        );
-        let head_len: usize = response
-            .headers
-            .get(INFERENCE_HEADER_CONTENT_LENGTH)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let ProtocolBody::Bytes { bytes, .. } = response.body else {
-            panic!("expected bytes body");
-        };
-        assert_eq!(bytes.len(), head_len + 8);
-        let head: Value = serde_json::from_slice(&bytes[..head_len]).unwrap();
-        assert_eq!(head["model_name"], "m");
-        assert_eq!(head["model_version"], "1");
-        assert_eq!(head["id"], "r1");
-        assert!(head["outputs"][0].get("data").is_none());
-        assert_eq!(
-            head["outputs"][0]["parameters"]["binary_data_size"],
-            json!(8)
-        );
-        assert_eq!(&bytes[head_len..], &[1, 0, 0, 0, 2, 0, 0, 0]);
-    }
-
-    #[test]
-    fn binary_output_by_name_leaves_other_outputs_json() {
-        let req = BinaryOutputRequest {
-            id: None,
-            model_name: "m".to_string(),
-            model_version: None,
-            binary_outputs: Some(vec!["a".to_string()]),
-        };
-        let value = json!({
-            "inputs": [{"name": "x", "shape": [1], "datatype": "FP32"}],
-            "outputs": [
-                {"name": "a", "shape": [1], "datatype": "UINT8", "data": [7]},
-                {"name": "b", "shape": [1], "datatype": "FP32", "data": [0.5]}
-            ]
-        });
-        let response = encode_binary_output(&value, &req, 200, ProtocolHeaders::default()).unwrap();
-        let head_len: usize = response
-            .headers
-            .get(INFERENCE_HEADER_CONTENT_LENGTH)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let ProtocolBody::Bytes { bytes, .. } = response.body else {
-            panic!("expected bytes body");
-        };
-        let head: Value = serde_json::from_slice(&bytes[..head_len]).unwrap();
-        assert!(head["outputs"][0].get("data").is_none());
-        assert_eq!(head["outputs"][1]["data"], json!([0.5]));
-        assert_eq!(&bytes[head_len..], &[7]);
-    }
-}
+mod tests;

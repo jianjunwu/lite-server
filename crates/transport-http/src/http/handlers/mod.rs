@@ -244,7 +244,7 @@ where
                 let total = crate::protocol::kserve_codec::triton_binary_tail_sum(&bytes[..n])
                     .map_err(|message| pe(protocol, AppError::InvalidRequestBody(message)))?;
                 let tail_len = bytes.len() - n;
-                if total as usize != tail_len {
+                if !crate::protocol::kserve_codec::tail_len_matches(total, tail_len) {
                     return Err(pe(
                         protocol,
                         AppError::InvalidRequestBody(format!(

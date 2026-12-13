@@ -22,7 +22,8 @@ fn build_infer_envelope_sets_sequence_flags_only_for_kserve() {
         "1",
         Some(true),
         Some(false),
-    );
+    )
+    .expect("empty registry uses the transport fallback");
     assert_eq!(kserve.meta.sequence_start, Some(true));
     assert_eq!(kserve.meta.sequence_end, Some(false));
 
@@ -40,13 +41,47 @@ fn build_infer_envelope_sets_sequence_flags_only_for_kserve() {
             "1",
             Some(true),
             Some(false),
-        );
+        )
+        .expect("empty registry uses the transport fallback");
         assert_eq!(
             envelope.meta.sequence_start, None,
             "{protocol:?} envelopes never carry sequence flags"
         );
         assert_eq!(envelope.meta.sequence_end, None);
     }
+}
+
+/// A registered codec's decode rejection must propagate instead of yielding a
+/// fallback (default) envelope. The HTTP extractor normally rejects the same
+/// body earlier; this exercises the builder's own contract.
+#[test]
+fn build_infer_envelope_propagates_a_registered_codec_error() {
+    let mut registry = crate::application::ir::CodecRegistry::new();
+    registry.register(Box::new(crate::protocol::kserve_codec::KSERVE_CODEC));
+
+    let head = br#"{"inputs":[{"name":"a","parameters":{"binary_data_size":2}}]}"#;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::http::handlers::INFERENCE_HEADER_CONTENT_LENGTH,
+        axum::http::HeaderValue::from_str(&head.len().to_string()).unwrap(),
+    );
+    // Declares a 2-byte tail but carries none: the codec rejects the body.
+    let body = RequestBody::Json(bytes::Bytes::from_static(head));
+
+    let error = build_infer_envelope(
+        &registry,
+        crate::protocol::ApiProtocol::Kserve,
+        &body,
+        &headers,
+        "/v2/models/m/infer",
+        "m",
+        "1",
+        None,
+        None,
+    )
+    .expect_err("decode rejection must surface");
+    assert_eq!(error.status().as_u16(), 400);
+    assert!(error.message().contains("binary_data_size"));
 }
 
 

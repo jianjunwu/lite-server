@@ -37,95 +37,8 @@ pub(crate) fn client_protocol(
     }
 }
 
-/// Build the protocol envelope from the transport-classified body.
-///
-/// Native and KServe payloads stay byte-resident (the IR is a view, not a
-/// copy). OpenAI bodies are decoded into the typed chat shape; richer OpenAI
-/// endpoints keep non-semantic fields in `extra`. The Triton sequence
-/// lifecycle flags are populated ONLY for the KServe protocol — native and
-/// OpenAI envelopes always carry `None` there.
-// allow: the envelope builder is the single assembly site for the codec
-// inputs; the sequence flags ride along only on this KServe ingress.
-#[allow(clippy::too_many_arguments)]
-fn build_infer_envelope(
-    registry: &crate::application::ir::CodecRegistry,
-    protocol: crate::protocol::ApiProtocol,
-    body: &RequestBody,
-    headers: &HeaderMap,
-    path: &str,
-    model: &str,
-    version: &str,
-    sequence_start: Option<bool>,
-    sequence_end: Option<bool>,
-) -> crate::application::ir::InferEnvelope {
-    use crate::application::ir::{
-        ChatRequest, ClientProtocol, EnvelopeMeta, EnvelopePayload, InferEnvelope, KserveEnvelope,
-        NativeEnvelope, ProtocolHeaders,
-    };
-    let protocol = client_protocol(protocol);
-    let (sequence_start, sequence_end) = match protocol {
-        ClientProtocol::Kserve => (sequence_start, sequence_end),
-        _ => (None, None),
-    };
-    let meta = EnvelopeMeta {
-        path: path.to_string(),
-        protocol,
-        model: Some(model.to_string()),
-        version: Some(version.to_string()),
-        stream: false,
-        deadline_unix_ns: None,
-        headers: ProtocolHeaders::new(headers.iter().filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.as_str().to_string(), v.to_string()))
-        })),
-        sequence_start,
-        sequence_end,
-    };
-    // The registry owns decode for every registered protocol. The fallbacks
-    // below only keep the "request paths never panic" rule for a codec that
-    // rejected a body the extractor already accepted.
-    if let Some(codec) = registry.get(protocol) {
-        if let Ok(envelope) = codec.decode(body.bytes(), meta.clone()) {
-            return envelope;
-        }
-    }
-    let payload = match protocol {
-        ClientProtocol::Native => EnvelopePayload::Native(NativeEnvelope {
-            payload: body.bytes(),
-            content_type: body.content_type(),
-        }),
-        ClientProtocol::Kserve => {
-            let bytes = body.bytes();
-            let tail = body.json_head_len().map(|head_len| bytes.slice(head_len..));
-            EnvelopePayload::Kserve(KserveEnvelope {
-                head: match body.json_head_len() {
-                    Some(head_len) => bytes.slice(..head_len),
-                    None => bytes,
-                },
-                tail,
-            })
-        }
-        ClientProtocol::OpenAi => {
-            let bytes = body.bytes();
-            if meta.path.ends_with("chat/completions") {
-                EnvelopePayload::OpenAiChat(
-                    serde_json::from_slice::<ChatRequest>(&bytes).unwrap_or_default(),
-                )
-            } else if meta.path.ends_with("/completions") {
-                EnvelopePayload::OpenAiCompletion(
-                    serde_json::from_slice(&bytes).unwrap_or_default(),
-                )
-            } else if meta.path.ends_with("/embeddings") {
-                EnvelopePayload::OpenAiEmbedding(serde_json::from_slice(&bytes).unwrap_or_default())
-            } else {
-                EnvelopePayload::OpenAiChat(ChatRequest::default())
-            }
-        }
-    };
-    InferEnvelope::new(meta, payload)
-}
+mod envelope;
+pub(crate) use envelope::build_infer_envelope;
 
 /// Shared RequestBody → EnsembleValue translation for the ensemble dispatch
 /// (unary + SSE/OpenAI/decoupled endpoints — thin wire adaptation, the DAG
@@ -341,12 +254,17 @@ pub async fn run_infer(
     // response conversion is armed; and the Triton sequence markers are
     // carried to the envelope meta.
     let preparation =
-        prepare_unary_request(protocol, &body, &mut headers, &model_name, version.clone());
+        prepare_unary_request(protocol, &body, &mut headers, &model_name, version.clone())
+            .map_err(|error| ProtocolError {
+                error: AppError::from(error),
+                protocol,
+            })?
+            .unwrap_or_default();
     let crate::http::kserve::UnaryPreparation {
         binary_output,
         sequence_start,
         sequence_end,
-    } = preparation.unwrap_or_default();
+    } = preparation;
     let resp = do_infer(
         state,
         model_name,
@@ -528,6 +446,24 @@ async fn do_infer(
             return Err(e);
         }
 
+        // A codec rejection is a client error, not a default envelope; the
+        // HTTP extractor pre-validates the same conditions, so this is the
+        // defense-in-depth path for other callers and future codecs.
+        let envelope = build_infer_envelope(
+            &state.protocols,
+            protocol,
+            &body,
+            &headers,
+            openai_endpoint
+                .map(|endpoint| endpoint.path())
+                .unwrap_or(route.as_str()),
+            &model_name,
+            &resolved_version,
+            sequence_start,
+            sequence_end,
+        )
+        .map_err(crate::http::handlers::openai_compact::validation_app_error)?;
+
         // Resolve the request once, after model/version resolution and the auth
         // and rate-limit decisions. Everything downstream reads this value; no
         // stage patches it.
@@ -542,19 +478,7 @@ async fn do_infer(
                 crate::validation::version_id(&resolved_version)?,
                 crate::validation::route_id(&route)?,
                 mv.config,
-                build_infer_envelope(
-                    &state.protocols,
-                    protocol,
-                    &body,
-                    &headers,
-                    openai_endpoint
-                        .map(|endpoint| endpoint.path())
-                        .unwrap_or(route.as_str()),
-                    &model_name,
-                    &resolved_version,
-                    sequence_start,
-                    sequence_end,
-                ),
+                envelope,
             )
             .ensemble(mv.model_type == ModelType::Ensemble)
             .capabilities(mv.capabilities.unwrap_or_default())
