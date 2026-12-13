@@ -1,9 +1,7 @@
 //! Worker process management: child spawn/monitor/respawn, endpoint
 //! construction, and stderr capture/classification for crash diagnostics.
 
-use super::handshake::{
-    await_ready, exited_before_ready_message, line_too_long_message, ReadyOutcome,
-};
+use super::handshake::{exited_before_ready_message, line_too_long_message, ReadyOutcome};
 use super::hooks::{execute_hook, policies_from_config};
 use super::launch::{
     ensure_supported_backend, python_launch_spec, rust_launch_spec, PythonWorkerParams,
@@ -95,7 +93,10 @@ use tracing::{error, info, warn};
 // Respawn liveness/capability guards (kept in a child module so this file
 // stays under the size ratchet).
 mod respawn_guard;
-use respawn_guard::{is_retryable_respawn_error, respawn_retry_delay};
+use respawn_guard::{is_retryable_respawn_error, respawn_retry_delay, respawn_slot_is_live};
+
+#[cfg(test)]
+mod respawn_tests;
 
 // ===== stderr capture (crash diagnostics) =====
 
@@ -759,9 +760,11 @@ impl WorkerManager {
     /// Schedule a bounded retry after a failed replacement start.
     ///
     /// Runs on the serial respawn listener, so the wait must not block it:
-    /// the re-send happens from a detached task. The resend is skipped when
-    /// the slot regained a live process in the meantime (another recovery
-    /// path won the race), so a retry can never kill a healthy replacement.
+    /// the re-send happens from a detached task. The resend is skipped only
+    /// when the slot has a live process in the meantime — the registry names
+    /// its pid and the manager still tracks its record — so a retry can never
+    /// kill a healthy replacement, while a stale record left by a crash or a
+    /// pre-removal failure cannot suppress the retry.
     async fn schedule_respawn_retry(self: &Arc<Self>, signal: &RespawnSignal, err: &AppError) {
         let slot = (
             signal.model_name.clone(),
@@ -820,15 +823,11 @@ impl WorkerManager {
                 // Unloaded while the retry slept: no slot left to recover.
                 return;
             }
-            let key = model_version_key(&model_name, &version);
-            let slot_live = wm
-                .workers
-                .read()
-                .await
-                .get(&key)
-                .map(|procs| procs.iter().any(|p| p.worker_id == worker_id))
-                .unwrap_or(false);
-            if slot_live {
+            // Liveness is a process fact, never mere map presence: the crash
+            // monitor clears the registry pid but leaves the dead
+            // `WorkerProcess` record behind, so a retry that trusted the map
+            // would swallow itself and strand the slot.
+            if respawn_slot_is_live(&wm, &model_name, &version, worker_id).await {
                 wm.respawn_retries
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1100,7 +1099,7 @@ impl WorkerManager {
                 let status = self.derive_spawn_failure_status(model_name, version, worker_id);
                 self.set_version_status(model_name, version, status);
             })?;
-        let stderr = child
+        let mut stderr = child
             .take_stderr()
             .ok_or_else(|| AppError::Internal("worker stderr not piped".to_string()))
             .inspect_err(|_| {
@@ -1108,40 +1107,27 @@ impl WorkerManager {
                 self.set_version_status(model_name, version, status);
             })?;
 
-        // Wait for "ready" signal
+        // Wait for "ready" signal. The helper races the server shutdown
+        // token (so a respawn from the detached retry task cannot hold a
+        // child starting while the server exits) and kills/reaps the child
+        // on every failure path.
         let mut reader = BufReader::new(stdout);
         let mut ready_line: Vec<u8> = Vec::new();
         let context = format!("worker {worker_id} for {model_name} v{version}");
-        let outcome =
-            match await_ready(&mut reader, &mut ready_line, spec.startup_timeout, &context).await {
-                Ok(outcome) => outcome,
-                Err(AppError::InferenceTimeout(_)) => {
-                    let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                    self.set_version_status(model_name, version, status);
-                    // A replacement that hangs before ready leaves no trace in the
-                    // server log: its stderr is not streamed until the handshake
-                    // succeeds. Kill it first (so the pipe reaches EOF instead of
-                    // waiting out the drain deadline), retain the bounded stderr
-                    // tail, and attach it to the timeout so the operator can see
-                    // where the start got stuck.
-                    let _ = child.start_kill();
-                    let _ = timeout(
-                        Duration::from_secs_f32(model_config.worker_kill_timeout),
-                        child.wait(),
-                    )
-                    .await;
-                    let stderr_tail = drain_worker_stderr(stderr, &self.server_tunables).await;
-                    return Err(AppError::InferenceTimeout(startup_timeout_message(
-                        &stderr_tail,
-                        &String::from_utf8_lossy(&ready_line),
-                    )));
-                }
-                Err(e) => {
-                    let status = self.derive_spawn_failure_status(model_name, version, worker_id);
-                    self.set_version_status(model_name, version, status);
-                    return Err(e);
-                }
-            };
+        let outcome = respawn_guard::await_respawn_ready(
+            self,
+            &mut child,
+            &mut reader,
+            &mut ready_line,
+            &mut stderr,
+            model_name,
+            version,
+            worker_id,
+            spec.startup_timeout,
+            model_config.worker_kill_timeout,
+            &self.server_tunables,
+        )
+        .await?;
         let startup = match outcome {
             ReadyOutcome::Ready(startup) => startup,
             other => {
@@ -1581,7 +1567,7 @@ mod tests {
 
     // ===== Guard tests (stale-stop replay) =====
 
-    fn proc_with_done_rx(done_rx: Option<oneshot::Receiver<()>>) -> WorkerProcess {
+    pub(super) fn proc_with_done_rx(done_rx: Option<oneshot::Receiver<()>>) -> WorkerProcess {
         WorkerProcess {
             worker_id: 0,
             endpoint: String::new(),

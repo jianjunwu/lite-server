@@ -1,12 +1,15 @@
 //! Guards applied to a respawn signal before it may mutate version state:
 //! target liveness, route registration, and capability narrowing.
 
+use super::super::handshake::{await_ready, ReadyOutcome};
+use super::super::win_job::SupervisedChild;
 use super::{WorkerManager, RESPAWN_RETRY_BASE_DELAY};
 use crate::error::AppError;
 use crate::inference_queue::{model_version_key, RespawnSignal};
 use crate::registry::types::VersionStatus;
 use crate::worker::protocol::RouteDecl;
 use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncRead};
 
 /// May a respawn still touch this version? A signal can wait behind the
 /// serial listener (or a crash backoff) while the version is torn down; only
@@ -36,6 +39,114 @@ pub(super) fn intersect_respawn_capabilities(
     replacement: crate::domain::CapabilitySet,
 ) -> crate::domain::CapabilitySet {
     current.map_or(replacement, |current| current.intersection(&replacement))
+}
+
+/// True when the slot still has a live process, derived from process facts
+/// rather than map presence alone.
+///
+/// A `WorkerProcess` record can outlive its process: the crash monitor clears
+/// the registry pid but leaves the record behind, and a retryable respawn
+/// failure can return before the record is removed. Map presence alone would
+/// then mistake a dead slot for a recovered one and drop the retry, stranding
+/// the slot until an operator reloads the model. Both facts must therefore
+/// agree: the registry names a pid (`mark_worker_stopped` clears it on crash,
+/// `replace_worker` sets it only after a replacement handshakes) and the
+/// manager still tracks a process record (removed on teardown and before a
+/// spawn attempt). A pid left over from a failed replacement still fails the
+/// record half, so the retry is re-sent instead of staying suppressed.
+pub(super) async fn respawn_slot_is_live(
+    wm: &WorkerManager,
+    model_name: &str,
+    version: &str,
+    worker_id: u32,
+) -> bool {
+    let registry_pid = wm.registry.get(model_name, Some(version)).and_then(|mv| {
+        mv.workers
+            .iter()
+            .find(|w| w.worker_id.as_u32() == worker_id)
+            .and_then(|w| w.pid)
+    });
+    if registry_pid.is_none() {
+        return false;
+    }
+    let key = model_version_key(model_name, version);
+    wm.workers
+        .read()
+        .await
+        .get(&key)
+        .is_some_and(|procs| procs.iter().any(|p| p.worker_id == worker_id))
+}
+
+/// Wait for the replacement's ready line, racing the server shutdown token.
+///
+/// Mirrors the load path: shutdown outraces `startup_timeout`, so a respawn
+/// running from the detached retry task cannot keep a child starting while
+/// the server exits, and the hard-exit paths cannot rely on process teardown
+/// to reap it. The child is killed and reaped here. Every failure derives the
+/// slot's status from the facts at failure time; `Internal` is not retryable,
+/// so shutdown never schedules another attempt.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn await_respawn_ready<R, S>(
+    wm: &WorkerManager,
+    child: &mut SupervisedChild,
+    reader: &mut R,
+    ready_line: &mut Vec<u8>,
+    stderr: &mut S,
+    model_name: &str,
+    version: &str,
+    worker_id: u32,
+    startup_timeout: Duration,
+    worker_kill_timeout: f32,
+    tunables: &crate::config::ServerTunables,
+) -> Result<ReadyOutcome, AppError>
+where
+    R: AsyncBufRead + Unpin,
+    S: AsyncRead + Unpin,
+{
+    let context = format!("worker {worker_id} for {model_name} v{version}");
+    let outcome = tokio::select! {
+        _ = wm.shutdown_token.cancelled() => {
+            let status = wm.derive_spawn_failure_status(model_name, version, worker_id);
+            wm.set_version_status(model_name, version, status);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(
+                Duration::from_secs_f32(worker_kill_timeout),
+                child.wait(),
+            )
+            .await;
+            return Err(AppError::Internal(format!(
+                "respawn of {context} cancelled: server shutting down"
+            )));
+        }
+        result = await_ready(reader, ready_line, startup_timeout, &context) => result,
+    };
+    match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(AppError::InferenceTimeout(_)) => {
+            let status = wm.derive_spawn_failure_status(model_name, version, worker_id);
+            wm.set_version_status(model_name, version, status);
+            // A replacement that hangs before ready leaves no trace in the
+            // server log: its stderr is not streamed until the handshake
+            // succeeds. Kill it first (so the pipe reaches EOF instead of
+            // waiting out the drain deadline), retain the bounded stderr
+            // tail, and attach it to the timeout so the operator can see
+            // where the start got stuck.
+            let _ = child.start_kill();
+            let _ =
+                tokio::time::timeout(Duration::from_secs_f32(worker_kill_timeout), child.wait())
+                    .await;
+            let stderr_tail = super::drain_worker_stderr(&mut *stderr, tunables).await;
+            Err(AppError::InferenceTimeout(super::startup_timeout_message(
+                &stderr_tail,
+                &String::from_utf8_lossy(ready_line),
+            )))
+        }
+        Err(e) => {
+            let status = wm.derive_spawn_failure_status(model_name, version, worker_id);
+            wm.set_version_status(model_name, version, status);
+            Err(e)
+        }
+    }
 }
 
 /// True when the respawn may proceed; false when the target was torn down
