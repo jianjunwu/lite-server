@@ -14,7 +14,7 @@
 use crate::access_control::{AccessControl, EndpointClass};
 use crate::callback::Protocol;
 use crate::client_ip::{extract_client_ip, merge_xff, TrustedNetworks};
-use crate::request_context::{fresh_request_id, RequestContext, RequestId};
+use crate::request_context::{fresh_request_id, header_value_ci, RequestContext, RequestId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -173,16 +173,15 @@ pub(crate) fn finalize_context(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| RequestId::try_new(s).ok());
     if metadata_request_id.is_none() {
-        if let Some(proto_id) = proto_headers
-            .get("x-client-request-id")
+        if let Some(proto_id) = header_value_ci(proto_headers, "x-client-request-id")
             .and_then(|s| RequestId::try_new(s).ok())
         {
             cx.request_id = proto_id;
         }
     }
     if cx.client_ip.is_empty() {
-        let xff = proto_headers.get("x-forwarded-for").map(String::as_str);
-        let x_real_ip = proto_headers.get("x-real-ip").map(String::as_str);
+        let xff = header_value_ci(proto_headers, "x-forwarded-for");
+        let x_real_ip = header_value_ci(proto_headers, "x-real-ip");
         cx.client_ip = extract_client_ip(xff, x_real_ip, remote_addr.map(|a| a.ip()), trusted)
             .map(|ip| ip.to_string())
             .unwrap_or_default();
@@ -352,6 +351,16 @@ mod tests {
     }
 
     #[test]
+    fn finalize_falls_back_to_proto_headers_request_id_case_insensitively() {
+        // The proto `headers` map is client-supplied and not normalized: a
+        // canonical-cased `X-Client-Request-Id` must still win over the
+        // pre-decode UUID.
+        let proto = headers_with(&[("X-Client-Request-Id", "from-headers")]);
+        let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
+        assert_eq!(cx.request_id.as_str(), "from-headers");
+    }
+
+    #[test]
     fn finalize_skips_invalid_metadata_value_then_uses_proto() {
         let md = md_with(&[("x-client-request-id", &"x".repeat(513))]);
         let proto = headers_with(&[("x-client-request-id", "from-headers")]);
@@ -393,6 +402,39 @@ mod tests {
         let proto = headers_with(&[("x-forwarded-for", "10.0.0.3")]);
         let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
         assert_eq!(cx.client_ip, "10.0.0.3");
+    }
+
+    #[test]
+    fn finalize_falls_back_to_proto_headers_client_ip_case_insensitively() {
+        // Canonical casing must be honored for both XFF and X-Real-IP.
+        let proto = headers_with(&[("X-Forwarded-For", "10.0.0.3")]);
+        let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
+        assert_eq!(cx.client_ip, "10.0.0.3");
+
+        let proto = headers_with(&[("X-Real-IP", "10.0.0.4")]);
+        let cx = finalize_context(None, &MetadataMap::new(), &proto, None, &[]);
+        assert_eq!(cx.client_ip, "10.0.0.4");
+    }
+
+    #[test]
+    fn finalize_canonical_proto_xff_keeps_peer_anchor_rules() {
+        // Case normalization must not weaken the fail-safe: an untrusted peer
+        // ignores canonical-cased XFF.
+        let proto = headers_with(&[("X-Forwarded-For", "10.0.0.99")]);
+        let cx = finalize_context(None, &MetadataMap::new(), &proto, addr("192.168.1.1"), &[]);
+        assert_eq!(cx.client_ip, "192.168.1.1");
+
+        // A peer anchor (trusted or not) decides before the client-settable
+        // proto map is consulted, so transport metadata stays authoritative.
+        let trusted = vec!["10.0.0.0/8".parse().unwrap()];
+        let cx = finalize_context(
+            None,
+            &MetadataMap::new(),
+            &proto,
+            addr("10.0.0.1"),
+            &trusted,
+        );
+        assert_eq!(cx.client_ip, "10.0.0.1");
     }
 
     #[test]

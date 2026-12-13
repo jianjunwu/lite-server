@@ -3,6 +3,7 @@
 
 use super::error::err;
 use crate::registry::ModelRegistry;
+use crate::request_context::header_value_ci;
 use std::collections::HashMap;
 use tonic::metadata::MetadataMap;
 use tonic::Status;
@@ -31,10 +32,9 @@ pub(super) fn canary_pin(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            proto_headers
-                .get("x-lite-version")
+            header_value_ci(proto_headers, "x-lite-version")
                 .filter(|s| !s.is_empty())
-                .cloned()
+                .map(str::to_string)
         });
     let Some(pin) = pin else { return Ok(None) };
     if !canary_override {
@@ -204,6 +204,19 @@ mod tests {
         let headers = HashMap::from([("x-lite-version".to_string(), "2".to_string())]);
         let pin = canary_pin(&reg, true, "m1", &MetadataMap::new(), &headers).unwrap();
         assert_eq!(pin.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn test_canary_pin_proto_headers_case_insensitive() {
+        let reg = bidi_test_registry();
+        let headers = HashMap::from([("X-Lite-Version".to_string(), "2".to_string())]);
+        let pin = canary_pin(&reg, true, "m1", &MetadataMap::new(), &headers).unwrap();
+        assert_eq!(pin.as_deref(), Some("2"));
+
+        // Metadata precedence is unchanged: a metadata pin still wins over a
+        // canonical-cased proto header.
+        let pin = canary_pin(&reg, true, "m1", &canary_metadata("1"), &headers).unwrap();
+        assert_eq!(pin.as_deref(), Some("1"));
     }
 
     #[test]
