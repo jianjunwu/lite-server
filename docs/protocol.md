@@ -432,6 +432,9 @@ class ChatModel(LitAPI):
   with no usage chunk. Clients must handle `[DONE]` whether or not a usage
   chunk precedes it.
 - **`stream: false`** → unary JSON (`chat.completion` shape).
+- Typed chat deltas and usage objects forward unknown fields (provider
+  extensions such as `reasoning_content`, `refusal`, `prompt_tokens_details`),
+  so vendor data survives both unary and streamed responses.
 - Error mapping (OpenAI semantics): 400 invalid_request_error (missing
   `model` / malformed body), 404 model_not_found (model does not exist),
   429/503 follow existing semantics.

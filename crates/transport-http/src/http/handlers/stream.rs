@@ -156,6 +156,7 @@ impl ChatStreamState {
             model: self.model.clone(),
             choices,
             usage,
+            extra: Default::default(),
         };
         serde_json::to_vec(&chunk).unwrap_or_default()
     }
@@ -169,10 +170,9 @@ impl ChatStreamState {
                 delta: crate::application::ir::ChatDelta {
                     role: Some("assistant".to_string()),
                     content: Some(String::new()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
-                finish_reason: None,
-                logprobs: None,
+                ..Default::default()
             }],
             None,
         )
@@ -218,7 +218,7 @@ impl ChatStreamState {
                     index: 0,
                     delta: crate::application::ir::ChatDelta::default(),
                     finish_reason: Some("stop".to_string()),
-                    logprobs: None,
+                    ..Default::default()
                 }],
                 None,
             ));

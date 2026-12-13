@@ -828,8 +828,10 @@ impl ChatBackend for EchoOpenAi {
                     delta,
                     finish_reason: finish.map(str::to_string),
                     logprobs: logprobs.clone(),
+                    extra: Default::default(),
                 }],
                 usage,
+                extra: Default::default(),
             })
         };
         let chunks = if has_tools(&request) {
@@ -844,6 +846,7 @@ impl ChatBackend for EchoOpenAi {
                             "type": "function",
                             "function": {"name": "lookup", "arguments": ""}
                         })]),
+                        extra: Default::default(),
                     },
                     None,
                     None,
@@ -856,6 +859,7 @@ impl ChatBackend for EchoOpenAi {
                             "index": 0,
                             "function": {"arguments": "{\"q\":\"hi\"}"}
                         })]),
+                        extra: Default::default(),
                     },
                     Some("tool_calls"),
                     Some(ChatUsage::new(1, 2)),
@@ -876,6 +880,7 @@ impl ChatBackend for EchoOpenAi {
                             role: None,
                             content: Some(content.to_string()),
                             tool_calls: None,
+                            extra: Default::default(),
                         },
                         (index == 1).then_some("stop"),
                         (index == 1).then(|| ChatUsage::new(1, 2)),

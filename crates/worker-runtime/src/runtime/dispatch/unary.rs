@@ -113,8 +113,8 @@ impl<B: Backend> RuntimeState<B> {
                             encode_with_usage(
                                 &ctx,
                                 &response,
-                                response.usage.map(|usage| usage.prompt_tokens),
-                                response.usage.map(|usage| usage.completion_tokens),
+                                response.usage.as_ref().map(|usage| usage.prompt_tokens),
+                                response.usage.as_ref().map(|usage| usage.completion_tokens),
                                 "chat",
                             )
                         }),
@@ -128,8 +128,8 @@ impl<B: Backend> RuntimeState<B> {
                                 encode_with_usage(
                                     &ctx,
                                     &response,
-                                    response.usage.map(|usage| usage.prompt_tokens),
-                                    response.usage.map(|usage| usage.completion_tokens),
+                                    response.usage.as_ref().map(|usage| usage.prompt_tokens),
+                                    response.usage.as_ref().map(|usage| usage.completion_tokens),
                                     "completion",
                                 )
                             }),
@@ -143,7 +143,7 @@ impl<B: Backend> RuntimeState<B> {
                                 encode_with_usage(
                                     &ctx,
                                     &response,
-                                    response.usage.map(|usage| usage.prompt_tokens),
+                                    response.usage.as_ref().map(|usage| usage.prompt_tokens),
                                     None,
                                     "embedding",
                                 )

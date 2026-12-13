@@ -36,6 +36,7 @@
 | M25 | 0.9.0 | Rust worker 作者 API 对齐 Python：`stream`→`stream_predict`、`bidi`→`bidi_stream`/`BidiStreamHandler`、`DecoupledSender`→`ResponseSender`、`ActiveSequence`→`CBSequence`、`RouteSpec`→`RouteDef`、`WorkerResponse.data`→`content`、`Headers::get_all`→`getlist`、`register`/`report`/`report_accelerator`→`*_metric(s)`；删除 `map_error`（`on_error` 返回 `Option<WorkerResponse>`）；`ctx.config` 为解析后的 YAML；模块迁至 Python 形状路径；protobuf/HTTP/gRPC schema 不变，但 Rust 404/503/501 的 wire 错误类型变化 |
 | M26 | 0.9.1 | Rust worker 作者 API：`decode_request`/`predict` 返回 `Result<StageOutcome<T>, BackendError>`（`Ok(x)` → `Ok(x.into())`）；`Early(WorkerResponse)` 跳过剩余阶段/钩子；`after_encode_response` 接收 `&mut RequestContext`，并在合并 ctx 响应头之前运行；protobuf/HTTP/gRPC schema 不变 |
 | M27 | 0.9.3 | Prometheus 指标前缀统一为 `liteserver_`（见下文 M27） |
+| M30 | 0.9.3 | Rust typed OpenAI 容器新增 flatten 的 `extra` 映射；`ChatUsage` 不再实现 `Copy`/`Eq`，`ChatUsage::new` 不再是 `const`（见下文 M30） |
 
 无 breaking 的阶段（无需动作）：P-MW、P-ENSEMBLE-GRPC、P-FLOW、P-DEADLINE、
 P-WARM（纯新增，默认值保持旧行为）。P-OAI 延后至 0.9（不在本版本范围内）。
@@ -970,3 +971,26 @@ Python 与 Rust SDK 两条路径上的 worker 自定义指标采用同一方案�
 
 **Wire 影响：** 无——HTTP、gRPC 与 protobuf 契约均不变，仅 Prometheus 序列名
 变化。
+
+## M30 — Typed OpenAI 扩展字段透传（0.9.3）
+
+typed OpenAI 容器不再丢弃厂商扩展字段。`ChatDelta`、`ChatUsage`、
+`ChatChunkChoice` 与 `ChatChunk` 新增 flatten 的 `extra: Map<String, Value>`
+（serde `#[serde(flatten)]`）；delta 的 `reasoning_content`、`refusal` 等字段
+与 usage 的 `prompt_tokens_details`、`completion_tokens_details` 现在能穿过
+typed 流式与非流式响应。Python 侧的 `ChatDelta`/`ChatUsage`/chunk dataclass
+也镜像该映射，默认空。
+
+由于 `ChatUsage` 内含 `Value` 映射，不再实现 `Copy`/`Eq`，且
+`ChatUsage::new` 不再是 `const`。Rust backend 作者需要：
+
+- 使用 `ChatUsage::new(...)` 或
+  `ChatUsage { .., ..Default::default() }` 构造；
+- 将依赖 `Copy` 的用法改为 `Clone`，依赖 `Eq` 的比较改为 `PartialEq` 或
+  逐字段比较。
+
+**影响人群：** 构造或复制这些 typed 容器的 Rust backend 作者；依赖扩展字段被
+丢弃的 typed OpenAI 客户端（现在会收到这些字段）。
+
+**Wire 影响：** 无——相关 JSON 键本就合法，本次只是停止在 typed 层丢弃它们。
+HTTP、gRPC 与 protobuf 契约均不变。

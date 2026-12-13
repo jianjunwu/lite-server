@@ -1132,18 +1132,18 @@ enum OpenAiStreamEnd {
 
 /// Exact token usage a typed OpenAI chunk may carry.
 trait ChunkUsage {
-    fn usage(&self) -> Option<worker_protocol::ChatUsage>;
+    fn usage(&self) -> Option<&worker_protocol::ChatUsage>;
 }
 
 impl ChunkUsage for worker_protocol::ChatChunk {
-    fn usage(&self) -> Option<worker_protocol::ChatUsage> {
-        self.usage
+    fn usage(&self) -> Option<&worker_protocol::ChatUsage> {
+        self.usage.as_ref()
     }
 }
 
 impl ChunkUsage for worker_protocol::CompletionChunk {
-    fn usage(&self) -> Option<worker_protocol::ChatUsage> {
-        self.usage
+    fn usage(&self) -> Option<&worker_protocol::ChatUsage> {
+        self.usage.as_ref()
     }
 }
 

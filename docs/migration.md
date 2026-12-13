@@ -40,6 +40,7 @@ config shapes and logs `warn` lines pointing at the M-entries below
 | M27 | 0.9.3 | Prometheus metric prefix unified on `liteserver_` (see M27 below) |
 | M28 | 0.9.3 | Worker protocol v3 adds the unary cancel control frame; custom workers must advertise v3 to receive it (see M28 below) |
 | M29 | 0.9.3 | Worker error frames carry `error_origin`; an unexpected model exception is sanitized and no longer retried or scored, and a model-authored error is retried only for the transient statuses (see M29 below) |
+| M30 | 0.9.3 | Rust typed OpenAI containers gain a flattened `extra` map; `ChatUsage` is no longer `Copy`/`Eq` and `ChatUsage::new` is no longer `const` (see M30 below) |
 
 Non-breaking phases (no action needed): P-MW, P-ENSEMBLE-GRPC, P-FLOW, P-DEADLINE,
 P-WARM (pure additions; defaults preserve prior behavior). P-OAI is deferred to 0.9
@@ -1165,3 +1166,28 @@ or batch failures, and deployments where deterministic model exceptions
 previously ejected workers after the configured streak.
 
 **Wire impact:** additive protobuf fields; no HTTP or gRPC schema change.
+
+## M30 — Typed OpenAI extension passthrough (0.9.3)
+
+The typed OpenAI containers now preserve provider extension fields instead of
+dropping them. `ChatDelta`, `ChatUsage`, `ChatChunkChoice`, and `ChatChunk`
+gain a flattened `extra: Map<String, Value>` (serde `#[serde(flatten)]`);
+unknown delta fields (`reasoning_content`, `refusal`, ...) and usage details
+(`prompt_tokens_details`, `completion_tokens_details`) now survive the typed
+stream and unary response. The Python `ChatDelta`/`ChatUsage`/chunk dataclasses
+mirror the map with an empty default.
+
+Because `ChatUsage` can no longer be `Copy`/`Eq` (the map owns `Value`), and
+`ChatUsage::new` is no longer `const`, Rust backend authors must:
+
+- construct it with `ChatUsage::new(...)` or
+  `ChatUsage { .., ..Default::default() }`;
+- replace `Copy` uses with `Clone` and `Eq` comparisons with `PartialEq` or
+  field-wise checks.
+
+**Who is affected:** Rust backend authors constructing or copying these typed
+containers; typed OpenAI clients that relied on extension fields being dropped
+(they now receive them).
+
+**Wire impact:** none — the JSON keys were already legal; this only stops the
+typed layer from discarding them. No HTTP, gRPC, or protobuf schema change.

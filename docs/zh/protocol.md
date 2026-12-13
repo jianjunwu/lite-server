@@ -398,6 +398,9 @@ class ChatModel(LitAPI):
   一个流可能在 `[DONE]` 后结束而没有 usage chunk。无论之前是否收到 usage
   chunk，客户端都必须处理 `[DONE]`。
 - **`stream: false`** → unary JSON（`chat.completion` 形状）。
+- 类型化 chat delta 与 usage 对象会透传未知字段（例如供应商扩展
+  `reasoning_content`、`refusal`、`prompt_tokens_details`），因此无论 unary
+  还是流式响应，供应商数据都会被保留。
 - 错误映射（OpenAI 语义）：400 invalid_request_error（缺少 `model` / 畸形
   body），404 model_not_found（模型不存在），429/503 沿用既有语义。
 - 二进制（WS/h2 bidi 自有通道）与 OpenAI SSE 互不干扰。

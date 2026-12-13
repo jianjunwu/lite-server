@@ -312,12 +312,47 @@ fn chat_chunk(content: &str) -> worker_protocol::ChatChunk {
                 role: None,
                 content: Some(content.to_string()),
                 tool_calls: None,
+                extra: serde_json::Map::new(),
             },
             finish_reason: None,
             logprobs: None,
+            extra: serde_json::Map::new(),
         }],
         usage: None,
+        extra: serde_json::Map::new(),
     }
+}
+
+/// A chunk carrying the vendor extensions a provider may emit at every level:
+/// delta fields, the choice, the chunk top level, and usage detail maps.
+fn extension_chunk() -> worker_protocol::ChatChunk {
+    let mut chunk = chat_chunk("extended");
+    let choice = &mut chunk.choices[0];
+    choice
+        .delta
+        .extra
+        .insert("reasoning_content".to_string(), json!("because"));
+    choice
+        .delta
+        .extra
+        .insert("refusal".to_string(), Value::Null);
+    choice
+        .extra
+        .insert("service_tier".to_string(), json!("default"));
+    chunk
+        .extra
+        .insert("system_fingerprint".to_string(), json!("fp_123"));
+    let mut usage = worker_protocol::ChatUsage::new(2, 4);
+    usage.extra.insert(
+        "prompt_tokens_details".to_string(),
+        json!({"cached_tokens": 1}),
+    );
+    usage.extra.insert(
+        "completion_tokens_details".to_string(),
+        json!({"reasoning_tokens": 3}),
+    );
+    chunk.usage = Some(usage);
+    chunk
 }
 
 fn completion_chunk(text: &str) -> worker_protocol::CompletionChunk {
@@ -390,6 +425,9 @@ impl worker_backend::chat::ChatBackend for OpenAiProbe {
                         }),
                         (2, gate, token, note),
                     )),
+                    1 if gate == "extensions" => {
+                        Some((Ok(extension_chunk()), (2, gate, token, note)))
+                    }
                     1 if gate == "park" => {
                         futures::future::pending::<()>().await;
                         None
@@ -965,6 +1003,38 @@ async fn chat_stream_cancel_between_chunks_emits_no_late_frames() {
     // The backend stream yields one more chunk after the token flips; a
     // cancelled stream must ship neither it nor a Done.
     assert_no_frame(&mut h.frames).await;
+}
+
+#[tokio::test]
+async fn chat_stream_forwards_vendor_extension_fields() {
+    let mut h = harness();
+    spawn_open_with_meta(
+        &h,
+        "c1",
+        json!({"gate": "extensions"}),
+        open_meta(Some("chat"), None),
+    );
+    // The opening backend chunk is forwarded verbatim.
+    let first = recv_chunk(&mut h.frames).await;
+    assert_eq!(first["choices"][0]["delta"]["content"], json!("zero"));
+
+    let extended = recv_chunk(&mut h.frames).await;
+    let delta = &extended["choices"][0]["delta"];
+    assert_eq!(delta["content"], json!("extended"));
+    assert_eq!(delta["reasoning_content"], json!("because"));
+    assert!(delta["refusal"].is_null());
+    assert_eq!(extended["choices"][0]["service_tier"], json!("default"));
+    assert_eq!(extended["system_fingerprint"], json!("fp_123"));
+    assert_eq!(
+        extended["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(1)
+    );
+    assert_eq!(
+        extended["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        json!(3)
+    );
+    assert_eq!(extended["usage"]["total_tokens"], json!(6));
+    recv_done(&mut h.frames).await;
 }
 
 #[tokio::test]
