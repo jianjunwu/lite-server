@@ -34,15 +34,18 @@ pub(super) async fn send_error(
     };
     // Bounded terminal sends: every caller still holds the admission /
     // in-flight / ensemble guards, so a client that stopped reading must not
-    // park the teardown. The frame is best-effort; the guards are released
-    // when the timeout fires.
-    let _ = tokio::time::timeout(
-        streaming::TERMINAL_SEND_TIMEOUT,
+    // park the teardown. Both frames share ONE budget — per-frame timeouts
+    // would let a stopped reader stretch teardown to two windows past the
+    // already-elapsed stream deadline. Frames are best-effort; the guards
+    // are released when the shared budget fires.
+    let until = tokio::time::Instant::now() + streaming::TERMINAL_SEND_TIMEOUT;
+    let _ = tokio::time::timeout_at(
+        until,
         sink.send(ws_coded_error_frame(e.error_code(), &e.to_string())),
     )
     .await;
-    let _ = tokio::time::timeout(
-        streaming::TERMINAL_SEND_TIMEOUT,
+    let _ = tokio::time::timeout_at(
+        until,
         sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
             code,
             reason: reason.to_string().into(),
@@ -61,15 +64,16 @@ pub(super) async fn close<S>(sink: &mut S)
 where
     S: futures::Sink<Message> + Unpin,
 {
-    let _ = tokio::time::timeout(
-        streaming::TERMINAL_SEND_TIMEOUT,
+    let until = tokio::time::Instant::now() + streaming::TERMINAL_SEND_TIMEOUT;
+    let _ = tokio::time::timeout_at(
+        until,
         sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
             code: 1000,
             reason: String::new().into(),
         }))),
     )
     .await;
-    let _ = tokio::time::timeout(streaming::TERMINAL_SEND_TIMEOUT, sink.close()).await;
+    let _ = tokio::time::timeout_at(until, sink.close()).await;
 }
 
 #[cfg(test)]
