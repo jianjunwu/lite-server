@@ -547,6 +547,13 @@ impl GrpcService {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Protocol;
                                 stream_family = "5xx";
                                 route_code = "INTERNAL";
+                                // A registered codec must frame chunks; a
+                                // missing frame is terminal, not a clean EOF.
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::internal("stream frame codec missing"))),
+                                )
+                                .await;
                                 break;
                             }
                         };
@@ -564,11 +571,29 @@ impl GrpcService {
                             streaming::SendOutcome::Deadline => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Deadline;
                                 route_code = "DEADLINE_EXCEEDED";
+                                // A send-side reclaim leaves the client
+                                // attached but truncated; end with an Err
+                                // (not a dropped sender) so it is
+                                // distinguishable from a clean EOF.
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::deadline_exceeded(
+                                        "stream closed: deadline exceeded",
+                                    ))),
+                                )
+                                .await;
                                 break;
                             }
                             streaming::SendOutcome::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
                                 route_code = "DEADLINE_EXCEEDED";
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(Status::deadline_exceeded(
+                                        "stream closed: idle timeout",
+                                    ))),
+                                )
+                                .await;
                                 break;
                             }
                         }
@@ -697,3 +722,6 @@ impl GrpcService {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
+
+#[cfg(test)]
+mod stream_tests;

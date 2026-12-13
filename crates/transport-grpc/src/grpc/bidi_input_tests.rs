@@ -126,3 +126,54 @@
             "a rejected input send must not end the stream cleanly: {status:?}"
         );
     }
+
+    /// A client that stops draining the bidi response stream blocks the
+    /// forwarder's bounded send; the send-side idle must end the stream with
+    /// an Err(Status) item rather than a dropped sender (clean EOF).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bidi_send_idle_ends_stream_with_deadline_status() {
+        use tokio_stream::StreamExt;
+
+        let model = "bidi_send_idle";
+        let endpoint = metric_test_endpoint(model);
+        // More chunks than the outbound channel depth, so the forwarder
+        // blocks behind the absent reader.
+        let _worker = spawn_burst_stream_worker(endpoint.clone(), 200);
+        let service =
+            ready_service_with_worker_idle(model, endpoint, Some(Duration::from_millis(100))).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Keep the request body sender alive so the incoming forwarder stays
+        // parked after the opening frame.
+        let (_body_tx, request) = bidi_request_channel(model);
+        let mut stream = service
+            .bidi_stream(request)
+            .await
+            .expect("bidi must open")
+            .into_inner();
+
+        // Absent reader: fill the bounded outbound channel so the forwarder
+        // blocks in its send; the idle bound then fires on the send side.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut items: Vec<Result<pb::BidiChunk, tonic::Status>> = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(4), stream.next()).await
+        {
+            items.push(item);
+        }
+        let ok_chunks = items.iter().filter(|item| item.is_ok()).count();
+        assert!(
+            ok_chunks >= 8,
+            "worker chunks should have filled the outbound channel first: {items:?}"
+        );
+        let last = items.last().expect("stream should yield items");
+        let status = match last {
+            Err(status) => status,
+            Ok(_) => panic!("send-side idle must end with Err(Status): {items:?}"),
+        };
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "items: {items:?}");
+        assert!(
+            status.message().contains("stream closed: idle timeout"),
+            "items: {items:?}"
+        );
+    }

@@ -67,7 +67,7 @@
     },
     "crates/transport-http/src/http/handlers/stream.rs": {
       "expires": "0.10.0",
-      "lines": 4799,
+      "lines": 4788,
       "owner": "H8b"
     },
     "crates/transport-http/src/http/handlers/tests.rs": {

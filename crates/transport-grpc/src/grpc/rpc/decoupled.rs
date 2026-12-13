@@ -440,11 +440,28 @@ impl GrpcService {
                             streaming::SendOutcome::Deadline => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Deadline;
                                 route_code = "DEADLINE_EXCEEDED";
+                                // A send-side reclaim truncates the stream
+                                // while the client is still attached; end
+                                // with an Err so it is not a clean EOF.
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(err(Status::deadline_exceeded(
+                                        "stream closed: deadline exceeded",
+                                    )))),
+                                )
+                                .await;
                                 break;
                             }
                             streaming::SendOutcome::Idle => {
                                 reason = crate::metrics::prometheus::StreamCloseReason::Idle;
                                 route_code = "DEADLINE_EXCEEDED";
+                                let _ = tokio::time::timeout(
+                                    streaming::TERMINAL_SEND_TIMEOUT,
+                                    tx.send(Err(err(Status::deadline_exceeded(
+                                        "stream closed: idle timeout",
+                                    )))),
+                                )
+                                .await;
                                 break;
                             }
                         }
@@ -588,9 +605,11 @@ mod tests {
         }
     }
 
-    /// PAIR worker: Open → ONE chunk, then stall (no Done / close) — the
-    /// forwarder then sits in recv_chunk until the client deadline fires.
-    fn spawn_stall_chunk_worker(endpoint: String) -> std::thread::JoinHandle<()> {
+    /// PAIR worker: Open → `chunks` Chunk frames, then stall (no Done /
+    /// close). One chunk leaves the forwarder waiting in recv_chunk; a burst
+    /// fills the bounded outbound channel so an absent reader blocks the
+    /// forwarder's send instead.
+    fn spawn_stall_chunk_worker(endpoint: String, chunks: usize) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let ctx = zmq::Context::new();
             let s = ctx.socket(zmq::PAIR).expect("worker socket");
@@ -627,8 +646,10 @@ mod tests {
                     })),
                     ..Default::default()
                 };
-                let _ = s.send(chunk.encode_to_vec(), 0);
-                // STALL: no Done / Error — only the deadline can end the stream.
+                for _ in 0..chunks {
+                    let _ = s.send(chunk.encode_to_vec(), 0);
+                }
+                // STALL: no Done / Error — only a reclaim can end the stream.
             }
         })
     }
@@ -637,6 +658,7 @@ mod tests {
     async fn make_service(
         model: &str,
         endpoint: String,
+        chunks: usize,
     ) -> (GrpcService, std::thread::JoinHandle<()>) {
         let cb = Arc::new(CallbackRunner::new());
         let registry = Arc::new(ModelRegistry::new());
@@ -674,7 +696,7 @@ mod tests {
             .unwrap();
         registry.activate_version(model, "1").unwrap();
 
-        let worker = spawn_stall_chunk_worker(endpoint.clone());
+        let worker = spawn_stall_chunk_worker(endpoint.clone(), chunks);
         let client = Arc::new(WorkerZmqClient::new(endpoint));
         wm.insert_zmq_clients_for_test(model, "1", vec![client])
             .await;
@@ -717,7 +739,7 @@ mod tests {
     async fn test_f11_decoupled_deadline_must_send_err_frame() {
         let model = "dec_f11";
         let endpoint = test_endpoint(model);
-        let (svc, _worker) = make_service(model, endpoint).await;
+        let (svc, _worker) = make_service(model, endpoint, 1).await;
         // Let the client actor bind and the worker connect (ZMQ handshake).
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -766,6 +788,70 @@ mod tests {
              end-of-stream indistinguishable from the worker's normal EOF \
              (gRPC stream.rs:316-321 already sends Err(deadline_exceeded)). \
              items: {items:?}"
+        );
+    }
+
+    /// A client that stops draining the response stream blocks the
+    /// forwarder's bounded send; the send-side idle must end the stream with
+    /// an Err(Status) item rather than a dropped sender (clean EOF).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_send_idle_decoupled_must_send_err_frame() {
+        let model = "dec_send_idle";
+        let endpoint = test_endpoint(model);
+        // More chunks than the outbound channel depth, so the forwarder
+        // blocks behind the absent reader.
+        let (mut svc, _worker) = make_service(model, endpoint, 200).await;
+        svc.decoupled_idle_timeout = Some(Duration::from_millis(100));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // No grpc-timeout: only the send-side idle can fire.
+        let request = Request::new(pb::DecoupledInferRequest {
+            model_name: model.to_string(),
+            version: String::new(),
+            data: Bytes::from_static(b"{}"),
+            headers: HashMap::new(),
+            sequence_id: None,
+        });
+        let mut version_label = String::new();
+        let mut request_id_out = String::new();
+        let resp = svc
+            .decoupled_infer_impl(
+                request,
+                &mut version_label,
+                &mut request_id_out,
+                std::time::Instant::now(),
+                tracing::Span::current(),
+                crate::admission::AdmissionCounter::new(0)
+                    .try_acquire()
+                    .expect("cap 0 always admits"),
+            )
+            .await
+            .expect("decoupled stream must open");
+
+        let mut stream = resp.into_inner();
+        // Absent reader: fill the bounded outbound channel so the forwarder
+        // blocks in its send; the idle bound then fires on the send side.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut items: Vec<Result<pb::DecoupledResponse, Status>> = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(4), stream.next()).await
+        {
+            items.push(item);
+        }
+        let ok_chunks = items.iter().filter(|item| item.is_ok()).count();
+        assert!(
+            ok_chunks >= 8,
+            "worker chunks should have filled the outbound channel first: {items:?}"
+        );
+        let last = items.last().expect("stream should yield items");
+        let status = match last {
+            Err(status) => status,
+            Ok(_) => panic!("send-side idle must end with Err(Status): {items:?}"),
+        };
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "items: {items:?}");
+        assert!(
+            status.message().contains("stream closed: idle timeout"),
+            "items: {items:?}"
         );
     }
 

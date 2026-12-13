@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
+mod truncate;
 mod ws_terminal;
 
 /// The stream-rejection reason label for an early exit. The ensemble executor
@@ -1387,20 +1388,17 @@ async fn sse_infer_impl(
                 // connection + worker stream past the armed deadline and defeat
                 // the recv-side idle reclaim (this send is outside the select!
                 // polling recv_chunk). Both unarmed = unbounded send.
-                match streaming::send_bounded(stream_deadline, stream_idle, event_tx.send(Ok(event))).await {
-                    streaming::SendOutcome::Sent(Ok(())) => {}
-                    streaming::SendOutcome::Sent(Err(_)) => {
-                        reason = prometheus::StreamCloseReason::Cancel;
-                        break;
-                    }
-                    streaming::SendOutcome::Deadline => {
-                        reason = prometheus::StreamCloseReason::Deadline;
-                        break;
-                    }
-                    streaming::SendOutcome::Idle => {
-                        reason = prometheus::StreamCloseReason::Idle;
-                        break;
-                    }
+                if let Some(outcome_reason) = truncate::send_sse_bounded(
+                    stream_deadline,
+                    stream_idle,
+                    sse_protocol,
+                    &event_tx,
+                    event,
+                )
+                .await
+                {
+                    reason = outcome_reason;
+                    break;
                 }
             }
             // The type-mismatch error event was already sent — close the
@@ -2945,20 +2943,11 @@ async fn handle_ws_stream(
             // slot past the armed deadline and defeat the recv-side idle reclaim
             // (this send is outside the select! polling recv_chunk). Both
             // unarmed = unbounded send.
-            match streaming::send_bounded(stream_deadline, stream_idle, ws_sink.send(msg)).await {
-                streaming::SendOutcome::Sent(Ok(())) => {}
-                streaming::SendOutcome::Sent(Err(_)) => {
-                    reason = prometheus::StreamCloseReason::Cancel;
-                    break;
-                }
-                streaming::SendOutcome::Deadline => {
-                    reason = prometheus::StreamCloseReason::Deadline;
-                    break;
-                }
-                streaming::SendOutcome::Idle => {
-                    reason = prometheus::StreamCloseReason::Idle;
-                    break;
-                }
+            if let Some(outcome_reason) =
+                truncate::send_ws_bounded(stream_deadline, stream_idle, &mut ws_sink, msg).await
+            {
+                reason = outcome_reason;
+                break;
             }
             // reason is set uniformly at the terminal break site (same note as
             // SSE: declaring it without an initializer guarantees definite

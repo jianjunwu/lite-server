@@ -147,6 +147,67 @@ pub(crate) fn spawn_silent_stream_worker(endpoint: String) -> std::thread::JoinH
     })
 }
 
+/// PAIR worker answering a stream Open with `chunks` back-to-back Chunk
+/// frames and then stalling (no Done). A client that stops draining the
+/// response channel makes the forwarder block in its bounded send, which is
+/// what exercises the send-side idle/deadline reclaim. Other requests (e.g.
+/// the trailing Cancel) get a bare ack.
+pub(crate) fn spawn_burst_stream_worker(
+    endpoint: String,
+    chunks: usize,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let ctx = zmq::Context::new();
+        let s = ctx.socket(zmq::PAIR).expect("worker socket");
+        s.connect(&endpoint).expect("worker connect");
+        let _ = s.set_rcvtimeo(5000);
+        while let Ok(bytes) = s.recv_bytes(0) {
+            let req = match pb::Request::decode(bytes.as_slice()) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let is_open = matches!(
+                req.payload,
+                Some(pb::request::Payload::Stream(pb::StreamRequest {
+                    action: Some(pb::stream_request::Action::Open(_)),
+                    ..
+                }))
+            );
+            if !is_open {
+                let ack = pb::Response {
+                    uid: req.uid,
+                    ..Default::default()
+                };
+                let _ = s.send(ack.encode_to_vec(), 0);
+                continue;
+            }
+            let Some(pb::request::Payload::Stream(st)) = req.payload else {
+                continue;
+            };
+            let mk = |payload| pb::Response {
+                payload: Some(pb::response::Payload::Stream(pb::StreamResponse {
+                    stream_id: st.stream_id.clone(),
+                    payload: Some(payload),
+                })),
+                ..Default::default()
+            };
+            for _ in 0..chunks {
+                let _ = s.send(
+                    mk(pb::stream_response::Payload::Chunk(
+                        pb::StreamChunkResponse {
+                            data: Bytes::from_static(b"{}"),
+                            is_final: false,
+                        },
+                    ))
+                    .encode_to_vec(),
+                    0,
+                );
+            }
+            // STALL: no Done; only the client reclaim can end the stream.
+        }
+    })
+}
+
 /// PAIR worker answering a stream Open with one Chunk + Done; other
 /// requests (e.g. the trailing Cancel) get a bare ack so the client's
 /// request/response exchange completes instead of hanging to timeout.
