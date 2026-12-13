@@ -122,6 +122,21 @@ struct HttpReply {
     body: Bytes,
 }
 
+/// Preserve the upstream status on a non-2xx loopback reply so a route
+/// handler can tell an upstream 404/429 from a real server fault. A 5xx is
+/// still an internal failure: the only loopback peer is this server. The
+/// caller passes an already bounded/desensitized detail.
+fn upstream_error(status: u16, detail: String) -> BackendError {
+    match status {
+        400 => BackendError::bad_request(detail),
+        401 => BackendError::unauthorized(detail),
+        403 => BackendError::forbidden(detail),
+        404 => BackendError::not_found(detail),
+        500..=599 => BackendError::internal(detail),
+        other => BackendError::model_error(other, detail),
+    }
+}
+
 impl ServerProxy {
     #[must_use]
     pub fn new(base: impl Into<String>) -> Self {
@@ -363,10 +378,10 @@ impl ServerProxy {
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&body);
             let detail = detail.chars().take(500).collect::<String>();
-            return Err(BackendError::internal(format!(
-                "server returned {} for {uri}: {detail}",
-                status.as_u16()
-            )));
+            return Err(upstream_error(
+                status.as_u16(),
+                format!("server returned {} for {uri}: {detail}", status.as_u16()),
+            ));
         }
         Ok(HttpReply {
             status: status.as_u16(),
@@ -383,9 +398,9 @@ impl RegistryProxy<'_> {
     /// # Errors
     ///
     /// `unavailable` when the worker has no loopback base or the loopback
-    /// connection or request fails; `internal` when the core replies with a
-    /// non-2xx status or a body that is not the expected `{"models": [...]}`
-    /// JSON shape.
+    /// connection or request fails; the upstream status class when the core
+    /// replies with a non-2xx status (a 4xx keeps its code); `internal` for a
+    /// body that is not the expected `{"models": [...]}` JSON shape.
     pub async fn list_loaded(&self) -> Result<Vec<ModelInfo>, BackendError> {
         self.proxy.ensure_available("registry.list_loaded")?;
         let reply = self
@@ -438,8 +453,8 @@ impl MetricsProxy<'_> {
     /// # Errors
     ///
     /// `unavailable` when the worker has no loopback base or the loopback
-    /// connection or request fails; `internal` when the core replies with a
-    /// non-2xx status.
+    /// connection or request fails; the upstream status class when the core
+    /// replies with a non-2xx status (a 4xx keeps its code).
     pub async fn scrape(&self) -> Result<Vec<MetricSample>, BackendError> {
         self.proxy.ensure_available("metrics.scrape")?;
         let reply = self
@@ -487,9 +502,10 @@ impl InferenceProxy<'_> {
     ///   (rejected before sending to avoid a single-worker deadlock);
     /// - `unavailable` when the worker has no loopback base or the loopback
     ///   connection or request fails;
-    /// - `internal` for a non-http:// base, a request-build failure, or a
-    ///   non-2xx reply from the core (the message carries the status and a
-    ///   truncated body excerpt).
+    /// - the upstream status class for a non-2xx reply from the core (a 4xx
+    ///   keeps its code, a 5xx is [`BackendError::internal`]); the message
+    ///   carries a truncated, desensitized body excerpt;
+    /// - `internal` for a non-http:// base or a request-build failure.
     pub async fn infer(
         &self,
         model: &str,
@@ -631,6 +647,85 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    /// Loopback server answering every request with an arbitrary status and
+    /// body, so tests can assert how the proxy maps non-2xx replies.
+    async fn serve_status(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                request.extend_from_slice(&chunk[..read]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let reason = match status {
+                        404 => "Not Found",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn upstream_404_keeps_its_status_and_kind() {
+        let proxy = ServerProxy::new(serve_status(404, "no such model").await)
+            .with_worker_token(Some("secret-worker-token".to_string()));
+
+        let error = proxy.registry().get("missing").await.unwrap_err();
+        assert_eq!(error.status_code(), Some(404));
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.detail().contains("no such model"), "{error}");
+        assert!(
+            !error.detail().contains("secret-worker-token")
+                && !error.detail().contains("x-lite-worker-token"),
+            "the error must not leak the worker credential or request headers: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_429_is_distinguishable_from_a_server_fault() {
+        let proxy = ServerProxy::new(serve_status(429, "slow down").await).with_worker_token(None);
+
+        let error = proxy.registry().list_loaded().await.unwrap_err();
+        assert_eq!(error.status_code(), Some(429));
+        assert_ne!(error.kind(), ErrorKind::Internal);
+        assert!(error.detail().contains("slow down"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upstream_500_still_maps_to_an_internal_failure() {
+        let proxy = ServerProxy::new(serve_status(500, "boom").await);
+
+        let error = proxy.metrics().scrape().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(error.status_code(), Some(500));
     }
 
     const METRICS_BODY: &str = "\
