@@ -1922,6 +1922,10 @@ fn normalize_binary_first_frame_ct(headers: &mut HeaderMap, model_name: &str) {
     }
 }
 
+mod aggregation;
+
+use aggregation::{aggregation_error, recv_aggregation_frame, AggregationRecv};
+
 #[allow(clippy::too_many_arguments)] // Slot threading (same precedent as sse_infer_entry_impl)
 async fn handle_ws_stream(
     state: Arc<AppState>,
@@ -2303,33 +2307,41 @@ async fn handle_ws_stream(
                 // client cannot pin the aggregation buffer past the idle budget.
                 let mut last_data_activity = std::time::Instant::now();
                 loop {
-                    // Two-stage bound: chunk-idle ALWAYS on (reclaims an
-                    // abandoned aggregating client), overall deadline since the
-                    // first frame. The recv itself is timeout-wrapped — an idle
-                    // check between blocking recvs would never fire. Per-recv
-                    // bound = min(overall remaining, idle remaining) — recv_chunk's
-                    // semantics; a client-specified deadline must NOT disable
-                    // the always-on idle reclaim.
-                    let now = std::time::Instant::now();
-                    let idle_remaining =
-                        agg_idle.map(|i| i.saturating_sub(last_data_activity.elapsed()));
-                    let bound = match (agg_deadline, idle_remaining) {
-                        (Some(d), Some(i)) => Some(d.saturating_duration_since(now).min(i)),
-                        (Some(d), None) => Some(d.saturating_duration_since(now)),
-                        (None, i) => i,
-                    };
-                    let next = match bound {
-                        Some(b) => tokio::time::timeout(b, ws_stream.next()).await,
-                        None => Ok(ws_stream.next().await),
-                    };
-                    match next {
-                        Ok(Some(Ok(Message::Text(t)))) if is_close_frame(&t) => break,
-                        // A cancel control frame mid-aggregation abandons the
-                        // execution (the client gave up) — it must NOT be
-                        // aggregated into the DAG input as a data frame.
-                        // Client-abandoned sessions still record once
-                        // (client-class family), like every other early exit.
-                        Ok(Some(Ok(Message::Text(t)))) if is_cancel_or_close_frame(&t) => {
+                    // The receive step enforces the two-stage bound at its
+                    // loop top (chunk-idle ALWAYS on, overall deadline since
+                    // the first frame) before awaiting the next frame; the
+                    // recv itself is also timeout-wrapped so a silent client
+                    // cannot park the loop. See `recv_aggregation_frame`.
+                    match recv_aggregation_frame(
+                        &mut ws_stream,
+                        std::time::Instant::now(),
+                        last_data_activity,
+                        agg_idle,
+                        agg_deadline,
+                    )
+                    .await
+                    {
+                        // Idle/deadline exhausted, whether detected at the
+                        // loop top or by the timeout racing a not-ready recv.
+                        AggregationRecv::Expired(expiry) => {
+                            prometheus::record_stream_rejected(
+                                &model_name,
+                                &resolved_version,
+                                "5xx",
+                                ws_start.elapsed().as_secs_f64(),
+                                "early_reject",
+                            );
+                            // Closes with 1011 + {error:{code,message}} via
+                            // ws_terminal::send_error like every other error
+                            // path; IdleTimeout keeps the close reason
+                            // (idle_timeout) distinguishable from deadline.
+                            ws_terminal::send_error(&mut ws_sink, &aggregation_error(expiry)).await;
+                            return;
+                        }
+                        // WS transport close / disconnect mid-aggregation →
+                        // abandon the execution (connection gone, no response
+                        // object). Record once (client-class).
+                        AggregationRecv::TransportClosed => {
                             prometheus::record_stream_rejected(
                                 &model_name,
                                 &resolved_version,
@@ -2339,7 +2351,25 @@ async fn handle_ws_stream(
                             );
                             return;
                         }
-                        Ok(Some(Ok(Message::Text(t)))) => {
+                        AggregationRecv::Frame(Message::Text(t)) if is_close_frame(&t) => break,
+                        // A cancel control frame mid-aggregation abandons the
+                        // execution (the client gave up) — it must NOT be
+                        // aggregated into the DAG input as a data frame.
+                        // Client-abandoned sessions still record once
+                        // (client-class family), like every other early exit.
+                        AggregationRecv::Frame(Message::Text(t))
+                            if is_cancel_or_close_frame(&t) =>
+                        {
+                            prometheus::record_stream_rejected(
+                                &model_name,
+                                &resolved_version,
+                                "4xx",
+                                ws_start.elapsed().as_secs_f64(),
+                                "early_reject",
+                            );
+                            return;
+                        }
+                        AggregationRecv::Frame(Message::Text(t)) => {
                             if let Err(e) = aggregator.push(bytes::Bytes::from(t), true, None) {
                                 prometheus::record_stream_rejected(
                                     &model_name,
@@ -2353,7 +2383,7 @@ async fn handle_ws_stream(
                             }
                             last_data_activity = std::time::Instant::now();
                         }
-                        Ok(Some(Ok(Message::Binary(b)))) => {
+                        AggregationRecv::Frame(Message::Binary(b)) => {
                             if let Err(e) = aggregator.push(b, false, ct.as_deref()) {
                                 prometheus::record_stream_rejected(
                                     &model_name,
@@ -2367,10 +2397,9 @@ async fn handle_ws_stream(
                             }
                             last_data_activity = std::time::Instant::now();
                         }
-                        // WS transport close / disconnect mid-aggregation →
-                        // abandon the execution (connection gone, no response
-                        // object). Record once (client-class).
-                        Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                        // Peer close is a transport close (4xx client class),
+                        // same as a dropped connection.
+                        AggregationRecv::Frame(Message::Close(_)) => {
                             prometheus::record_stream_rejected(
                                 &model_name,
                                 &resolved_version,
@@ -2380,34 +2409,8 @@ async fn handle_ws_stream(
                             );
                             return;
                         }
-                        Ok(_) => {} // Ping/Pong ignored — NOT data activity
-                        // Idle/deadline fired with no close trigger.
-                        Err(_) => {
-                            prometheus::record_stream_rejected(
-                                &model_name,
-                                &resolved_version,
-                                "5xx",
-                                ws_start.elapsed().as_secs_f64(),
-                                "early_reject",
-                            );
-                            let deadline_fired = agg_deadline
-                                .map(|d| d <= std::time::Instant::now())
-                                .unwrap_or(false);
-                            // Aggregation idle/deadline timeout closes with 1011
-                            // + {error:{code,message}} — route through
-                            // ws_terminal::send_error like every other error path. Idle
-                            // constructs IdleTimeout so the close reason
-                            // (idle_timeout) is distinguishable from deadline.
-                            let e = if deadline_fired {
-                                AppError::InferenceTimeout(
-                                    "bidi aggregation exceeded the overall deadline".to_string(),
-                                )
-                            } else {
-                                AppError::IdleTimeout("bidi aggregation idle timeout".to_string())
-                            };
-                            ws_terminal::send_error(&mut ws_sink, &e).await;
-                            return;
-                        }
+                        // Ping/Pong ignored — NOT data activity.
+                        AggregationRecv::Frame(_) => {}
                     }
                 }
             }
