@@ -142,6 +142,12 @@ export interface StreamCallbacks {
   onError: (err: Error) => void;
   /** Fired once the response headers arrive (before the first event). */
   onHeaders?: (headers: Record<string, string>) => void;
+  /**
+   * Fired instead of `onDone` when the caller aborts the stream. Aborting is
+   * not a successful completion, so callers that care must distinguish the
+   * two; when omitted the promise still settles through `onDone`.
+   */
+  onAborted?: (durationMs: number) => void;
 }
 
 /** POST /events and consume the SSE stream; returns an abort function. */
@@ -203,9 +209,13 @@ export function streamEvents(
     cb.onDone(performance.now() - started);
   })().catch((err) => {
     if (controller.signal.aborted) {
-      // Aborted (Stop button / page unmount): settle like a completed run so
-      // callers awaiting send() are not left hanging.
-      cb.onDone(performance.now() - started);
+      // Aborted (Stop button / page unmount): the promise must still settle
+      // so callers awaiting send() do not hang, but a stopped run is not a
+      // success. Callers that pass onAborted get that signal; legacy callers
+      // keep the onDone fallback.
+      const elapsed = performance.now() - started;
+      if (cb.onAborted) cb.onAborted(elapsed);
+      else cb.onDone(elapsed);
       return;
     }
     cb.onError(err instanceof Error ? err : new Error(String(err)));
@@ -273,4 +283,26 @@ export function getHistory(): HistoryEntry[] {
 export function subscribeHistory(fn: () => void): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
+}
+
+/** localStorage prefixes that may hold secrets, request bodies, or responses. */
+const PLAYGROUND_STORAGE_PREFIXES = ['lite-ui-headers:', 'lite-ui-tpl:'];
+
+/**
+ * Remove everything the playground persisted for the current session: custom
+ * headers (which can carry credentials), request templates, and the in-memory
+ * history of bodies/responses. Unrelated `lite-ui-*` preferences such as the
+ * theme are left untouched. Called when a session ends so the next user in the
+ * same browser cannot see the previous user's requests.
+ */
+export function resetPlaygroundStorage() {
+  for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+    const key = localStorage.key(i);
+    if (key && PLAYGROUND_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      localStorage.removeItem(key);
+    }
+  }
+  history = [];
+  historySeq = 1;
+  listeners.forEach((fn) => fn());
 }

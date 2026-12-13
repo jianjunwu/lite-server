@@ -20,7 +20,7 @@ import { useNeutrals } from '../context/ThemeModeContext';
 // ---- response slot state ----------------------------------------------------
 
 interface SlotState {
-  status: 'idle' | 'running' | 'done' | 'error';
+  status: 'idle' | 'running' | 'done' | 'stopped' | 'error';
   /** unary response text, or null while streaming. */
   text: string | null;
   events: string[];
@@ -39,10 +39,15 @@ function ResponseMeta({ slot }: { slot: SlotState }) {
   return (
     <Space size="middle" style={{ marginBottom: 8 }}>
       <Tag
-        color={slot.status === 'error' ? STATUS_COLORS.error : slot.status === 'done' ? STATUS_COLORS.ready : STATUS_COLORS.loading}
+        color={
+          slot.status === 'error' ? STATUS_COLORS.error
+            : slot.status === 'done' ? STATUS_COLORS.ready
+              : slot.status === 'stopped' ? STATUS_COLORS.warning
+                : STATUS_COLORS.loading
+        }
         style={{ border: 'none', color: '#fff' }}
       >
-        {slot.status}
+        {slot.status === 'stopped' ? t('playground.stopped') : slot.status}
       </Tag>
       {slot.durationMs !== null && <span style={dataTextStyle}>{formatMs(slot.durationMs)}</span>}
       {slot.requestId && (
@@ -209,6 +214,8 @@ export function PlaygroundPage() {
   const [slotA, setSlotA] = useState<SlotState>(IDLE_SLOT);
   const [slotB, setSlotB] = useState<SlotState>(IDLE_SLOT);
   const aborts = useRef<Array<() => void>>([]);
+  // A run that settles after the page unmounted must not write history.
+  const alive = useRef(true);
   const history = useSyncExternalStore(subscribeHistory, getHistory);
 
   useEffect(() => {
@@ -227,7 +234,9 @@ export function PlaygroundPage() {
   // Abort in-flight requests when the page unmounts; otherwise orphan
   // streams keep generating on the instance after navigation.
   useEffect(() => {
+    alive.current = true;
     return () => {
+      alive.current = false;
       aborts.current.forEach((fn) => fn());
       aborts.current = [];
     };
@@ -244,7 +253,7 @@ export function PlaygroundPage() {
     aborts.current.forEach((fn) => fn());
     aborts.current = [];
     for (const which of ['a', 'b'] as const) {
-      setSlot(which, (cur) => (cur.status === 'running' ? { ...cur, status: 'done', error: t('playground.stopped') } : cur));
+      setSlot(which, (cur) => (cur.status === 'running' ? { ...cur, status: 'stopped' } : cur));
     }
   };
 
@@ -278,6 +287,12 @@ export function PlaygroundPage() {
           setSlot(which, { status: 'done', durationMs });
           resolve(true);
         },
+        onAborted: (durationMs) => {
+          // A user stop is not a successful run; keep the promise settled so
+          // send() can finish, but resolve it as a failure.
+          setSlot(which, (cur) => ({ ...cur, status: 'stopped', durationMs }));
+          resolve(false);
+        },
         onError: (err) => {
           setSlot(which, { status: 'error', error: err.message });
           resolve(false);
@@ -307,6 +322,9 @@ export function PlaygroundPage() {
     const results = compare
       ? await Promise.all([runSlot('a', vA, body), runSlot('b', vB, body)])
       : [await runSlot('a', vA, body)];
+    // Aborting on unmount resolves the runs; never append history for a page
+    // the user has already left.
+    if (!alive.current) return;
     addHistory({
       model: effectiveModel,
       versionA: vA,

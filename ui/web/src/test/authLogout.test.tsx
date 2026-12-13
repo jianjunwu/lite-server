@@ -25,16 +25,25 @@ function seedAdminKeys() {
   sessionStorage.setItem('lite-ui-admin-key:prod', 'k1');
   sessionStorage.setItem('lite-ui-admin-key:other', 'k2');
   sessionStorage.setItem('unrelated', 'keep');
+  // Playground custom headers/templates can carry credentials and request
+  // bodies; they must not survive a session end either.
+  localStorage.setItem('lite-ui-headers:prod:echo', '[{"name":"authorization","value":"secret"}]');
+  localStorage.setItem('lite-ui-tpl:echo', '[{"name":"t","body":"{}"}]');
+  localStorage.setItem('lite-ui-theme', 'dark');
 }
 
 function expectAdminKeysCleared() {
   expect(sessionStorage.getItem('lite-ui-admin-key:prod')).toBeNull();
   expect(sessionStorage.getItem('lite-ui-admin-key:other')).toBeNull();
   expect(sessionStorage.getItem('unrelated')).toBe('keep');
+  expect(localStorage.getItem('lite-ui-headers:prod:echo')).toBeNull();
+  expect(localStorage.getItem('lite-ui-tpl:echo')).toBeNull();
+  expect(localStorage.getItem('lite-ui-theme')).toBe('dark');
 }
 
 afterEach(() => {
   sessionStorage.clear();
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
 

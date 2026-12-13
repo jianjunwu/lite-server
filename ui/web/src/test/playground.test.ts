@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  SseParser, deleteTemplate, listTemplates, loadHeaders, mergeHeaders, saveHeaders, saveTemplate, streamEvents,
+  SseParser, addHistory, deleteTemplate, getHistory, listTemplates, loadHeaders, mergeHeaders,
+  resetPlaygroundStorage, saveHeaders, saveTemplate, streamEvents, subscribeHistory,
 } from '../api/playground';
 import { setAdminKey } from '../api/client';
 
@@ -221,6 +222,34 @@ describe('playground header storage', () => {
   it('should_return_empty_for_corrupt_storage', () => {
     localStorage.setItem('lite-ui-headers:prod:echo', 'not-json');
     expect(loadHeaders('prod', 'echo')).toEqual([]);
+  });
+});
+
+describe('resetPlaygroundStorage', () => {
+  afterEach(() => {
+    localStorage.clear();
+    resetPlaygroundStorage();
+  });
+
+  it('should_remove_playground_secrets_and_history_but_keep_unrelated_preferences', () => {
+    saveHeaders('prod', 'echo', [{ name: 'authorization', value: 'Bearer secret' }]);
+    saveTemplate('echo', 'basic', '{"input": 1}');
+    localStorage.setItem('lite-ui-theme', 'dark');
+    addHistory({
+      model: 'echo', versionA: null, versionB: null, mode: 'unary',
+      body: '{"input": 1}', ok: true, durationMs: 5,
+    });
+    const listener = vi.fn();
+    const unsubscribe = subscribeHistory(listener);
+
+    resetPlaygroundStorage();
+
+    expect(localStorage.getItem('lite-ui-headers:prod:echo')).toBeNull();
+    expect(localStorage.getItem('lite-ui-tpl:echo')).toBeNull();
+    expect(localStorage.getItem('lite-ui-theme')).toBe('dark');
+    expect(getHistory()).toEqual([]);
+    expect(listener).toHaveBeenCalled();
+    unsubscribe();
   });
 });
 

@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import { useQueryClient } from '@tanstack/react-query';
 import { authApi, roleAtLeast, type LoginResult, type Role, type SessionUser } from '../api/auth';
 import { setOnBffUnauthorized } from '../api/client';
+import { resetPlaygroundStorage } from '../api/playground';
 
 const ADMIN_KEY_PREFIX = 'lite-ui-admin-key:';
 
@@ -23,13 +24,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // A session end must not leak the previous user's browser admin keys or
-  // cached instance data into the next login in the same tab.
+  // A session end must not leak the previous user's browser admin keys,
+  // per-model playground secrets/history, or cached instance data into the
+  // next login in the same browser.
   const clearBrowserState = useCallback(() => {
     for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
       const key = sessionStorage.key(i);
       if (key?.startsWith(ADMIN_KEY_PREFIX)) sessionStorage.removeItem(key);
     }
+    resetPlaygroundStorage();
     queryClient.clear();
   }, [queryClient]);
 

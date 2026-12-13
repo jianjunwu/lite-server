@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { PlaygroundPage } from '../pages/PlaygroundPage';
 import { InstanceProvider } from '../context/InstanceContext';
+import { getHistory, resetPlaygroundStorage } from '../api/playground';
 
 const MODELS = {
   models: [{ name: 'm', version: 'v1', status: 'READY', model_type: 'text', workers: 1 }],
@@ -88,6 +89,47 @@ describe('PlaygroundPage version selector', () => {
 });
 
 describe('PlaygroundPage abort handling', () => {
+  afterEach(() => resetPlaygroundStorage());
+
+  it('should_not_record_a_stopped_sse_run_as_success_or_mark_the_slot_done', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith('/events')) {
+          eventsSignal = init?.signal;
+          return Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(c) {
+                  init?.signal?.addEventListener('abort', () =>
+                    c.error(new DOMException('Aborted', 'AbortError')),
+                  );
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.includes('/versions')) return Promise.resolve(json(VERSIONS));
+        if (url.includes('/v2/models')) return Promise.resolve(json(MODELS));
+        return Promise.resolve(json({}));
+      }),
+    );
+    resetPlaygroundStorage();
+    renderPage();
+    fireEvent.click(await screen.findByText('SSE'));
+    fireEvent.click(await sendEnabled());
+    await waitFor(() => expect(eventsSignal).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: /stop$/i }));
+
+    await waitFor(() => expect(getHistory()).toHaveLength(1));
+    expect(getHistory().every((h) => !h.ok)).toBe(true);
+    expect(await screen.findByText('Stopped by user')).toBeTruthy();
+    expect(screen.queryByText('done')).toBeNull();
+  });
+
   it('should_abort_unary_request_when_stop_is_clicked', async () => {
     installFetch();
     renderPage();
