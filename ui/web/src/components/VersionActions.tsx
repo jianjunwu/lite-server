@@ -49,14 +49,20 @@ export function VersionActions({ model, version }: VersionActionsProps) {
   const lifecycleLoading = (action: LifecycleAction) =>
     pending === lifecycleKey(action, model, version.version);
 
-  const run = async (op: () => Promise<unknown>, successKey: string, successValues?: Record<string, string>) => {
+  const run = async (
+    op: () => Promise<unknown>,
+    successKey: string,
+    successValues?: Record<string, string>,
+  ): Promise<boolean> => {
     setBusy(true);
     try {
       await withAdminKeyRetry(instanceId, op);
       message.success(t(successKey, successValues));
       await queryClient.invalidateQueries({ queryKey: [instanceId] });
+      return true;
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -82,10 +88,13 @@ export function VersionActions({ model, version }: VersionActionsProps) {
   };
 
   const submitDelete = async () => {
-    await run(
+    const deleted = await run(
       () => modelOps.deleteVersion(instanceId, model, version.version, forceDelete),
       'ops.deleted',
     );
+    // Keep the dialog and the typed confirmation when the request failed so
+    // the user can retry without re-entering the version name.
+    if (!deleted) return;
     setDeleteOpen(false);
     setDeleteConfirmText('');
     setForceDelete(false);

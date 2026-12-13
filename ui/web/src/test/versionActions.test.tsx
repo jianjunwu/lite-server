@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App as AntdApp } from 'antd';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../i18n';
 import { ApiError } from '../api/client';
 import { downloadModelPackage } from '../api/download';
+import { modelOps } from '../api/mutations';
 import { VersionActions } from '../components/VersionActions';
 import type { VersionInfo } from '../api/types';
 
@@ -51,6 +52,10 @@ beforeEach(() => {
   updateTask.mockClear();
   dismissTask.mockClear();
   runLifecycle.mockClear();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('VersionActions download task', () => {
@@ -103,6 +108,45 @@ describe('VersionActions download task', () => {
       ([, patch]) => 'abort' in (patch as Record<string, unknown>),
     );
     expect(registration).toBeUndefined();
+  });
+});
+
+describe('VersionActions delete confirmation', () => {
+  it('should_keep_the_modal_open_and_the_typed_confirmation_on_failure', async () => {
+    vi.spyOn(modelOps, 'deleteVersion').mockRejectedValue(
+      new ApiError(500, null, null, 'boom'),
+    );
+    renderActions();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    const body = await screen.findByText(/Type the version name to confirm/);
+    const modal = body.closest('.ant-modal') as HTMLElement;
+    const input = within(modal).getByPlaceholderText('1') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '1' } });
+    fireEvent.click(within(modal).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(modelOps.deleteVersion).toHaveBeenCalledTimes(1));
+    await screen.findByText('boom');
+
+    // A failed delete must not discard the confirmation the user typed.
+    expect((within(modal).getByPlaceholderText('1') as HTMLInputElement).value).toBe('1');
+    expect(within(modal).getByRole('button', { name: 'Delete' })).toBeEnabled();
+  });
+
+  it('should_close_and_clear_the_modal_after_a_successful_delete', async () => {
+    vi.spyOn(modelOps, 'deleteVersion').mockResolvedValue(undefined);
+    renderActions();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    const body = await screen.findByText(/Type the version name to confirm/);
+    const modal = body.closest('.ant-modal') as HTMLElement;
+    const input = within(modal).getByPlaceholderText('1') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '1' } });
+    fireEvent.click(within(modal).getByRole('button', { name: 'Delete' }));
+
+    // Antd leaves the closed dialog's DOM in place (hidden), so assert it
+    // leaves the accessibility tree rather than reading the stale input.
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 });
 
