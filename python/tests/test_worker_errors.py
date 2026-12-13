@@ -27,6 +27,7 @@ EXPECTED_IDS = {
     "forbidden",
     "not_found",
     "internal",
+    "unexpected_exception",
     "unavailable",
     "not_implemented",
     "deadline_exceeded",
@@ -35,7 +36,10 @@ EXPECTED_IDS = {
 }
 
 # The documented host-specific rows: no native Python class of their own.
-NULL_PYTHON_CLASS_IDS = {"not_implemented", "deadline_exceeded"}
+# `unexpected_exception` is the Rust SDK's `internal` constructor; Python
+# models every non-HTTPException failure with that origin implicitly rather
+# than through a named class.
+NULL_PYTHON_CLASS_IDS = {"not_implemented", "deadline_exceeded", "unexpected_exception"}
 
 TOP_LEVEL_EXPORTS = {
     "HTTPException",
