@@ -657,12 +657,12 @@ async fn rust_worker_contains_backend_panics_per_request() {
 
     let (status, body) = infer_json(&base, "rust_panic", json!({"panic": true})).await;
     assert_eq!(status, 500, "{body}");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("backend panicked"),
-        "a contained panic must surface as a backend error: {body}"
+    // A contained panic is an unexpected (internal-origin) failure: the
+    // client gets the generic 500 shape and the detail stays in the server
+    // log, so model-code bugs never leak through the API.
+    assert_eq!(
+        body["error"]["message"], "service temporarily unavailable",
+        "a contained panic must render the sanitized internal 500: {body}"
     );
 
     // The panic did not take the worker down.
