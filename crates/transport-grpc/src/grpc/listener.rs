@@ -100,8 +100,7 @@ pub async fn bind_grpc_listener(
             )))
         }
     } else {
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-            .parse()
+        let addr = crate::net::bind_addr(host, port)
             .map_err(|e| AppError::Config(format!("invalid {} address: {}", label, e)))?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await

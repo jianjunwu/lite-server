@@ -62,10 +62,8 @@ impl PreboundListeners {
             None
         };
         let metrics = if config.metrics.enabled {
-            let addr: std::net::SocketAddr =
-                format!("{}:{}", metrics_host, config.server.metrics_port)
-                    .parse()
-                    .map_err(|e| AppError::Config(format!("invalid metrics address: {}", e)))?;
+            let addr = crate::net::bind_addr(metrics_host, config.server.metrics_port)
+                .map_err(|e| AppError::Config(format!("invalid metrics address: {}", e)))?;
             Some(
                 tokio::net::TcpListener::bind(addr)
                     .await

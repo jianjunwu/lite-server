@@ -64,8 +64,7 @@ impl HttpListener {
                 ))
             }
         } else {
-            let addr: SocketAddr = format!("{}:{}", server.host, server.http_port)
-                .parse()
+            let addr = crate::net::bind_addr(&server.host, server.http_port)
                 .map_err(|e| AppError::Config(format!("invalid address: {}", e)))?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
