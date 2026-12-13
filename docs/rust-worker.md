@@ -1195,9 +1195,10 @@ Return `BackendError`; the runtime maps it to the protobuf response status.
 Use a typed constructor rather than a free-form message so the core can map
 the kind to HTTP/gRPC. `ErrorKind` is `#[non_exhaustive]`; the constructors
 are `bad_request`, `unauthorized`, `forbidden`, `not_found`, `internal`,
-`unavailable`, `not_implemented(capability)`, `deadline_exceeded`, and
-`model_error(status, detail)`. The status/wire-type table is shared with the
-Python worker and lives in `tests/parity/error-mapping.json`:
+`server_error`, `unavailable`, `not_implemented(capability)`,
+`deadline_exceeded`, `cancelled`, and `model_error(status, detail)`. The
+status/wire-type table is shared with the Python worker and lives in
+`tests/parity/error-mapping.json`:
 
 | Constructor | Status | Wire `error_type` |
 |---|---|---|
@@ -1205,10 +1206,12 @@ Python worker and lives in `tests/parity/error-mapping.json`:
 | `unauthorized` | 401 | `authentication_error` |
 | `forbidden` | 403 | `permission_denied_error` |
 | `not_found` | 404 | `not_found_error` |
-| `internal` | 500 | `server_error` |
+| `internal` | 500 | `server_error` (unexpected; detail sanitized) |
+| `server_error` | 500 | `server_error` (author-declared; detail reaches the caller) |
 | `unavailable` | 503 | `service_unavailable` |
 | `not_implemented` | 501 | `not_implemented` |
 | `deadline_exceeded` | 504 | `server_error` + code `deadline_exceeded` |
+| `cancelled` | 504 | `server_error` + code `cancelled` |
 | `model_error` | caller-supplied | `model_error` |
 
 Read fields with `detail()` (the wire JSON key stays `"message"`),

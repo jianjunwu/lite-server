@@ -40,6 +40,15 @@
     {
       "id": "internal",
       "python_class": "InternalServerError",
+      "rust_constructor": "server_error",
+      "status": 500,
+      "error_type": "server_error",
+      "code": null,
+      "grpc_code": "internal"
+    },
+    {
+      "id": "unexpected_exception",
+      "python_class": null,
       "rust_constructor": "internal",
       "status": 500,
       "error_type": "server_error",

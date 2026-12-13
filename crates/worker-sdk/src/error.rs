@@ -96,8 +96,19 @@ impl BackendError {
     }
 
     /// Unexpected failure; maps to `500` / `INTERNAL`.
+    ///
+    /// The origin is `internal`, so the core sanitizes the detail and treats
+    /// the failure as a model-code bug. Use [`Self::server_error`] instead
+    /// when the detail is meant for the caller.
     pub fn internal(detail: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, Some(500), None, detail)
+    }
+
+    /// Author-declared `500` with wire type `server_error`; the origin is
+    /// `model`, so the detail reaches the caller (Python `InternalServerError`
+    /// parity).
+    pub fn server_error(detail: impl Into<String>) -> Self {
+        Self::model_error(500, detail).with_error_type("server_error")
     }
 
     /// Transient failure; maps to `503` / `UNAVAILABLE` and is retryable.
@@ -304,6 +315,7 @@ mod tests {
             "forbidden" => BackendError::forbidden(detail),
             "not_found" => BackendError::not_found(detail),
             "internal" => BackendError::internal(detail),
+            "server_error" => BackendError::server_error(detail),
             "unavailable" => BackendError::unavailable(detail),
             "not_implemented" => BackendError::not_implemented(detail),
             "deadline_exceeded" => BackendError::deadline_exceeded(detail),
@@ -320,6 +332,7 @@ mod tests {
             "forbidden",
             "not_found",
             "internal",
+            "server_error",
             "unavailable",
             "not_implemented",
             "deadline_exceeded",
@@ -490,6 +503,7 @@ mod tests {
             BackendError::not_found("no such model"),
             BackendError::unavailable("worker restarting"),
             BackendError::not_implemented("bidi"),
+            BackendError::server_error("author 500"),
             BackendError::model_error(418, "teapot"),
         ] {
             assert_eq!(err.error_origin(), "model", "{err}");

@@ -211,7 +211,10 @@ impl Backend for Echo {
                 "unauthorized" => BackendError::unauthorized("unauthorized"),
                 "forbidden" => BackendError::forbidden("forbidden"),
                 "not_found" => BackendError::not_found("not found"),
-                "internal" => BackendError::internal("internal"),
+                // Author-declared 500 (Python `InternalServerError` parity):
+                // `BackendError::internal` is the *unexpected*-failure origin
+                // and its detail is sanitized by the core.
+                "internal" => BackendError::server_error("internal"),
                 "unavailable" => BackendError::unavailable("unavailable"),
                 "not_implemented" => BackendError::not_implemented("capability"),
                 "deadline_exceeded" => BackendError::deadline_exceeded("deadline exceeded"),

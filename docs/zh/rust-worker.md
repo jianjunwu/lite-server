@@ -1081,10 +1081,10 @@ parity 测试；见 [worker-parity.md](worker-parity.md)。
 返回 `BackendError`；运行时把它映射为 protobuf 响应状态。使用类型化构造器
 而不是自由文本消息，这样内核才能把错误类别映射到 HTTP/gRPC。
 `ErrorKind` 是 `#[non_exhaustive]` 的；构造器包括 `bad_request`、
-`unauthorized`、`forbidden`、`not_found`、`internal`、`unavailable`、
-`not_implemented(capability)`、`deadline_exceeded` 与
-`model_error(status, detail)`。状态/wire type 表与 Python worker 共享，
-唯一事实来源是 `tests/parity/error-mapping.json`：
+`unauthorized`、`forbidden`、`not_found`、`internal`、`server_error`、
+`unavailable`、`not_implemented(capability)`、`deadline_exceeded`、
+`cancelled` 与 `model_error(status, detail)`。状态/wire type 表与 Python
+worker 共享，唯一事实来源是 `tests/parity/error-mapping.json`：
 
 | 构造器 | 状态码 | wire `error_type` |
 |---|---|---|
@@ -1092,10 +1092,12 @@ parity 测试；见 [worker-parity.md](worker-parity.md)。
 | `unauthorized` | 401 | `authentication_error` |
 | `forbidden` | 403 | `permission_denied_error` |
 | `not_found` | 404 | `not_found_error` |
-| `internal` | 500 | `server_error` |
+| `internal` | 500 | `server_error`（意外失败，detail 会被脱敏） |
+| `server_error` | 500 | `server_error`（作者声明，detail 原样返回调用方） |
 | `unavailable` | 503 | `service_unavailable` |
 | `not_implemented` | 501 | `not_implemented` |
 | `deadline_exceeded` | 504 | `server_error` + code `deadline_exceeded` |
+| `cancelled` | 504 | `server_error` + code `cancelled` |
 | `model_error` | 调用方指定 | `model_error` |
 
 用 `detail()`（wire JSON 键仍是 `"message"`）、`error_type()`、`kind()`、
@@ -1104,6 +1106,11 @@ parity 测试；见 [worker-parity.md](worker-parity.md)。
 码、参数与响应头，`with_error_type` 覆盖 wire type——对应 Python 的
 `HTTPException(error_type=...)`。`unavailable` 是可重试类；可解析的
 `Retry-After` 头会把它升级为 `RetryClass::RetryAfter(secs)`。
+
+`error_origin()` 报告失败来源，使内核的重试与离群评分策略与 Python worker
+一致：`deadline_exceeded`（以及 `cancelled`）为 `"cancel"`，`internal` 为
+`"internal"`，其余构造器均为 `"model"`。运行时会把它写入错误帧；作者声明的
+5xx 仅在 429/502/503/504 时重试，internal 失败既不重试也不计分。
 
 ## 启动参数
 
