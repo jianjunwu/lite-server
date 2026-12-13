@@ -601,7 +601,17 @@ impl ModelRegistry {
         if mv.status != VersionStatus::Ready {
             return Ok(false);
         }
-        drop(entry);
+
+        // Keep the model shard read guard until the pin is written. `remove`
+        // must take the same shard's write lock before it can decide whether a
+        // pin needs clearing, so it cannot finish between this check and the
+        // insert and let the late write strand a pin for a deleted version.
+        // The acquire order stays models -> active (the order `get` and
+        // `lru_eviction_candidate` already use); no path takes an active write
+        // guard before a models write guard, so this nested acquire cannot
+        // deadlock. The guard drops at return, after the pin is visible.
+        #[cfg(test)]
+        activation_hook::pause_before_pin(model_name);
 
         self.active_versions
             .insert(model_name.to_string(), version.to_string());
@@ -621,6 +631,18 @@ impl ModelRegistry {
 
     pub fn deactivate(&self, model_name: &str) {
         self.active_versions.remove(model_name);
+    }
+
+    /// Clear the active pin only when it still names `version`.
+    ///
+    /// A pin can name a version that was never loaded (cache_registry restore
+    /// seeds one for any version directory on disk). Deleting that version
+    /// never reaches the unload path that clears pins, so the delete paths call
+    /// this after removing the directory. Conditional removal keeps a pin that
+    /// already moved to a fallback or a concurrently activated version intact.
+    pub fn deactivate_if(&self, model_name: &str, version: &str) {
+        self.active_versions
+            .remove_if(model_name, |_, pinned| pinned == version);
     }
 
     /// # Errors
@@ -877,6 +899,39 @@ mod removal_hook {
     pub(super) static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
     pub(super) fn pause_before_entry_removal(model: &str) {
+        let hook = {
+            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(h) if h.model == model => guard.take(),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            let _ = hook.reached.send(());
+            let _ = hook.release.recv();
+        }
+    }
+}
+
+/// Test-only pause point just before `activate_version` writes the active
+/// pin. A test parks activation there and runs a concurrent `remove`; the pin
+/// write must not land after the remove has already decided nothing needs
+/// clearing.
+#[cfg(test)]
+mod activation_hook {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// Armed by one test and matched by model name.
+    pub(super) struct Hook {
+        pub model: String,
+        pub reached: Sender<()>,
+        pub release: Receiver<()>,
+    }
+
+    pub(super) static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(super) fn pause_before_pin(model: &str) {
         let hook = {
             let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {

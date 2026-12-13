@@ -158,6 +158,13 @@ impl AdminUseCase {
                 .map_err(AppError::Io)?;
         }
 
+        // Clear a pin naming the deleted version even when it was never loaded.
+        // A snapshot restore seeds pins for version directories on disk, so an
+        // unloaded version can be active; the unload path (the only other pin
+        // cleanup) does not run for it. Conditional removal leaves a pin that
+        // unload already moved to a fallback version untouched.
+        self.registry.deactivate_if(model_name, version);
+
         // Deleting the active version is a traffic-shaping event — make the
         // resulting active state explicit in the logs.
         if was_active {
@@ -672,6 +679,11 @@ impl AdminUseCase {
                 .map_err(AppError::Io)?;
         }
 
+        // Drop the model's active pin unconditionally: a pin may name a version
+        // that was never loaded, so the unload loop above never cleared it, and
+        // the snapshot would otherwise re-persist a pin for a deleted model.
+        self.registry.deactivate(model_name);
+
         let details = if removed.is_empty() {
             "model deleted".to_string()
         } else {
@@ -704,5 +716,147 @@ impl AdminUseCase {
         );
 
         Ok(details)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_control::AccessControl;
+    use crate::callback::CallbackRunner;
+    use crate::config::{CliOverrides, Config};
+    use crate::inference_queue::InferenceQueue;
+    use crate::registry::ModelRegistry;
+    use crate::worker::WorkerManager;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lite-server-lifecycle-test-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn use_case(repo: PathBuf) -> AdminUseCase {
+        let registry = Arc::new(ModelRegistry::new());
+        let queue = Arc::new(InferenceQueue::new());
+        let callback_runner = Arc::new(CallbackRunner::new());
+        let worker_manager = Arc::new(WorkerManager::new(
+            registry.clone(),
+            repo.clone(),
+            queue,
+            "warn".to_string(),
+            callback_runner.clone(),
+        ));
+        AdminUseCase::new(
+            registry,
+            worker_manager,
+            Config::default(),
+            repo,
+            CliOverrides::default(),
+            Arc::new(AtomicBool::new(false)),
+            callback_runner,
+        )
+    }
+
+    /// File-less repository layout for a single version, matching the scan
+    /// acceptance rule (`model.py` present).
+    fn seed_version(repo: &Path, model: &str, version: &str) {
+        let dir = repo.join(model).join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.py"), b"x = 1").unwrap();
+    }
+
+    /// A snapshot pin can name a version the server never loaded: restore seeds
+    /// a pin whenever the version directory exists. Deleting that version used
+    /// to clear the pin only through the unload path, which is gated on the
+    /// version being loaded, so the directory vanished while the pin kept
+    /// resolving bare requests to the deleted version.
+    #[tokio::test]
+    async fn delete_version_clears_a_pin_for_an_unloaded_version() {
+        let repo = TempDir::new("delete-pin-version");
+        let model = format!("ghost-{}", uuid::Uuid::new_v4());
+        let version = "1";
+        seed_version(repo.path(), &model, version);
+
+        let uc = use_case(repo.path().to_path_buf());
+        uc.registry.force_pin_active_version(&model, version);
+        assert!(
+            uc.registry.get(&model, Some(version)).is_none(),
+            "the pin must name a version that is not loaded"
+        );
+
+        uc.delete_version(
+            &AccessControl::default(),
+            None,
+            Protocol::Http,
+            &model,
+            version,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !repo.path().join(&model).join(version).exists(),
+            "the version directory must be removed"
+        );
+        assert_ne!(
+            uc.registry.active_version(&model).as_deref(),
+            Some(version),
+            "a deleted version must not stay pinned as active"
+        );
+    }
+
+    /// `delete_model` must clear a pin that names a version absent from the
+    /// loaded-version list — the prior unload loop never visits it, so the
+    /// model directory was removed while the pin survived (and was persisted).
+    #[tokio::test]
+    async fn delete_model_clears_a_pin_for_an_unloaded_version() {
+        let repo = TempDir::new("delete-pin-model");
+        let model = format!("ghost-model-{}", uuid::Uuid::new_v4());
+        seed_version(repo.path(), &model, "1");
+
+        let uc = use_case(repo.path().to_path_buf());
+        uc.registry.force_pin_active_version(&model, "1");
+
+        uc.delete_model(
+            &AccessControl::default(),
+            None,
+            Protocol::Http,
+            &model,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !repo.path().join(&model).exists(),
+            "the model directory must be removed"
+        );
+        assert_eq!(
+            uc.registry.active_version(&model),
+            None,
+            "a deleted model must not keep an active-version pin"
+        );
     }
 }
